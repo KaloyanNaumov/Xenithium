@@ -24,6 +24,7 @@
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/fused.hpp"
 
@@ -1035,10 +1036,11 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
       // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass waits for
       // its graphs on every card (below, and at the next pass's start), so an evicted graph is never in flight.
-      static const size_t cap = [] {
+      static const size_t cap = [sg = opt_.step_graphs] {
         if (const auto n = util::env_int("XEN_DRAFT_GRAPHS")) return static_cast<size_t>(std::max<long long>(4, *n));
-        // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
-        return util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
+        // qwen35 decode step graphs (XEN_STEP_GRAPHS=1, or Muse's four-card default) share the same ~1 GiB per card: 72
+        // pass graphs + 32 step graphs
+        return sg || util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
       }();
       const auto evict_lru = [&] {
         auto lru = graphs_.begin();
@@ -1052,6 +1054,20 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         evict_lru();
         if (graphs_evicted_ == 1)
           std::fprintf(stderr, "dflash: pass graphs at the cap of %zu (XEN_DRAFT_GRAPHS): the least recently used is evicted from now on\n", cap);
+      }
+      if (!room_probe_ && opt_.loader && !graphs_.empty()) {  // the step graphs' VRAM floor (qwen35 Model's step graphs: the same room)
+        static const double room = util::env_real_or("XEN_GRAPH_ROOM_MIB", 128.0);
+        double lo = 1e30;
+        for (size_t c = 0; c < C; ++c) {
+          const auto v = l0::vram_state(opt_.loader->info(fab_.rank_index(c)));
+          if (v.ok) lo = std::min(lo, static_cast<double>(v.free) / 1048576.0);
+        }
+        if (lo < room) {
+          static int warned = 0;
+          if (warned++ == 0)
+            std::fprintf(stderr, "dflash: pass graphs: %.0f MiB free on the tighter card (< %.0f, XEN_GRAPH_ROOM_MIB): each new graph drops 4 old ones\n", lo, room);
+          for (int i = 0; i < 4 && !graphs_.empty(); ++i) evict_lru();
+        }
       }
       // Room: on a card with no VRAM left (a TP2 pool at --gpu-memory-utilization 1.0 leaves ~0.09 GiB) a recording that
       // finds none fails with UR_RESULT_ERROR_OUT_OF_RESOURCES. A destroyed graph's memory goes back to the driver's pool,
@@ -1126,6 +1142,22 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   }
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
+  if (keep_cands_ && rb > 0) {
+    if (cands_.empty()) cands_.resize(static_cast<size_t>(opt_.slots));
+    const auto *keys = reinterpret_cast<const uint64_t *>(host_ + kKeysOff);
+    for (int s = 0; s < ns; ++s) {
+      const size_t sl = static_cast<size_t>(segs[static_cast<size_t>(s)].slot);
+      auto &cv = cands_[sl];
+      cv.clear();
+      if (sl >= want_cands_.size() || !want_cands_[sl]) continue;
+      for (int r = 1; r < block_rows; ++r)
+        for (int b = 0; b < k::kDfTopK; ++b) {
+          int64_t t = k::df_key_index(keys[(static_cast<size_t>(s) * block_rows + r) * k::kDfTopK + b]);
+          if (sub_k_ > 0 && t >= sub_k_) t = t - sub_k_ + sub_s0_;
+          cv.push_back(static_cast<int32_t>(t));
+        }
+    }
+  }
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment
     for (int s = 0; s < ns; ++s) {
       if (keep_probs_) probs_[static_cast<size_t>(segs[static_cast<size_t>(s)].slot)].clear();

@@ -41,6 +41,11 @@ void onednn_pf_reserve(sycl::queue &q, size_t matrix_bytes);
 int onednn_pf_keep_fill(sycl::queue &q, int max_n);
 void onednn_pf_keep_count(sycl::queue &q, int *kept, int *filled);
 
+// The tables of a matrix with int4 fractional offsets (w4_set_offsets) that its W4A8 calls read, (o + 8) s and the
+// scales per 256-k group (2 x k/256 x n x 2 bytes), made now instead of at the matrix's first call: a load that sizes
+// the KV pool from the VRAM left wants them taken first. n, k as the calls pass them.
+void onednn_pf_offsets_prepare(sycl::queue &q, const uint8_t *w_packed, const sycl::half *scales, int n, int k);
+
 // The int8 dense matrices' W8A16 many-row GEMMs (qwen38; pf_dense.hpp: its dispatch decides when) on oneDNN's
 // matmul. w_packed = dense.hpp's int8 VNNI blocks (n x k, k % 16 == 0), repacked per call into oneDNN's [n][k] s8 in a
 // per-device LRU of XEN_PF_DENSE_ONEDNN_SLOTS (default 4) scratch matrices (keyed by pointer: the split prefill calls one

@@ -24,7 +24,7 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 constexpr int rows_of(int live) { return live <= 20 ? 20 : live <= 24 ? 24 : 32; }
 
 template <int U, int R>
-inline void groups(esimd::simd<float, R * kW4Width> &acc, const bf16 *a, int k, int live, const uint8_t *w, const sycl::half *sc, int n, int ntiles, int tile,
+inline void groups(esimd::simd<float, R * kW4Width> &acc, const bf16 *a, int k, int live, const uint8_t *w, w4::W4Scales sc, int n, int ntiles, int tile,
                    int g0, int g1) SYCL_ESIMD_FUNCTION {
   static_assert(R == 20 || R == 24 || R == 32, "C32: 20 / 24 / 32 rows");
   constexpr int kK = w4::kKPerCall;
@@ -49,6 +49,8 @@ inline void groups(esimd::simd<float, R * kW4Width> &acc, const bf16 *a, int k, 
     };
 #pragma unroll U
     for (int j = 0; j < w4::kCalls; ++j) call(j);
+    w4::add_offsets<8>(s0, sc, n, tile, g), w4::add_offsets<8>(s1, sc, n, tile, g, 8), w4::add_offsets<R2>(s2, sc, n, tile, g, 16);
+    if constexpr (R3 > 0) w4::add_offsets<R3>(s3, sc, n, tile, g, 24);
 #pragma unroll
     for (int row = 0; row < 8; ++row) {
       acc.template select<kW4Width, 1>(row * kW4Width) += s0.template select<kW4Width, 1>(row * kW4Width) * scale;
@@ -91,7 +93,7 @@ inline void store(esimd::simd<float, R * kW4Width> &acc, float *out_tile, int n,
 template <int KS, int R>
 class Gemm;
 template <int KS, int U, int R>
-sycl::event launch(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event launch(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   const int ntiles = n / kW4Width, ng = k / kW4Group;
   constexpr int kAcc = R * kW4Width;
   return q.submit([&](sycl::handler &h) {
@@ -110,7 +112,7 @@ sycl::event launch(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, co
 template <int KS, int R>
 class Glu;
 template <int KS, int U, int R>
-sycl::event launch_glu(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+sycl::event launch_glu(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half, int k) {
   const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width;
   const int ng = k / kW4Group;
   constexpr int kAcc = R * kW4Width, kItems = 2 * KS;

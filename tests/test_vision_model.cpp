@@ -201,8 +201,9 @@ int main(int argc, char **argv) {
     }
     CHECK(m::preprocess(vc, im, 1048576, in, err), "%s: %s", name, err.c_str());
     const int gh = in.gh / vc.merge, gw = in.gw / vc.merge;
-    auto lease = store.add(std::move(in), err);
-    CHECK(lease != nullptr, "store.add: %s", err.c_str());
+    xenithium::arch::ImageAddError refused;
+    auto lease = store.add(std::move(in), refused);
+    CHECK(lease != nullptr, "store.add: %s", refused.message.c_str());
     if (!lease) return 1;
     for (int k = 0; k < lease->tokens; ++k) prompt.push_back(static_cast<int32_t>(lease->base + k));
     want_delta += std::max(gh, gw) - lease->tokens;

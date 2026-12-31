@@ -2,26 +2,14 @@
 // items, the streaming state machine.
 #include "xenithium/server/responses.hpp"
 
-#include <random>
+#include "xenithium/util/random_hex.hpp"
+
 
 namespace xenithium::server::responses {
 
 namespace {
 
 using json::Value;
-
-std::string uuid_hex() {
-  thread_local std::mt19937_64 rng{std::random_device{}()};
-  static const char *hex = "0123456789abcdef";
-  std::string s(32, '0');
-  uint64_t bits = 0;
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (i % 16 == 0) bits = rng();
-    s[i] = hex[bits & 15];
-    bits >>= 4;
-  }
-  return s;
-}
 
 bool fail(std::string &err, std::string &param, std::string m, std::string p) {
   err = std::move(m);
@@ -271,7 +259,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
   for (const char *k : {"model", "stream", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
                         "repetition_penalty", "seed", "stop", "ignore_eos", "logit_bias", "parallel_tool_calls",
                         "chat_template_kwargs", "skip_special_tokens", "include_stop_str_in_output", "min_tokens",
-                        "thinking_token_budget", "cjk_mask", "xen_speculative", "vllm_xargs"})
+                        "thinking_token_budget", "cjk_mask", "xen_speculative", "vllm_xargs", "tool_grammar", "constraint_in_prompt"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   return true;
 }
@@ -286,7 +274,7 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
     Value parts = Value::array();
     parts.push(std::move(part));
     Value it = Value::object();
-    it.set("id", Value::string("rs_" + uuid_hex()));
+    it.set("id", Value::string("rs_" + util::random_hex(32)));
     it.set("summary", Value::array());
     it.set("type", Value::string("reasoning"));
     it.set("content", std::move(parts));
@@ -309,7 +297,7 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
     Value parts = Value::array();
     parts.push(std::move(part));
     Value it = Value::object();
-    it.set("id", Value::string("msg_" + uuid_hex()));
+    it.set("id", Value::string("msg_" + util::random_hex(32)));
     it.set("content", std::move(parts));
     it.set("role", Value::string("assistant"));
     it.set("status", Value::string("completed"));
@@ -322,7 +310,7 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
     it.set("call_id", Value::string(c.call_id));
     it.set("name", Value::string(c.name));
     it.set("type", Value::string("function_call"));
-    it.set("id", Value::string("fc_" + uuid_hex()));
+    it.set("id", Value::string("fc_" + util::random_hex(32)));
     it.set("status", Value::string("completed"));
     out.push(std::move(it));
   }
@@ -414,7 +402,7 @@ void Stream::created(const Meta &m, std::string &sse) {
 
 void Stream::open(State s, std::string &sse) {
   st_ = s;
-  item_id_ = uuid_hex();
+  item_id_ = util::random_hex(32);
   text_.clear();
   Value ev = Value::object();
   ev.set("output_index", Value::integer(output_index_));
@@ -584,7 +572,7 @@ void Stream::content(std::string_view text, std::string_view lp_items, std::stri
 
 void Stream::tool_start(std::string_view name, int index, std::string &sse) {
   close(sse);
-  call_id_ = "call_" + uuid_hex();
+  call_id_ = "call_" + util::random_hex(32);
   name_ = std::string(name);
   tool_index_ = index;
   tool_delta_ = false;

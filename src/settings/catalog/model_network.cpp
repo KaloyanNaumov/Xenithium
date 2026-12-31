@@ -79,20 +79,22 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_VISION", .flag = "--vision", .label = "Image input", .group = Group::model_network, .kind = Kind::toggle,
      .bind = bind<&serve::Options::vision>(), .value_hint = "0|1", .needs = {Capability::vision}, .unsupported = Unsupported::refused,
      .moves_memory = true, .file = FileScope::model,
-     .brief = "qwen38 and the 27B: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or "
+     .brief = "Lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or "
          "`input_image` parts.\n"
          "\n"
          "`on`  load the model's image encoder\n"
          "`off`  text only: image parts are refused\n"
          "\n"
-         "Gives: + image (and video) input.\n"
-         "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool."},
+         "Gives: + image input (and video, except on nemochonk).\n"
+         "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool. "
+         "nemochonk: about 2 GiB per card on two cards (the encoder's layers split over the cards, the image rows on each), from the hot experts: with the "
+         "shipped preset on two B70, 435 of 14,848 experts move to host RAM."},
     {.key = "XEN_VISION_MAX_PIXELS", .flag = "--vision-max-pixels", .label = "Image size cap", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 16777216, .choices = kVisionMaxPixelsChoices}, .bind = bind<&serve::Options::vision_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,
      .brief = "Larger images are scaled down to at most this many pixels before encoding.\n"
          "\n"
-         "`1048576`  ~1,024 prompt tokens per image; reads fine print\n"
+         "`1048576`  ~1,024 prompt tokens per image (nemochonk ~1,337); reads fine print\n"
          "\n"
          "Gives (larger): + detail the model can read in an image.\n"
          "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.9-1.0 GiB per card at 1,048,576, 1.0-1.2 GiB "
@@ -103,7 +105,7 @@ constexpr Setting kEntries[] = {
      .brief = "How many images of the largest size stay encoded on the cards at once. A repeated image is not encoded again.\n"
          "\n"
          "Gives (more): + time to first token when images repeat across requests.\n"
-         "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},
+         "Takes (more): - VRAM: each takes ~5 MiB (qwen38), ~8 MiB (nemochonk) or ~10 MiB (27B) per card at the default size."},
     {.key = "XEN_VISION_TOWER", .flag = "--vision-tower", .label = "Image encoder placement", .group = Group::model_network, .kind = Kind::choice,
      .bounds = {.choices = kVisionTowerChoices}, .bind = bind<&serve::Options::vision_tower>(), .value_hint = "card|dynamic|host",
      .needs = {Capability::vision, Capability::tower_placement}, .unsupported = Unsupported::refused, .moves_memory = true, .file = FileScope::model,

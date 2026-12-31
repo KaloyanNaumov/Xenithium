@@ -17,8 +17,6 @@ namespace {
 
 // The setup a model without a setup value in its file starts with: scripts/start-server.sh's default card count.
 constexpr const char *kDefaultSetup = "2";
-// The kernel cuts /proc/PID/comm to 15 characters: xenithium-server reads as this.
-constexpr const char *kServerComm = "xenithium-serve";
 // The memory plan of one settings file takes ~0.4 s; past this it is reported as timed out.
 constexpr int kPlanTimeoutMs = 15000;
 constexpr int kMsPerSecond = 1000;
@@ -183,10 +181,7 @@ std::optional<RecordedServer> recorded_server(const std::string &state_dir) {
   long pid = 0;
   int port = 0;
   if (!(f >> pid >> port) || pid <= 0 || !pid_alive(static_cast<pid_t>(pid))) return std::nullopt;
-  std::ifstream c("/proc/" + std::to_string(pid) + "/comm");
-  std::string comm;
-  std::getline(c, comm);
-  if (comm != kServerComm) return std::nullopt;
+  if (!proc_is_server(static_cast<pid_t>(pid))) return std::nullopt;  // a recycled pid is another program by now
   return RecordedServer{.pid = static_cast<pid_t>(pid), .port = port};
 }
 

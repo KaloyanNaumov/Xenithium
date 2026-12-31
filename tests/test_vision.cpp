@@ -555,6 +555,42 @@ void linear_prepare_cases(sycl::queue &q) {
               static_cast<unsigned long long>(builds), ms_per_build);
 }
 
+// Primitives of old row counts are dropped (each holds an output-sized buffer where k is wide), and one made again gives
+// the same rows: more row counts than are kept, twice over, build every time.
+void linear_kept_cases(sycl::queue &q) {
+  constexpr int kCounts = 20, kFirst = 100, kStep = 12, kMaxRows = kFirst + kStep * kCounts;
+  const k::VitLinearShape sh{.n = 1536, .k = 8960, .lda = 8960, .ldo = 1536, .bias = true, .residual = true};
+  std::mt19937 rng(13);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  const auto filled = [&](size_t n, float scale) {
+    std::vector<uint16_t> host(n);
+    for (auto &v : host) v = k::bf16_bits(nd(rng) * scale);
+    auto *p = sycl::malloc_device<bf16>(n, q);
+    q.memcpy(p, host.data(), n * 2).wait();
+    return p;
+  };
+  const size_t out_words = static_cast<size_t>(kMaxRows) * sh.n;
+  bf16 *a = filled(static_cast<size_t>(kMaxRows) * sh.k, 1.f), *w = filled(static_cast<size_t>(sh.n) * sh.k, 0.03f), *b = filled(sh.n, 0.1f), *r = filled(out_words, 1.f);
+  auto *out = sycl::malloc_device<bf16>(out_words, q);
+  std::vector<std::vector<uint16_t>> first(kCounts);
+  const uint64_t before = k::vit_build_totals().builds;
+  int differ = 0;
+  for (int pass = 0; pass < 2; ++pass)
+    for (int i = 0; i < kCounts; ++i) {
+      const int m = kFirst + kStep * i;
+      std::vector<uint16_t> got(static_cast<size_t>(m) * sh.n);
+      k::vit_linear(q, m, sh, a, w, b, r, out).wait();
+      q.memcpy(got.data(), out, got.size() * 2).wait();
+      if (pass == 0) first[static_cast<size_t>(i)] = std::move(got);
+      else differ += got != first[static_cast<size_t>(i)];
+    }
+  const uint64_t builds = k::vit_build_totals().builds - before;
+  CHECK(builds == 2 * kCounts, "vit_linear: %llu builds for %d row counts twice over (old primitives kept)", static_cast<unsigned long long>(builds), kCounts);
+  CHECK(differ == 0, "vit_linear: %d of %d row counts differ once their primitive is made again", differ, kCounts);
+  for (bf16 *p : {a, w, b, r, out}) sycl::free(p, q);
+  std::printf("  vit_linear: %d row counts twice over, old primitives dropped, the same rows\n", kCounts);
+}
+
 // An encode in parts (VisionTower::encode_advance) gives the whole encode's rows on every card at any cut, and a
 // dropped one leaves the next encode's rows unchanged. The rows are poisoned before each encode, so every one of them
 // is written by it.
@@ -876,8 +912,9 @@ void store_cases(const std::string &model_dir) {
   m::VisionInput in;
   std::string err;
   CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, in, err), "%s", err.c_str());
-  const auto lease = store.add(std::move(in), err);
-  CHECK(lease != nullptr, "store add: %s", err.c_str());
+  xenithium::arch::ImageAddError add_err;
+  const auto lease = store.add(std::move(in), add_err);
+  CHECK(lease != nullptr, "store add: %s", add_err.message.c_str());
   if (!lease) return;
   const int n = lease->tokens;
   std::vector<int32_t> toks(static_cast<size_t>(n)), mapped(static_cast<size_t>(n));
@@ -886,7 +923,7 @@ void store_cases(const std::string &model_dir) {
   {  // the store's counters: one image added and encoded, its hash timed; the same content again is a hit
     m::VisionInput again;
     CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, again, err), "%s", err.c_str());
-    const auto lease2 = store.add(std::move(again), err, {.decode_ms = 2.5});
+    const auto lease2 = store.add(std::move(again), add_err, {.decode_ms = 2.5});
     const auto s = store.stats();
     CHECK(lease2 && lease2->base == lease->base, "the same image again gets the same ids");
     CHECK(s.images == 2 && s.hits == 1 && s.encoded == 1 && s.encode_ms > 0 && s.host.hash_ms > 0 && s.host.decode_ms == 2.5,
@@ -900,7 +937,7 @@ void store_cases(const std::string &model_dir) {
       for (size_t i = 0; i < o.rgb.size(); ++i) o.rgb[i] = static_cast<uint8_t>((i * 7 + static_cast<size_t>(shift)) % 251);
       m::VisionInput oin;
       CHECK(m::preprocess(vc, o, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, oin, err), "%s", err.c_str());
-      return store.add(std::move(oin), err);
+      return store.add(std::move(oin), add_err);
     };
     auto ids_of = [](const xenithium::arch::VisionStore::Lease &l) {
       std::vector<int32_t> ids(static_cast<size_t>(l.tokens));
@@ -909,7 +946,7 @@ void store_cases(const std::string &model_dir) {
     };
     const uint64_t encoded0 = store.stats().encoded;
     const auto ahead = other_image(1), dropped = other_image(2);
-    CHECK(ahead && dropped, "store add: %s", err.c_str());
+    CHECK(ahead && dropped, "store add: %s", add_err.message.c_str());
     if (!ahead || !dropped) return;
     std::vector<int32_t> ids = ids_of(*ahead), out(ids.size());
     CHECK(store.encode_ahead(ids.data(), static_cast<int>(ids.size())), "an image not encoded yet is taken for the encode ahead");
@@ -1050,8 +1087,9 @@ void concurrent_cases(const std::string &model_dir) {
     std::vector<int32_t> prompt;
     for (const auto &in : ins) {
       m::VisionInput copy = in;
-      leases.push_back(store.add(std::move(copy), err));
-      CHECK(leases.back() != nullptr, "store add: %s", err.c_str());
+      xenithium::arch::ImageAddError add_err;
+      leases.push_back(store.add(std::move(copy), add_err));
+      CHECK(leases.back() != nullptr, "store add: %s", add_err.message.c_str());
       if (!leases.back()) return;
       for (int t = 0; t < leases.back()->tokens; ++t) prompt.push_back(static_cast<int32_t>(leases.back()->base + t));
     }
@@ -1091,6 +1129,7 @@ int main(int argc, char **argv) {
     layer_norm_cases(q);
     attention_cases(q);
     linear_cases(q);
+    linear_kept_cases(q);
     linear_prepare_cases(q);
   }
   if (std::filesystem::exists(model_dir + "/config.json")) {

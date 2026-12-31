@@ -35,7 +35,6 @@ namespace xenithium::arch::qwen35 {
 // pick, the sampler's logits copy and the device logprobs then read the patched rows. int8 needs the int8 rows (the
 // plain head or the second copy), int4 / rescore the int4 rows, rescore both. Run-time switchable (set_mode).
 enum class HeadMode : uint8_t { int8, int4, rescore };
-inline constexpr const char *kHeadI8Key = "lm_head.weight#i8";  // the store key of the int8 copy beside an int4 head
 inline constexpr int kHeadTilesDefault = 32;  // the two-stage head's tiles per row and card (set_mode's default)
 inline constexpr size_t kPickWireInboxBytes = 4096;  // the pick's mailbox on each card (TP2): one page of kMailEmpty words
 
@@ -64,7 +63,7 @@ class Head {
     int32_t *tiles = nullptr;     // [kRows][kernels::kHeadTilesMax] the rows' selected tiles
   };
   struct Events {  // the last launch of each stage, per card (profiling); sel / rescore = lm when not rescoring
-    sycl::event embed, norm, lm, selmax, sel, rescore, chunks, pick;
+    sycl::event embed, norm, lm, selmax, sel, rescore, soft, chunks, pick;
   };
 
   // int8_copy: the store also holds the int8 rows under kHeadI8Key beside an int4 lm_head.weight (rescore).
@@ -140,6 +139,10 @@ class Head {
   int hidden_ = 0, vpc_ = 0, rows_ = kRows;
   float eps_ = 1e-6f;
   int plain_ = 0;  // the final norm (kernels::rms_norm plain): 1 = arch llama's w x norm(x), 2 = arch flint's (one rounding)
+  float soft_cap_ = 0.f, soft_mult_ = 1.f;  // Muse: logits *= mult, then cap * tanh(x / cap) before the pick
+  bool muse_ = false;  // Muse Glimmer: weightless embedding norm in every gather
+  float embed_eps_ = 1e-5f;
+  std::vector<const bf16 *> embed_one_;  // device gain=ones per card for that norm
   std::vector<Card> cards_;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
   uint8_t *han_host_ = nullptr;  // the Han mask's row flags, pinned host [kPickMaxRows] (null: the mask is off)

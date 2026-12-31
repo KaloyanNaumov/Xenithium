@@ -118,7 +118,7 @@ int cmd_mtp_run(const std::string &model, const std::string &mtp, const std::str
   set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   const auto &ls = m.load_stats();
-  std::printf("mtp: loaded in %.1f s (drafter %.1f s: %.3f GiB per card incl. its KV; experts g32 -> g128 rms error %.4f of the weights, "
+  std::printf("mtp: loaded in %.1f s (drafter %.1f s: %.3f GiB per card incl. its KV; experts stored -> g128 rms error %.4f of the weights, "
               "%lld scales not exact in fp16; KV %s); context %lld; hot experts %lld / %lld per card (card 0), placed by %s\n",
               ls.total_s, ls.mtp_s, static_cast<double>(ls.mtp_vram) / 1073741824.0, ls.mtp_requant_err, static_cast<long long>(ls.mtp_scales_inexact), probe_kv_name(mo.mtp_kv),
               static_cast<long long>(m.capacity()), static_cast<long long>(ls.hot[0]), static_cast<long long>(ls.hot[0] + ls.cold[0]),

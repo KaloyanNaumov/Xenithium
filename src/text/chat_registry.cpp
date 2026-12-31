@@ -47,6 +47,12 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "deepseek41") return make_deepseek41_chat_format();
   // Inkling 2 Mini: the pack's chat_template.jinja through the Jinja interpreter, <think> reasoning + XML tool calls
   if (format_id == "inkling2") return make_inkling2_chat_format();
+  // Muse Glimmer ships its own richer Jinja template; the built-in Qwen renderer is the fallback base
+  // (and the checkpoint template is selected with XEN_CHAT_TEMPLATE=jinja). Its parser also accepts
+  // the checkpoint's native <atem:function_calls> tool markup.
+  if (format_id == "muse_glimmer") return make_chat_format(ChatTemplate::muse_glimmer);
+  // Mistral 5 NemoChonk (Tekken v15): segmented [SYSTEM_PROMPT]/[MODEL_SETTINGS]/[INST] + [THINK]/[/THINK]
+  if (format_id == "nemochonk" || format_id == "mistral_v15") return make_chat_format(ChatTemplate::mistral_v15);
   return nullptr;
 }
 

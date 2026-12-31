@@ -34,6 +34,7 @@
 
 #include "xenithium/core/engine.hpp"
 #include "xenithium/util/machine.hpp"
+#include "xenithium/util/json.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
 #include "xenithium/server/otel.hpp"
@@ -56,8 +57,11 @@ class MediaHook {
   virtual ~MediaHook() = default;
   struct Tokens {
     std::shared_ptr<void> lease;
-    int64_t base = 0;  // ids base.. base + count - 1
-    int count = 0;
+    int64_t base = 0;  // ids base.. base + count - 1 when ids is empty
+    int count = 0;     // expanded prompt tokens (including marker tokens when ids is present)
+    // The prompt ids in full, when the image's feature ids are interleaved with real marker ids (a row-break id after
+    // each row of features, an end id after the last); empty = the contiguous base .. base + count - 1.
+    std::vector<int32_t> ids;
   };
   // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server
   // spent fetching and decoding it (the model adds its own parts for the encode's log line and stats()).
@@ -79,6 +83,11 @@ class MediaHook {
   virtual int32_t video_token() const { return -1; }
   virtual int32_t vision_start() const { return -1; }
   virtual int32_t vision_end() const { return -1; }
+  // Muse Glimmer numbers its image and video wrappers differently and puts a frame separator between temporal
+  // patches. The defaults keep every other arch's expansion exactly as before; Muse overrides all three.
+  virtual int32_t video_vision_start() const { return vision_start(); }
+  virtual int32_t video_vision_end() const { return vision_end(); }
+  virtual int32_t frame_separator() const { return -1; }
   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
   // The image counters /metrics shows (xenithium:vision_*); nullopt = the hook keeps none (no series).
@@ -176,9 +185,20 @@ struct Config {
   // Per-effort thinking budgets (on = the table decides every thinking chat request's budget; see thinking_budget.hpp);
   // a request's own `thinking_token_budget` (vLLM's field) wins over it.
   ThinkingTable thinking_table;
+  // Structured output's request defaults (a request's constraint_in_prompt / tool_grammar overrides each): the format named
+  // at the end of the last user message (detail::constraint_note), and tool_choice auto calls constrained to the offered
+  // tools (ChatFormat::tool_call_grammar).
+  bool constraint_in_prompt = true;
+  int tool_grammar = 1;  // 0 off, 1 syntax (a call is well-formed; any name and values), 2 strict (offered tools, their types)
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;
+  // The program that compiles a client's grammar before the server does (server/grammar_checker.hpp), with its model
+  // arguments; the server adds the vocabulary's. Empty: not checked.
+  std::vector<std::string> grammar_check;
+  // The grammar check refuses a source whose masks take longer than this to match (GrammarChecker::Limits::mask);
+  // 0 = not checked. The engine bounds the matching of the requests it serves by the same time per token.
+  std::chrono::milliseconds grammar_match{0};
   std::vector<int32_t> eos_ids;
   // Threads that parse, render and tokenize generation requests, so a long prompt or a
   // first grammar compile does not stall the loop's streams. 0 = on the loop thread. Requests with image or video
@@ -279,5 +299,13 @@ class Server {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+namespace detail {
+// The request's output constraint as one line for the model (XEN_CONSTRAINT_IN_PROMPT / constraint_in_prompt):
+// xg_kind = text::XgrammarKind. Empty: nothing to tell.
+std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source);
+// `messages` with the note added to the last user message; without one, to the system message, or a new one first
+json::Value with_constraint_note(const json::Value& messages, const std::string& note);
+}  // namespace detail
 
 }  // namespace xenithium:server

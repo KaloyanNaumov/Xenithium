@@ -3,8 +3,10 @@
 // layout, and whole screen flows on an off-screen canvas (no terminal, no processes).
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -21,6 +23,8 @@
 
 #include "app.hpp"
 #include "bench.hpp"
+#include "launching.hpp"
+#include "log_tail.hpp"
 #include "proc.hpp"
 #include "settings.hpp"
 #include "term.hpp"
@@ -163,7 +167,7 @@ void test_catalog(const std::string &root) {
   expect(check_value(*hot, "auto", "qwen38", root).empty() && check_value(*hot, "/nonexistent/hot-rank.xrc", "qwen38", root).empty(),
          "XEN_HOT_RANK: auto valid, and a file that does not exist yet is fine (the server records it)");
   const Spec *hotn = cat.find("XEN_HOT");
-  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38, glm53, deepseek41 only" && hotn->kind == Kind::Int,
+  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn).find("qwen38") != std::string::npos && scope_name(*hotn).find("nemochonk") != std::string::npos && hotn->kind == Kind::Int,
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
@@ -468,9 +472,9 @@ void test_catalog(const std::string &root) {
              unused_reason(*pfd, "qwen38", dv).empty() && !unused_reason(*pfd, "qwen35", dv).empty(),
          "prefill dense trunk: a qwen38 choice (w8a16 / w8a8 / w8a8-row), default w8a8-row (round 36), flag from the docs");
   const Spec *gw4 = cat.find("XEN_GDN_W4");
-  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 3 && gw4->choices[2] == "int4-qkvz" &&
-             unused_reason(*gw4, "qwen38", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
-         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz), default int8, flag from the docs");
+  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 4 && gw4->choices[2] == "int4-qkvz" && gw4->choices[3] == "bf16" &&
+             unused_reason(*gw4, "qwen38", dv).empty() && unused_reason(*gw4, "nemochonk", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
+         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz) and nemochonk's trunk (int8 / bf16), default int8, flag from the docs");
   const Spec *a8k = cat.find("XEN_PREFILL_A8_KEEP");
   {
     Values on = dv, off = dv;  // a8 is the default, so the default shows it and exact hides it
@@ -492,9 +496,9 @@ void test_catalog(const std::string &root) {
     const Spec *tp = cat.find("XEN_TP"), *cd = cat.find("XEN_CARD"), *wr = cat.find("XEN_WIRE");
     Values one = dv;
     one["XEN_TP"] = "1";
-    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 2 && unused_reason(*tp, "qwen35", dv).empty() &&
+    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 3 && unused_reason(*tp, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", dv).empty(),
-           "TP: a qwen35 choice (2 / 1), default 2, flag from the docs");
+           "TP: a qwen35 choice (2 / 4 / 1), default 2, flag from the docs");
     expect(cd && cd->def == "0" && cd->flag == "--card" && !unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
            "TP1 card: default 0, flag from the docs, shown only with XEN_TP=1");
     expect(wr && unused_reason(*wr, "qwen35", dv).empty() && !unused_reason(*wr, "qwen35", one).empty(), "two-card wire: hidden with TP1");
@@ -952,12 +956,80 @@ void test_exit_reason() {
   expect(exit_reason(12345, 139, 0, false) == describe_exit(139), "exit: a crash needs no kernel log");
 }
 
+// A crash or uncaught-exception report in a server's log (util/crash_report.hpp): its stack frames carry no tone of
+// their own (a function named throw_error is no error line), and the line an alert shows is the report's cause.
+void test_crash_report_lines() {
+  const std::vector<std::string> crash = {"server: serving on http://0.0.0.0:8000 (model m, max_model_len 1024)", "",
+                                          "server: crashed on SIGSEGV (segmentation fault) (signal 11, exit status 139); backtrace:",
+                                          "  #0 xenithium::l0::throw_error(_ze_result_t, char const*) at src/rt/l0.cpp:41",
+                                          "  #1 std::terminate() in libstdc++.so.6", "  #2 libc.so.6+0x2a601"};
+  expect(is_stack_frame_line(crash[3]) && is_stack_frame_line(crash[5]) && !is_stack_frame_line(crash[2]) && !is_stack_frame_line("  #include") &&
+             !is_stack_frame_line("  #"),
+         "crash report: a frame line is known by its '  #N ' start");
+  expect(tone_of(crash[3]) == LogTone::plain && tone_of(crash[4]) == LogTone::plain && tone_of(crash[2]) == LogTone::error,
+         "crash report: frames have no tone of their own, the cause line is an error");
+  expect(failure_line(crash) == crash[2], "crash report: the alert line is the cause: " + failure_line(crash));
+  const std::vector<std::string> uncaught = {"server: chat: Jinja renderer over the checkpoint's chat template", "server: config.json: hidden_size is missing",
+                                             "  #0 xenithium::model::ModelConfig::load(std::string const&) at src/model/config.cpp:120",
+                                             "  #1 main at tools/server/main.cpp:410"};
+  expect(failure_line(uncaught) == uncaught[1], "uncaught exception: the alert line is the message, not the last frame: " + failure_line(uncaught));
+}
+
 void test_serving_command() {
   expect(serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", "--port", "8000"}), "servers: a launch's command line serves");
   for (const char *mode : {"--plan", "--check", "--print-command", "--explain", "--help"})
     expect(!serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", mode}),
            std::string("servers: a command line with ") + mode + " prints and exits, so find_servers leaves it out");
   expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
+}
+
+// The server is known by its argv[0], not by comm: the settings bridge re-starts it through /proc/self/exe
+// (tools/server/options.cpp) and the kernel then names the process "exe". A renamed `sleep` reads the same way.
+void test_named_server() {
+  expect(named_server({"./build/xenithium-server", "--settings", "x"}), "server name: the started name is the server");
+  expect(named_server({"/work/build/xenithium-server"}), "server name: an absolute path's last word is the server");
+  expect(!named_server({"xenithium-server-x"}), "server name: the name is exact, no other program passes");
+  expect(!named_server({"bash", "scripts/start-server.sh"}), "server name: the shell running the start script is not it");
+  expect(!named_server({}), "server name: no argv is no server");
+
+  const pid_t child = fork();
+  if (child == 0) {
+    execl("/bin/sleep", "xenithium-server", "30", static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  if (child < 0) {
+    expect(false, "server identity: fork for the renamed sleep");
+    return;
+  }
+  bool seen = false;  // its /proc entry needs the exec to have landed
+  for (int i = 0; i < 100 && !seen; ++i) {
+    usleep(20000);
+    seen = proc_is_server(child);
+  }
+  std::string comm;
+  {
+    std::ifstream c("/proc/" + std::to_string(child) + "/comm");
+    std::getline(c, comm);
+  }
+  expect(seen && comm == "sleep", "server identity: comm differs, argv[0] names it (a re-started server reads the same)");
+  bool found = false;
+  for (const ProcInfo &p : find_servers()) found |= p.pid == child;
+  expect(found, "server identity: the scan finds the named server");
+  const char *tmpl = std::getenv("TMPDIR");
+  std::string dir = std::string(tmpl && *tmpl ? tmpl : "/tmp") + "/xen-pid-XXXXXX";
+  if (mkdtemp(dir.data())) {
+    write(dir + "/server.pid", std::to_string(child) + " 8123\n");
+    const std::optional<RecordedServer> rs = recorded_server(dir);
+    expect(rs && rs->pid == child && rs->port == 8123, "server identity: the recorded pid is known by name, not by comm");
+    std::remove((dir + "/server.pid").c_str());
+    rmdir(dir.c_str());
+  } else {
+    expect(false, "server identity: mkdtemp for the pid file");
+  }
+  kill(child, SIGKILL);
+  int st = 0;
+  waitpid(child, &st, 0);
+  expect(!proc_is_server(child), "server identity: an ended pid is no server");
 }
 
 // The console adopts only servers of its own account: it sends them its admin token.
@@ -1036,16 +1108,32 @@ void test_app(const std::string &root) {
     write(models + "/" + name + "/config.json", "{\"model_type\": \"" + type + "\"}");
   }
   write(models + "/moe-a-mtp/mtp-dense.safetensors", "x");
+  // A Mistral-style checkpoint: params.json alone, no config.json. The scan must see it the way the engine's
+  // ModelConfig::load does, and read its shape from the key names that file uses.
+  mkdir((models + "/nemo-p").c_str(), 0755);
+  write(models + "/nemo-p/params.json",
+        "{\"hybrid_layer_pattern\": \"M-M*E\", \"gdp\": {}, \"residual\": {}, \"moe\": {\"num_experts\": 8, "
+        "\"expert_hidden_dim\": 64, \"first_k_dense_replace\": 0}, \"dim\": 128, \"n_layers\": 3, \"head_dim\": 64, "
+        "\"hidden_dim\": 256, \"n_heads\": 4, \"n_kv_heads\": 1, \"vocab_size\": 4096, \"max_position_embeddings\": 131072}");
+  mkdir((models + "/bare-d").c_str(), 0755);  // neither config.json nor params.json: not a checkpoint
   const auto ms = scan_models(models);
-  int q38 = 0, q35 = 0, none = 0, drafters = 0, dflashes = 0;
+  int q38 = 0, q35 = 0, none = 0, nemo = 0, drafters = 0, dflashes = 0;
   for (const auto &m : ms) {
     if (m.drafter) ++drafters;
     else if (m.dflash) ++dflashes;
     else if (m.arch == "qwen38") ++q38;
     else if (m.arch == "qwen35") ++q35;
+    else if (m.arch == "nemochonk") ++nemo;
     else if (m.arch.empty()) ++none;
   }
-  expect(q38 == 1 && q35 == 1 && none == 1 && drafters == 1 && dflashes == 3, "model scan: arch from the registry, MTP and DFlash drafters told apart");
+  expect(q38 == 1 && q35 == 1 && none == 1 && nemo == 1 && drafters == 1 && dflashes == 3,
+         "model scan: arch from the registry over config.json and params.json, MTP and DFlash drafters told apart");
+  const ModelInfo nemo_p = probe_model(models + "/nemo-p");
+  expect(nemo_p.has_config && nemo_p.error.empty() && nemo_p.layers == 3 && nemo_p.hidden == 128 && nemo_p.experts == 8 &&
+             nemo_p.moe_inter == 64 && nemo_p.moe_layers == 3 && nemo_p.max_positions == 131072,
+         "model scan: a params.json checkpoint's shape comes from its own key names (n_layers, dim, moe.num_experts)");
+  expect(probe_model(models + "/bare-d").error == "no config.json or params.json",
+         "model scan: a directory with neither config.json nor params.json names both in its refusal");
   const auto dr = drafters_for(models + "/moe-a");
   expect(dr.size() == 1 && dr[0] == models + "/moe-a-mtp", "drafters: <target>-mtp* siblings");
   const auto df = dflash_drafters(models);
@@ -1886,7 +1974,9 @@ int main() {
   test_keys();
   test_text();
   test_exit_reason();
+  test_crash_report_lines();
   test_serving_command();
+  test_named_server();
   test_owned_by_this_user();
   test_listens_on();
   test_private_dir();

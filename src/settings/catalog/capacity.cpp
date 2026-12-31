@@ -9,7 +9,7 @@ namespace {
 
 constexpr Choice kSlotsChoices[] = {{"1"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}, {"64"}};
 constexpr Choice kContextChoices[] = {{"8192"}, {"32768"}, {"65536"}, {"131072"}, {"262144"}, {"524288"}, {"1048576"}};
-constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kTpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kCardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b70", "Arc Pro B70 (32 cores, 32 GB)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
@@ -64,7 +64,7 @@ constexpr Setting kEntries[] = {
          "KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool "
          "grows with the slots, up to 4 contexts.\n"
          "\n"
-         "Limits: qwen35 up to 16, llama and flint up to 8. qwen38 takes up to 64 on one, two or four cards; each slot above 16 takes about 0.05 "
+         "Limits: qwen35 and muse_glimmer up to 16, llama and flint up to 8. qwen38 takes up to 64 on one, two or four cards; each slot above 16 takes about 0.05 "
          "GiB of VRAM per card.\n"
          "\n"
          "vLLM: `--max-num-seqs` means the same and is accepted.",
@@ -91,7 +91,8 @@ constexpr Setting kEntries[] = {
      .moves_memory = true, .file = FileScope::model,
      .brief = "How many cards the model runs on.\n"
          "\n"
-         "`2`  both cards; the cards exchange sums every layer\n"
+         "`2`  two cards; they exchange sums every layer\n"
+         "`4`  cards 0-3 (nemochonk, muse_glimmer)\n"
          "`1`  one card (`XEN_CARD`); the other stays free for a second server\n"
          "\n"
          "Gives (2): + decode speed, + prompt reading speed, + KV pool.\n"
@@ -172,6 +173,8 @@ constexpr Setting kEntries[] = {
          "- qwen38 with some experts cold (TP1 / TP2): the same, after the routed experts that fit have taken their place (the drafter's warm-up "
          "room comes out of the hot experts); KV lending "
          "(`--kv-lend`) lends the pool's idle pages to cold experts and gives them back when the KV needs them, so it never holds the pool smaller\n"
+         "\n"
+         "nemochonk has no pool: it allocates max context x slots at load and does not use this setting.\n"
          "\n"
          "Gives (a larger number): + room for long conversations running side by side.\n"
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
@@ -256,7 +259,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_RESERVE", .flag = "--reserve", .label = "VRAM reserve", .group = Group::capacity, .kind = Kind::real,
      .bounds = {.lo = 0, .hi = 30, .choices = kReserveChoices}, .bind = bind<&serve::Options::reserve_gib>(), .unit = "GiB/card", .value_hint = "GIB",
      .moves_memory = true,
-     .brief = "GiB of VRAM kept free on each card after loading.\n"
+     .brief = "GiB of VRAM kept free on each card after loading (nemochonk: at least 0.5).\n"
          "\n"
          "Gives: + room for other programs that need GPU memory, and for the driver.\n"
          "Takes: - hot experts on qwen38 (slower decode and prompts), - auto KV pool on qwen35 / llama / flint.\n"

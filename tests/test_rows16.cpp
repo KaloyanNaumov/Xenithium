@@ -7,6 +7,7 @@
 // launch's shape (9-16 rows: past the live ones) and h rows past the live ones untouched.
 // The same up to 32 rows (dense_gemm's 32-row shape of four 8-row quarters, its
 // two launches at k split 32; the W4A16 C32 form and its swiglu form; a k split 16 case).
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -141,6 +142,70 @@ int main() {
     expect(bad_y == 0 && bad_h == 0 && dirty == 0, "w4a16_gemm_rows / _swiglu n " + std::to_string(wc.n) + " k " + std::to_string(wc.k) + " (k split " +
                                                        std::to_string(ks) + "): 2-32 rows == each row alone, rows past the shape (9-32: the live rows) untouched" +
                                                        (fails.empty() ? "" : " (rows:y/h differ" + fails + ")") + (dirty ? " (" + std::to_string(dirty) + " dirty)" : ""));
+    if (wc.k % k::kW4OffGroup == 0) {
+      // ---- fractional offsets: w = (q + o) s per 256 k, against the symmetric result plus the offset term from the host ----
+      const int go = wc.k / k::kW4OffGroup, gs = wc.k / k::kW4Group;
+      std::vector<sycl::half> ho(static_cast<size_t>(go) * wc.n), hsc(static_cast<size_t>(gs) * wc.n);
+      for (auto &v : ho) v = sycl::half(-8.f + 1.5f * nd(g));
+      q.memcpy(hsc.data(), sc, hsc.size() * 2).wait();
+      auto *off = sycl::malloc_device<sycl::half>(ho.size(), q);
+      q.memcpy(off, ho.data(), ho.size() * 2).wait();
+      std::vector<double> want(ny);
+      double term2 = 0;
+      for (int r = 0; r < kR; ++r) {
+        std::vector<double> sum(gs, 0.0);  // the row's sum per 128 k
+        for (int c = 0; c < wc.k; ++c) sum[c / k::kW4Group] += static_cast<float>(hx[static_cast<size_t>(r) * wc.k + c]);
+        for (int n = 0; n < wc.n; ++n) {
+          float base;
+          std::memcpy(&base, &ref[static_cast<size_t>(r) * wc.n + n], 4);
+          double t = 0;
+          for (int i = 0; i < gs; ++i)
+            t += (static_cast<double>(static_cast<float>(ho[static_cast<size_t>(i / 2) * wc.n + n])) + 8.0) * static_cast<float>(hsc[static_cast<size_t>(i) * wc.n + n]) * sum[i];
+          want[static_cast<size_t>(r) * wc.n + n] = base + t, term2 += t * t;
+        }
+      }
+      k::w4_set_offsets(w, off);
+      for (const bool a8 : {false, true}) {
+        if (a8) k::w4a8_rows_register(w), k::w4a8_rows_reserve(q, wc.k), k::w4a8_rows_set(true);
+        for (int r = 0; r < kR; ++r) {
+          k::w4a16_gemm_rows(q, 1, x + static_cast<size_t>(r) * wc.k, w, sc, y1 + static_cast<size_t>(r) * wc.n, wc.n, wc.k, wc.ks);
+          k::w4a16_gemm_rows_swiglu(q, 1, x + static_cast<size_t>(r) * wc.k, w, sc, silu, h1 + static_cast<size_t>(r) * nh, nh, wc.k, wc.ks);
+        }
+        q.wait();
+        std::vector<uint32_t> one(ny);
+        std::vector<uint16_t> hone(href.size());
+        q.memcpy(one.data(), y1, ny * 4).wait();
+        q.memcpy(hone.data(), h1, hone.size() * 2).wait();
+        double e2 = 0, s2 = 0;
+        for (size_t e = 0; e < ny; ++e) {
+          float v;
+          std::memcpy(&v, &one[e], 4);
+          e2 += (v - want[e]) * (v - want[e]), s2 += want[e] * want[e];
+        }
+        const double rel = std::sqrt(e2 / s2), share = std::sqrt(term2 / s2), tol = a8 ? 2e-2 : 1e-4;
+        size_t differ = 0;
+        for (int rows = 2; rows <= kR; ++rows) {
+          k::w4a16_gemm_rows(q, rows, x, w, sc, y, wc.n, wc.k, wc.ks);
+          k::w4a16_gemm_rows_swiglu(q, rows, x, w, sc, silu, h, nh, wc.k, wc.ks).wait();
+          q.memcpy(got.data(), y, ny * 4).wait();
+          q.memcpy(hgot.data(), h, hgot.size() * 2).wait();
+          for (size_t e = 0; e < static_cast<size_t>(rows) * wc.n; ++e) differ += got[e] != one[e];
+          for (size_t e = 0; e < static_cast<size_t>(rows) * nh; ++e) differ += hgot[e] != hone[e];
+        }
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "%s with fractional offsets n %d k %d: relative rms distance to the host's (q + o) s %.2e (the term: %.2f of the result), 2-32 rows == each row alone (%zu differ)",
+                      a8 ? "W4A8" : "W4A16", wc.n, wc.k, rel, share, differ);
+        expect(rel < tol && share > 0.05 && differ == 0, msg);
+        if (a8) k::w4a8_rows_set(false), k::w4a8_rows_unregister(w);
+      }
+      k::w4_clear_offsets(w);
+      k::w4a16_gemm_rows(q, 8, x, w, sc, y, wc.n, wc.k, wc.ks).wait();
+      q.memcpy(got.data(), y, ny * 4).wait();
+      size_t back = 0;
+      for (size_t e = 0; e < static_cast<size_t>(8) * wc.n; ++e) back += got[e] != ref[e];
+      expect(back == 0, "offsets cleared: the symmetric bits again");
+      sycl::free(off, q);
+    }
     {
       // ---- W4A8 decode: the same matrix registered, int8 activations per (row, 128-k group) ----
       k::w4a8_rows_register(w);

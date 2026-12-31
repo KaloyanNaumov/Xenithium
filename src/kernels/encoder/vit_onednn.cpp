@@ -12,7 +12,6 @@
 #include <chrono>
 #include <format>
 #include <list>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -51,12 +50,20 @@ struct Attn {
   lt q, k, v, scale, out;
 };
 
+// A linear's primitive for one row count. Where the inner dimension is wide (8,960 in Muse's MLP) oneDNN keeps an fp32
+// buffer of the output's size inside the primitive, so primitives of every row count seen would fill the card.
+struct Linear {
+  std::tuple<int, int, int, int, int, int, int> key;
+  dnnl::matmul prim;
+};
+constexpr size_t kLinearsKept = 16;  // two row counts of a tower's eight shapes
+
 struct Dev {
   sycl::queue q;
   dnnl::engine eng;    // primitives
   dnnl::engine geng;   // graph (with the allocator)
   dnnl::stream st, gst;
-  std::map<std::tuple<int, int, int, int, int, int, int>, dnnl::matmul> mm;
+  std::list<Linear> mm;  // most recent first, kLinearsKept at most
   std::list<Attn> attn;  // most recent first
 };
 std::mutex g_mu;
@@ -174,14 +181,22 @@ sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit
   std::lock_guard<std::mutex> lk(g_mu);
   Dev &d = dev_of(q);
   const auto key = std::make_tuple(m, s.n, s.k, s.lda, s.ldo, static_cast<int>(s.act) | (s.bias ? 8 : 0), s.residual ? 1 : 0);
-  auto it = d.mm.find(key);
-  if (it == d.mm.end()) it = d.mm.emplace(key, timed_build([&] { return linear_primitive(d.eng, m, s); })).first;
+  const auto it = std::find_if(d.mm.begin(), d.mm.end(), [&](const Linear &l) { return l.key == key; });
+  if (it != d.mm.end()) {
+    d.mm.splice(d.mm.begin(), d.mm, it);
+  } else {
+    if (d.mm.size() >= kLinearsKept) {
+      q.wait();  // a call still running may use the buffer inside the primitive dropped here
+      d.mm.pop_back();
+    }
+    d.mm.push_front({key, timed_build([&] { return linear_primitive(d.eng, m, s); })});
+  }
   const md omd = rows_md(m, s.n, s.ldo);
   std::unordered_map<int, dnnl::memory> args = {
       {DNNL_ARG_SRC, mem(d, rows_md(m, s.k, s.lda), a)}, {DNNL_ARG_WEIGHTS, mem(d, weights_md(s), w)}, {DNNL_ARG_DST, mem(d, omd, out)}};
   if (bias) args[DNNL_ARG_BIAS] = mem(d, bias_md(s), bias);
   if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(s.act == VitAct::none ? 0 : 1) | DNNL_ARG_SRC_1] = mem(d, omd, res);
-  return dnnl::sycl_interop::execute(it->second, d.st, args);
+  return dnnl::sycl_interop::execute(d.mm.front().prim, d.st, args);
 }
 
 double vit_linear_prepare(sycl::queue &q, std::span<const VitLinearShape> shapes, int max_rows) {

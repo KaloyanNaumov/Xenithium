@@ -5,8 +5,7 @@
 // (text:open_chat_format) and its serving backend (serve:open_backend: loads the model, owns it, warms it up). The
 // model dir supplies the weights, tokenizer.json, the chat template and generation_config.json (sampling defaults and
 // EOS ids).
-#include <execinfo.h>
-#include <unistd.h>
+#include <sys/prctl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -43,7 +43,9 @@
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/tokenizer.hpp"
+#include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/cards.hpp"
+#include "xenithium/util/crash_report.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
@@ -99,29 +101,6 @@ void on_signal(int sig) {
 void install_stop_handlers() {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
-}
-
-// A crash (segfault, abort, bus error, illegal instruction, FP trap) says so in the log with a backtrace before the
-// process dies, instead of only an exit status in the launcher. Async-signal-safe calls only (write, backtrace*), then
-// the default action re-raised (core dump / status 128 + N as before). SIGKILL cannot be caught: the host-RAM watchdog
-// below warns before the kernel's OOM killer sends it.
-void on_fatal(int sig) {
-  char msg[160];
-  const char *name = sig == SIGSEGV ? "SIGSEGV (segmentation fault)" : sig == SIGABRT ? "SIGABRT (abort)" : sig == SIGBUS ? "SIGBUS (bus error)"
-                     : sig == SIGILL ? "SIGILL (illegal instruction)" : sig == SIGFPE ? "SIGFPE (arithmetic trap)" : "fatal signal";
-  const int n = std::snprintf(msg, sizeof msg, "\nserver: crashed on %s (signal %d, exit status %d); backtrace:\n", name, sig, 128 + sig);
-  if (n > 0) (void)!write(STDERR_FILENO, msg, static_cast<size_t>(n));
-  void *frames[64];
-  const int depth = backtrace(frames, 64);
-  backtrace_symbols_fd(frames, depth, STDERR_FILENO);
-  std::signal(sig, SIG_DFL);
-  std::raise(sig);
-}
-
-void install_crash_handlers() {
-  void *warm[1];
-  (void)backtrace(warm, 1);  // loads libgcc now: the first backtrace may allocate, not allowed inside the handler
-  for (int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE}) std::signal(sig, on_fatal);
 }
 
 // Host RAM watchdog: every 5 s; when MemAvailable falls under util:host_mem_low's floor it logs this process's RSS and
@@ -185,7 +164,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
       }
   }
   if (out.empty())
-    for (const char *t : {"<|im_end|>", "<|endoftext|>"})
+    for (const char *t : {"<|im_end|>", "<|endoftext|>", "</s>"})
       if (int32_t id = tok.token_id(t); id >= 0) out.push_back(id);
   return out;
 }
@@ -217,6 +196,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefix_live = o.prefix_live != 0;
   bc.prefix_mark_last = o.pc_mark_last != 0;  // the snapshot store's policy (on by default; 0 / 0 = the plain LRU store)
   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
+  bc.prefix_mark_head = o.pc_mark_head != 0;  // the shared head's snapshot (system message + tools)
   bc.prefix_fork_unshared = xenithium::util::env_flag("XEN_PC_FORK_UNSHARED");  // a switch the server reads (unset = off)
   {  // KV offloading: the CPU primary tier, and the file-system tier behind it when named (the backend opens the store from the
      // same plan; options.cpp refused a bad one)
@@ -260,6 +240,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
+  bc.jump_forward = o.jump_forward != 0;
+  bc.grammar_draft_pick = o.grammar_draft_pick != 0;
+  bc.grammar_match.per_token = std::chrono::milliseconds(o.grammar_match_ms);
   bc.conf_rows = o.conf_rows != 0;
   // The thinking budget: what the engine writes to close a reasoning block, encoded with this checkpoint's tokenizer,
   // and the id of the block's own end token. A tokenizer with neither leaves the engine nothing to inject (no cut).
@@ -534,6 +517,9 @@ int server_main(int argc, char **argv) {
   scfg.otlp_traces_endpoint = otel_url;
   scfg.otlp_protocol = otel_protocol;
   scfg.otel_service_name = otel_service;
+  scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
+  scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
+  scfg.grammar_match = std::chrono::milliseconds(o.grammar_match_ms);
   scfg.eos_ids = eos;
   if (han_set) {
     bool mode_ok = true;
@@ -547,6 +533,11 @@ int server_main(int argc, char **argv) {
                  std::string(text::han::mode_name(scfg.cjk_mask_default)).c_str(), o.stub ? "; the stub engine picks no tokens" : "");
   } else if (o.cjk_mask_default != "auto") {
     std::fprintf(stderr, "server: --cjk-mask-default %s is ignored: --cjk-mask is 0\n", o.cjk_mask_default.c_str());
+  }
+  if (text::xgrammar_available()) {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    scfg.grammar_check = {(self.parent_path() / "xenithium-grammar-check").string(), "--model", o.model_dir};
   }
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
@@ -608,26 +599,19 @@ int server_main(int argc, char **argv) {
   return 0;
 }
 
-// An exception that escapes (a bad option found while the model loads, e.g. a --prefill-a8-keep item or --lm-head int4
-// on a directory without lm_head.qweight) ends the server with its message and exit 1, without an abort's core dump. No
-// unwinding: catching it in main hung in the destructors of the half-built devices and threads.
+// A crash or an exception that escapes (a bad option found while the model loads, e.g. a --prefill-a8-keep item or
+// --lm-head int4 on a directory without lm_head.qweight; an error in the step loop) ends the server with its cause and
+// the stack in the log: util/crash_report.hpp. An exception exits 1 without unwinding: catching it in main hung in the
+// destructors of the half-built devices and threads.
 int main(int argc, char **argv) {
+  // The settings bridge re-starts this program through /proc/self/exe (options.cpp apply_environment), which leaves
+  // the process named "exe" in the kernel's comm: keep the full name, so the launcher's adoption, pgrep and top go
+  // on seeing xenithium-server however the server was brought up (tools/launch/proc.cpp names by argv[0] as well).
+  prctl(PR_SET_NAME, "xenithium-server", 0, 0, 0);
   for (char **e = environ; e && *e; ++e)  // the settings bridge's guard is no setting of the launch
     if (const std::string_view kv = *e; kv.starts_with("XEN_") && !kv.starts_with(std::string(xenithium::server_cli::kSettingsApplied) + "="))
       g_start_env.emplace_back(*e);
-  install_crash_handlers();
+  xenithium::util::install_crash_report("server");
   install_stop_handlers();
-  std::set_terminate([] {
-    if (const std::exception_ptr e = std::current_exception()) {
-      try {
-        std::rethrow_exception(e);
-      } catch (const std::exception &x) {
-        std::fprintf(stderr, "server: %s\n", x.what());
-      } catch (...) {
-        std::fprintf(stderr, "server: unknown exception\n");
-      }
-    }
-    std::_Exit(1);
-  });
   return server_main(argc, argv);
 }

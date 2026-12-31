@@ -170,7 +170,7 @@ A 1-row step commits its state, so no replay is needed.
 | `--lm-head` | kernels |
 |---|---|
 | `auto` | `int4-rescore` when the checkpoint has both an int4 and a dense head |
-| `int4-rescore` | int4 logits (`w4a16_gemm_rows`) → `head_select_tiles` (the top `--lm-head-tiles` 16-column tiles per card) → int8 rescore `dense_gemm_tiles` |
+| `int4-rescore` | int4 logits (`w4a16_gemm_rows`) → `head_select_tiles` (the top `--lm-head-tiles` 16-column tiles per card) → int8 rescore `dense_gemm_tiles`. Without an int4 head in the checkpoint, the int4 rows are made at load |
 | `int8` / `int4` | `dense_gemm` / `w4a16_gemm_rows` |
 
 Every mode finishes with `greedy_pick`.

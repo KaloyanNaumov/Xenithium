@@ -13,11 +13,11 @@
 // (probability p(draft), the most a deterministic draft can get, and the output follows p). So a seeded request writes
 // the same text whatever the draft depth its step gave it (alone, or one of 8 streams).
 //
-// Coupled drafting: a request on the candidate path (temperature > 0, top_k in [1, kMaxCandidates]) draws
-// by Gumbel-max instead, argmax over its kept set of log w + util::gumbel(key, position, token), and hands the same
-// (key, position, 1 / T) to the drafter (draft_noise), which picks argmax of logit / T + the same noise: its draft is
-// then the target's token whenever the two distributions put their noise-perturbed maxima on the same token (the
-// acceptance rises from p(argmax q) toward sum min(p, q)). Still a function of (seed, position) only.
+// Coupled drafting: a sampled request with top_k in [1, kMaxCandidates] (and, for a model that asks for it, one with
+// min_p > 0 or top_p < 1 alone) draws by Gumbel-max instead, argmax over its kept set of log w + util::gumbel(key, position, token), and
+// hands the same (key, position, 1 / T) to the drafter (draft_noise), which picks argmax of logit / T + the same noise:
+// its draft is then the target's token whenever the two distributions put their noise-perturbed maxima on the same
+// token (the acceptance rises from p(argmax q) toward sum min(p, q)). Still a function of (seed, position) only.
 //
 // Speed: with top_k in [1, kMaxCandidates] (the checkpoint default is 20) the row is
 // read once. Only the tokens a modifier touches (logit_bias, the penalties' seen tokens) get
@@ -40,7 +40,8 @@ class Sampler {
   static constexpr int kMaxCandidates = 256;  // top_k up to this reads the row once (candidates)
 
   // prompt: for the repetition penalty (prompt tokens count as seen).
-  Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt);
+  // couple_filtered: a request with min_p or top_p and no top_k is coupled too (StepModel::couples_filtered).
+  Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt, bool couple_filtered = false);
 
   // Picks the next token from one row of logits (`vocab` floats). Fills `lp` (when not
   // null) with the raw logprob of the picked token and the `top_n` best alternatives.
@@ -101,7 +102,7 @@ class Sampler {
     int32_t pick = -1;                             // the greedy pick (T <= 0), else -1
     std::vector<std::pair<int32_t, float>> mods;   // touched tokens and their processed logits
     std::vector<uint8_t> flag;                     // [vocab]: 1 = in mods (cleared after each call)
-    std::vector<float> work;
+    std::vector<float> work, block_max;
     std::vector<int32_t> idx;
     std::vector<double> w;                         // kept tokens' unnormalised weights (parallel to idx)
   };
@@ -119,6 +120,10 @@ class Sampler {
   // left empty (every candidate -inf) needs the full row: speculate_row / sample_cands must not be called then
   // (row.idx.empty() && row.pick < 0); sample_cands returns -1 in that case without drawing.
   bool cands_ok(int T) const;
+  // A constrained request's candidate path (BatchEngine::masked_cands): cands_ok, or greedy (temperature 0, which a
+  // token mask keeps off the device pick) with no modifiers. prepare_cands of a greedy sampler = the best candidate.
+  bool cands_ok_masked(int T) const;
+  bool greedy_pick() const { return p_.temperature <= 0.0f; }
   void prepare_cands(const int32_t *ids, const float *vals, int n, Row &row) const;
   int32_t sample_cands(const int32_t *ids, const float *vals, int n);
 
@@ -139,6 +144,7 @@ class Sampler {
   double uniform() const;
 
   SamplingParams p_;
+  bool couple_filtered_ = false;
   uint64_t key_ = 0;    // the seed, or a random one
   uint64_t n_out_ = 0;  // tokens emitted so far (accept): the position of the next draw
   std::unordered_map<int32_t, int32_t> out_counts_;  // output tokens

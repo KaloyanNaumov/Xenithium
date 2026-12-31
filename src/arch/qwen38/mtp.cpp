@@ -1,8 +1,10 @@
 #include "xenithium/arch/qwen38/mtp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 #include "xenithium/kernels/attention/qsa_ref.hpp"
@@ -70,6 +72,121 @@ std::string mtp_experts_prefix() { return std::string(kMtpLayer) + "mlp.experts.
 
 std::string mtp_expert_name(int expert, const char *proj, const char *part) {
   return mtp_experts_prefix() + std::to_string(expert) + "." + proj + "." + part;
+}
+
+namespace {
+
+// The three projections of one routed expert the drafter reads into the target's expert blob.
+constexpr const char *kMtpProjections[3] = {"gate_proj", "up_proj", "down_proj"};
+
+// The form one expert's one projection is stored in, or nothing when the checkpoint carries none the drafter reads.
+// The order is the one mtp_expert_format's refusal lists: FP8 and g128 before the BF16 `weight` they are stored with.
+std::optional<MtpExpertFormat> expert_form(const model::Checkpoint &ck, int expert, const char *proj) {
+  const auto has = [&](const char *part) { return ck.find(mtp_expert_name(expert, proj, part)) != nullptr; };
+  if (has("qweight")) return MtpExpertFormat::int4_g128;
+  if (has("weight_scale_inv")) return MtpExpertFormat::fp8;
+  if (has("weight_packed")) return MtpExpertFormat::int4_g32;
+  if (const model::TensorInfo *w = ck.find(mtp_expert_name(expert, proj, "weight")); w && w->dtype != model::DType::bf16 && has("weight_scale"))
+    return MtpExpertFormat::int8;
+  if (const model::TensorInfo *w = ck.find(mtp_expert_name(expert, proj, "weight")); w && w->dtype == model::DType::bf16)
+    return MtpExpertFormat::bf16;
+  return std::nullopt;
+}
+
+// A form's name in a refusal: the tensor words are in it, so the reader can look for them in their own index.
+const char *format_word(MtpExpertFormat format) {
+  switch (format) {
+    case MtpExpertFormat::int4_g32: return "int4 g32 (weight_packed)";
+    case MtpExpertFormat::int4_g128: return "int4 g128 (qweight)";
+    case MtpExpertFormat::fp8: return "FP8 (weight + weight_scale_inv)";
+    case MtpExpertFormat::int8: return "int8 (weight + weight_scale)";
+    case MtpExpertFormat::bf16: return "BF16 (weight)";
+  }
+  return "no form the drafter reads";
+}
+
+std::string form_word(const std::optional<MtpExpertFormat> &format) {
+  return format ? format_word(*format) : "nothing the drafter reads";
+}
+
+// The block's experts counted from 0 that carry all three projections in `format`: a block that stops short of the
+// target's count and one whose later experts are in another form both hold fewer than the target has.
+int experts_held(const model::Checkpoint &ck, MtpExpertFormat format, int limit) {
+  int held = 0;
+  while (held < limit) {
+    bool whole = true;
+    for (const char *proj : kMtpProjections) whole = whole && expert_form(ck, held, proj) == format;
+    if (!whole) break;
+    ++held;
+  }
+  return held;
+}
+
+}  // namespace
+
+MtpExpertFormat mtp_expert_format(const model::Checkpoint &ck) {
+  if (const std::optional<MtpExpertFormat> form = expert_form(ck, 0, "gate_proj")) return *form;
+  throw std::runtime_error("qwen38 mtp: the MTP layer's routed experts are in no form the drafter loads (looked for " + mtp_expert_name(0, "gate_proj", "") +
+                           "qweight, weight_packed, weight + weight_scale_inv or a BF16 weight); bake a drafter with xenithium-bake mtp and give "
+                           "its directory");
+}
+
+MtpExpertFormat mtp_check_experts(const model::Checkpoint &ck, int experts) {
+  const MtpExpertFormat format = mtp_expert_format(ck);
+  for (int e = 0; e < experts; ++e) {
+    for (const char *proj : kMtpProjections) {
+      const std::optional<MtpExpertFormat> form = expert_form(ck, e, proj);
+      if (form == format) continue;
+      throw std::runtime_error("qwen38 mtp: " + mtp_experts_prefix() + std::to_string(e) + "." + proj + " is " + form_word(form) +
+                               ", while the MTP layer's expert 0 is " + format_word(format) + " (the block holds " +
+                               std::to_string(experts_held(ck, format, experts)) + " of the model's " + std::to_string(experts) +
+                               " routed experts): the drafter runs on the target's expert kernels, so all of them must be in one form; bake a "
+                               "drafter with xenithium-bake mtp, or serve --mtp self on a checkpoint that leaves the MTP layer unquantised (BF16)");
+    }
+  }
+  return format;
+}
+
+namespace {
+// AutoRound's fp16 scale floor (quant::ar_scale): a group whose scale rounds to 0 in fp16 takes the smallest positive
+// fp16, 2^-24, so its codes stay finite.
+constexpr float kFp16Smallest = 5.9604645e-8f;
+constexpr float kW4CodeMin = -8.f, kW4CodeMax = 7.f;
+constexpr float kW4ExtremeCode = -kW4CodeMin;  // the dominant extreme's code magnitude, 2^(bits - 1)
+
+// One group's AutoRound RTN scale: the dominant extreme on code -8, a tie to the negative side.
+float autoround_rtn_scale(std::span<const float> group) {
+  float wmin = 0.f, wmax = 0.f;
+  for (const float w : group) {
+    wmin = std::min(wmin, w);
+    wmax = std::max(wmax, w);
+  }
+  const float extreme = -wmin >= wmax ? wmin : wmax;
+  const float s = fp16_value(fp16_bits(-extreme / kW4ExtremeCode));
+  return s != 0.f ? s : kFp16Smallest;
+}
+}  // namespace
+
+W4Rows mtp_rtn_g128(std::span<const uint16_t> bf16, int n, int k) {
+  constexpr int G = k::kW4Group;
+  if (n <= 0 || k <= 0 || k % G || bf16.size() != static_cast<size_t>(n) * k)
+    throw std::invalid_argument("mtp_rtn_g128: " + std::to_string(bf16.size()) + " values for [" + std::to_string(n) + "][" + std::to_string(k) +
+                                "] (k must be a multiple of " + std::to_string(G) + ")");
+  W4Rows m;
+  m.n = n, m.k = k, m.G = G;
+  m.q.resize(bf16.size());
+  m.s.resize(static_cast<size_t>(n) * (k / G));
+  std::array<float, G> w{};
+  for (int r = 0; r < n; ++r)
+    for (int g = 0; g < k / G; ++g) {
+      const size_t at = static_cast<size_t>(r) * k + static_cast<size_t>(g) * G;
+      for (int i = 0; i < G; ++i) w[static_cast<size_t>(i)] = k::bf16_value(bf16[at + static_cast<size_t>(i)]);
+      const float s = autoround_rtn_scale(w);
+      m.s[static_cast<size_t>(r) * (k / G) + g] = s;
+      for (int i = 0; i < G; ++i)
+        m.q[at + static_cast<size_t>(i)] = static_cast<int8_t>(std::clamp(std::nearbyint(w[static_cast<size_t>(i)] / s), kW4CodeMin, kW4CodeMax));
+    }
+  return m;
 }
 
 W4Rows mtp_unpack_g32(const uint8_t *pk, const uint16_t *sc, int n, int kd) {

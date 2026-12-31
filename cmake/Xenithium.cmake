@@ -10,10 +10,21 @@ set(XENITHIUM_SYCL_FLAGS
     "-device ${XENITHIUM_SYCL_DEVICE}"
     -Wall -Wextra -Wno-unused-parameter)
 
+# Line tables (the source file and line of every instruction) in the host code of an optimised build: the stack traces
+# of the fatal-error reports read them (util/crash_report.hpp). They add debug sections only: the instructions stay the
+# same bytes. Both flags go to the host compile alone (-Xarch_host), so a SYCL TU's device compile runs with the same
+# arguments as without them (spir64_gen takes no debug info: a plain -gline-tables-only warns there). The prefix map
+# records the engine's paths from the source root, and the report shows one that ccache made relative to the build
+# folder from the source root too: a trace says src/... wherever the tree was built and shows no home folder.
+# Debug and RelWithDebInfo keep their full -g.
+set(XENITHIUM_LINE_TABLES
+    "$<$<CONFIG:Release,MinSizeRel>:SHELL:-Xarch_host -gline-tables-only>"
+    "$<$<CONFIG:Release,MinSizeRel>:SHELL:-Xarch_host \"-fdebug-prefix-map=${PROJECT_SOURCE_DIR}/=\">")
+
 # A target that includes a SYCL / Level Zero header. Every such target needs this itself: linking a SYCL library does
 # not propagate the flags.
 function(xenithium_sycl target)
-  target_compile_options(${target} PRIVATE ${XENITHIUM_SYCL_FLAGS})
+  target_compile_options(${target} PRIVATE ${XENITHIUM_SYCL_FLAGS} ${XENITHIUM_LINE_TABLES})
   target_link_options(${target} PRIVATE ${XENITHIUM_SYCL_FLAGS} -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS})
   target_include_directories(${target} PUBLIC ${PROJECT_SOURCE_DIR}/include)
   if(LevelZero_FOUND)
@@ -27,7 +38,7 @@ endfunction()
 # explicitly (host references must round like IEEE).
 function(xenithium_host target)
   target_include_directories(${target} PUBLIC ${PROJECT_SOURCE_DIR}/include)
-  target_compile_options(${target} PRIVATE -O2 -Wall -Wextra -fp-model=precise)
+  target_compile_options(${target} PRIVATE -O2 -Wall -Wextra -fp-model=precise ${XENITHIUM_LINE_TABLES})
 endfunction()
 
 # xenithium_tool(NAME [HOST] SOURCES f.cpp ... LIBS lib ...): an executable in build/. SYCL unless HOST.

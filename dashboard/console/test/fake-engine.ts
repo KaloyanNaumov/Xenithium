@@ -21,7 +21,7 @@ import type {
   TraceLevel,
 } from '../src/lib/api/types.ts';
 import { catalogue, FLASH, machine, models, moreModels, slots } from './fake/data.ts';
-import { answerFor, devices, shapeOf, TraceRecord } from './fake/trace.ts';
+import { answerFor, devices, hasExample, shapeOf, TraceRecord } from './fake/trace.ts';
 
 const read = (name: string) => readFileSync(new URL(`./recordings/${name}`, import.meta.url), 'utf8');
 const HISTORY = JSON.parse(read('history.json')) as {
@@ -508,6 +508,10 @@ export class FakeEngine {
       asked === null || cap === 'off' ? null : asked === 'full' && cap === 'light' ? 'light' : asked;
     const capped = asked !== null && level !== asked;
     const trace = asked !== null;
+    // The Chat screen's replies are the recording; the Lab's follow the prompt, and a prompt with an example of its
+    // own gets that example in both views (so a chat e2e can ask for LaTeX plain and traced and read what renders).
+    const askedPrompt = (b.messages?.at(-1)?.content ?? '').trim();
+    const reply = hasExample(askedPrompt) ? answerFor(askedPrompt, ANSWER, ANSWERED) : ANSWER;
     let record: TraceRecord | null = null;
     if (level !== null) {
       const prompt = b.messages?.at(-1)?.content ?? '';
@@ -516,8 +520,9 @@ export class FakeEngine {
         id,
         model,
         prompt,
-        // The Chat screen's replies are the recording; the Lab's follow the prompt.
-        answer: askedRaw === true ? ANSWER : answerFor(prompt, ANSWER, ANSWERED),
+        // The Chat screen's replies are the recording, the Lab's follow the prompt; an example prompt keeps its
+        // example in both views.
+        answer: !hasExample(prompt) && askedRaw === true ? ANSWER : answerFor(prompt, ANSWER, ANSWERED),
         cached: 20,
         level,
         capped,
@@ -576,16 +581,16 @@ export class FakeEngine {
         if (own.length > 0) send(chunk({ content: own.join('') }, x('model')));
         await wait(record.pace);
       }
-      i = ANSWER.length;
+      i = reply.length;
     }
     // The reply ends at its token limit, as the engine's does ("length").
-    const limit = Math.min(ANSWER.length, b.max_tokens ?? ANSWER.length);
+    const limit = Math.min(reply.length, b.max_tokens ?? reply.length);
     while (i < limit && open) {
       step++;
       // one step: the accepted drafts, then the model's own token
       const drafts: string[] = [];
-      while (ANSWER[i]?.draft && drafts.length < 3 && i < limit) drafts.push(ANSWER[i++]!.t);
-      const own = ANSWER[i] && !ANSWER[i]!.draft && i < limit ? ANSWER[i++]!.t : null;
+      while (reply[i]?.draft && drafts.length < 3 && i < limit) drafts.push(reply[i++]!.t);
+      const own = reply[i] && !reply[i]!.draft && i < limit ? reply[i++]!.t : null;
       const x = (source: TraceInfo['source']): TraceInfo => ({
         step,
         drafted: 3,
@@ -599,7 +604,7 @@ export class FakeEngine {
       await wait(pace);
     }
     if (!open) return;
-    send(chunk({}, undefined, i < ANSWER.length ? 'length' : 'stop'));
+    send(chunk({}, undefined, i < reply.length ? 'length' : 'stop'));
     const prompt = 620 + (b.messages ?? []).reduce((s, m) => s + Math.ceil(m.content.length / 4), 0);
     send({
       id,

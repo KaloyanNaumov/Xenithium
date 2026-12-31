@@ -48,7 +48,13 @@ namespace xenithium::kernels {
 using gqa_bf16 = sycl::ext::oneapi::bfloat16;
 
 inline constexpr int kGqaSplits = 64;  // most context splits per (row, kv head)
-inline constexpr int kGqaWinSplits = 16;  // a windowed layer's splits (GqaShape::window)
+// A windowed layer's splits (GqaShape::window), one per tile of 64 tokens: the tiles a group of 8 rows can span, at least
+// 16 (arch flint's), at most kGqaWinSplits (arch muse_glimmer's window of 2,048 takes 34).
+inline constexpr int kGqaWinSplits = 40;
+constexpr int gqa_win_splits(int window) {
+  const int span = (window + 8 - 2) / 64 + 2;
+  return span < 16 ? 16 : span;
+}
 // Page-selected decode attention (opt-in). A page's keys are bounded per kv head by their
 // elementwise min / max (GqaCache::kmin / kmax, kept by every K write when allocated); a step with GqaStep::select = B pages
 // scores every page of a segment's context per kv head by the largest over its rows' q heads of the page score below,
@@ -80,10 +86,17 @@ struct GqaShape {
   // Arch flint (Recursive Flint: 32 q / 4 kv heads x 128, grp 8): plain q / k norms (w x norm(x), not (1 + w)); rot 128
   // on its sliding layers, 0 (no positional encoding) on its full ones; window = the sliding layers' tokens (513: the
   // row's own token and the 512 before it; 0 = the whole context); learned sinks (GqaWeights::sinks).
-  // A windowed layer's splits are its tiles: tile t's partial goes to split t % kGqaWinSplits (a row's window spans
-  // <= kGqaWinSplits - 1 tiles, a group of 8 rows one more), so a row's bits stay its own; its KV may be a ring
+  // A windowed layer's splits are its tiles: tile t's partial goes to split t % gqa_win_splits(window) (a row's window spans
+  // one tile less than that, a group of 8 rows all of them), so a row's bits stay its own; its KV may be a ring
   // (GqaCache::ring_pages).
   bool norm_plus1 = true;
+  // Arch muse_glimmer: `gate` selects the sigmoid output gate, but its columns come from a separate
+  // gate_proj appended behind q | k | v (rather than interleaved with q as in qwen35). q / k norms are
+  // weightless (no q_norm / k_norm tensors): gain q_scale for queries, 1 for keys, one bf16 round.
+  // `muse` changes the meaning of gate / qk_norm / q_n without affecting the other archs.
+  bool muse = false;
+  bool norm_weighted = true;
+  float q_scale = 1.f;
   int window = 0;
   // Arch flint: the merge with the splits across its 16 items (each item a quarter of the splits over all
   // 128 dims, the partial o / sums reduced through SLM in item order) instead of every item walking all splits for its
@@ -105,10 +118,20 @@ struct GqaShape {
   bool dec_exact() const { return dec_qk == 0 && dec_p_lo; }
   bool dec_int8_fast() const { return dec_qk == 1 && !dec_p_lo; }  // int8 q.k on the K codes, P hi only (the served auto)
   int hq() const { return q_heads / cards; }
-  int hkv() const { return kv_heads / cards; }
-  int grp() const { return q_heads / kv_heads; }
-  int q_n() const { return hq() * (gate ? 2 : 1) * head_dim; }  // q (| gate) per head
-  int qkv_n() const { return q_n() + 2 * hkv() * head_dim; }    // ... | k | v
+  // This card's kv heads: kv_heads / cards, or with fewer kv heads than cards (arch muse_glimmer TP4: 2 kv heads over 4
+  // cards) the one kv head its q heads read, whole (cards c and c + 1 of a pair hold the same head).
+  int hkv() const { return kv_heads >= cards ? kv_heads / cards : 1; }
+  int grp() const { return hq() / hkv(); }  // this card's q heads per kv head (the model's group where kv_heads >= cards)
+  // the heads split over the cards: whole kv heads per card, or each kv head shared by cards / kv_heads cards that take
+  // equal parts of its q heads
+  bool heads_split() const {
+    return cards >= 1 && kv_heads > 0 && q_heads % kv_heads == 0 && q_heads % cards == 0 &&
+           (kv_heads % cards == 0 || (cards % kv_heads == 0 && (q_heads / kv_heads) % (cards / kv_heads) == 0));
+  }
+  int q_n() const { return hq() * (gate && !muse ? 2 : 1) * head_dim; }  // q (| gate) per head
+  int gate_off() const { return q_n() + 2 * hkv() * head_dim; }          // Muse: gate columns after k | v
+  int qkv_n() const { return q_n() + 2 * hkv() * head_dim + (muse && gate ? hq() * head_dim : 0); }
+  int qstride() const { return (gate && !muse ? 2 : 1) * head_dim; }      // row stride of q in the projection
   int o_k() const { return hq() * head_dim; }
   int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }  // K's element bytes (int8-v4: K int8)
   // int8-v4 = K int8 as int8 KV, V rotated per 32-dim block by H32 / sqrt(32) (vrot.hpp: every attention finish rotates
@@ -270,7 +293,7 @@ sycl::event gqa_bounds_range(sycl::queue &q, const GqaShape &s, const GqaCache &
 sycl::event gqa_select(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows, const gqa_bf16 *qb,
                        int budget, int pos_bound, const GqaScratch &sc, const int32_t *slot_heads = nullptr);
 // host reference of a page's score for one q head (tests): q . mid + spread x |q| . rad on the device's bf16 operands
-float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax);
+float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax, int dim = kQsaDim);
 
 // x bf16 [8][hidden] (rows < `rows` live, the rest finite); out bf16 [rows][hidden]. rope: device bf16
 // [>= cache.max_tokens][64]. wire: null with one card. Every row computes what a step of its own
@@ -313,12 +336,29 @@ struct GqaTrainedPrefill {
   int pitch = 0, rows_per_group = 0;
   const uint32_t *subtiles = nullptr; // low 4 group bits, then 4 per bundle of eight rows; indexed by union walk
 };
+// The pages a row block keeps whose last row lies in page np - 1: `floor`, or num / den of its np pages if that is more
+// (rounded up). A recent window of `recent` pages is always among them: the kGqaSelLocal every selection keeps are in the
+// budget, the rest come on top of it, kGqaSelMax pages in all at the most. A function of the block's absolute position alone, so the pages a row reads do not
+// depend on how its prompt was cut into calls or on where its prefix came from.
+constexpr int gqa_select_budget(int floor, int num, int den, int np) {
+  const int grown = num > 0 ? (np * num + den - 1) / den : 0;
+  return grown > floor ? grown : floor;
+}
+constexpr int gqa_select_total(int floor, int num, int den, int recent, int np) {
+  const int total = gqa_select_budget(floor, num, den, np) + recent - kGqaSelLocal;
+  return total < kGqaSelMax ? total : kGqaSelMax;
+}
+// The rows that share one page set on arch muse_glimmer (its many-row body's smallest work-group).
+inline constexpr int kGqaMuseSelRows = 8;
 struct GqaRowsSelect {
   int pages = 0;  // pages per (row block, kv head) once the call's context passes that many; 0 = dense
   // The block holding the call's last row keeps every page. For the call that ends a prompt: its last rows produce the
   // first reply token, and a shared page set is weakest where one row needs one far page (an exact repeat of an earlier
   // span is copied by one head from one page).
   bool dense_last_block = false;
+  int dense_from = -1;  // every block with a row of the call at or past this one keeps every page too (-1: none)
+  int num = 0, den = 1;  // num > 0: the budget grows with the context to num / den of its pages (gqa_select_budget)
+  int recent = kGqaSelLocal;  // the last pages up to a block's last row that it keeps whatever they score (gqa_select_total)
 };
 struct GqaPageSets {
   uint32_t *keys = nullptr;   // scratch: the pages' score keys, [blocks][hkv][key_stride]
@@ -333,7 +373,7 @@ struct GqaPageSets {
 size_t gqa_page_sets_bytes(const GqaShape &s, int rows_max, int block_rows, int max_tokens, GqaPageSets *layout = nullptr);
 void gqa_page_sets_bind(const GqaShape &s, int rows_max, int block_rows, int max_tokens, void *base, GqaPageSets &sets);
 // Score + select of every row block of m rows of one sequence at pos0 (blocks of block_rows rows, the attention body's;
-// q [m][hq][256] as prep wrote it; the cache's bounds must cover the call's own pages: gqa_bounds_range first).
+// q [m][hq][head_dim] as prep wrote it; the cache's bounds must cover the call's own pages: gqa_bounds_range first).
 sycl::event gqa_select_rows(sycl::queue &q, const GqaShape &s, int m, int pos0, int block_rows, const GqaCache &c, const gqa_bf16 *qb,
                             const GqaRowsSelect &select, const GqaPageSets &sets);
 // m consecutive rows of one sequence at positions pos0 .. pos0 + m - 1 (slot 0). Stage A: q|k|v and o on the
@@ -349,6 +389,7 @@ struct GqaRowsScratch {
   gqa_bf16 *attn = nullptr;  // [rows_max][hq x 256]
   float *partial = nullptr;  // [rows_max][hidden]
   bool qkv_ready = false;    // y already holds x's q|k|v projection (the caller ran it in row parts)
+  bool prep_ready = false;   // the caller also ran every row's prep (gqa_prep_rows)
   bool o_later = false;  // gqa_rows stops with the attention rows in attn; the caller runs gqa_rows_o
   // kGqaAttnSdpa only (gqa_sdpa_scratch_bytes): one kv head's context as contiguous f16 K | V [2][sdpa_tokens][256]
   // (gathered from the pages per call), q and o in f16 [rows_max][hq][256]
@@ -364,7 +405,8 @@ struct GqaRowsScratch {
 // kGqaAttnFa (3, default) gqa_attn_fa, (the staging, one item per (head, 8 rows) with all of o:
 //                  the same bits as kGqaAttnStaged with p_lo).
 // send (wire->split only): null, or the peer's rows of the o projection first and their copy sent on the side
-// queue beside the own rows (as gdn_rows does); the event of the copy is returned in GqaEvents::send.
+// queue beside the own rows (as gdn_rows does); the event of the copy is returned in GqaEvents::send. arch muse_glimmer
+// on the fa body: the attention runs in the same order, so the peer's rows leave before the card attends its own.
 // kGqaAttnSdpa (4) gqa_attn_sdpa (oneDNN's fused GQA attention in f16; head_dim 256 with the gate only; needs
 //                  the sdpa_* scratch).
 // rows_per_group: the staged / fa body's row block (0 = its default). p_lo: the fa body's P as hi + lo bf16 (true, the
@@ -383,6 +425,11 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const gqa_bf16 *x, 
 // offset, the other scratch shared: the calls run in order on the queue) and this once over all rows.
 GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
                      gqa_bf16 *out);
+// gqa_rows' prep (q / k norms, rope, the K / V cache writes) of rows [lo, hi) alone, lo % 4 == 0, from their q|k|v
+// projection in sc.y; pos4 as gqa_rows' (the whole call's). Row by row, so any cut gives the same bits: a caller that
+// projects a call in row parts preps each part behind it, and sets sc.prep_ready once every row is done.
+sycl::event gqa_prep_rows(sycl::queue &q, const GqaShape &s, int lo, int hi, const GqaWeights &w, const GqaCache &c, const gqa_bf16 *rope,
+                          const int32_t *pos4, const GqaRowsScratch &sc);
 // The q / k / v deltas of w.lora for m rows of x (the layer's input, bf16 [m][hidden]) into y, the fp32 q|k|v projection
 // of those rows (row stride w.qkv_n()): for a caller that ran the projection itself. Returns the last launch's event
 // (the default event when the layer has none).
@@ -430,6 +477,20 @@ int gqa_attn_fa_tail();
 // another order than the segment kernels and their merge, so a step it takes differs from them in the last bits.
 void gqa_decode_fa_set(bool on);
 [[nodiscard]] bool gqa_decode_fa();
+
+// Muse's wide attention bodies (process-wide, XEN_FA_MUSE_WIDE / XEN_DEC_MUSE_WIDE; set by the arch at load). They sum
+// in another order than the fa body and the segment kernels, so a step they take differs from those in the last bits.
+// prefill: a prompt call on the int8 KV with the int8-fast numerics, 16 rows per work-item and the softmax as whole
+// matrices (gqa_fa.cpp attn_fa_muse_wide). decode: a step of 2..16 rows of one sequence shares one read of the
+// context (gqa_attn_muse_decode).
+void gqa_muse_wide_set(bool prefill, bool decode);
+[[nodiscard]] bool gqa_muse_wide_prefill();
+[[nodiscard]] bool gqa_muse_wide_decode();
+
+// Muse's decode attention + merge for one segment of 1..16 rows (int8 KV, int8 q.k, P hi): every row shares one read of the
+// context, split over the Xe cores (gqa_fa.cpp attn_fa_muse_wide). part: gqa_part_floats. tree: the record may be a draft tree.
+sycl::event gqa_attn_muse_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
+                                 const gqa_bf16 *qb, float *part, gqa_bf16 *attn, bool tree, sycl::event *merge);
 
 // page_sets (null = every page): each row block walks its pages of gqa_select_rows instead of the
 // whole context (the SEL instances: grp 6 at head_dim 256, 16 / 32 / 40 rows per group; exact numerics on either KV,

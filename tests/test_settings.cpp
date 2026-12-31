@@ -343,6 +343,10 @@ void test_unsupported() {
   const st::Report nine = check_on("llama", {{"XEN_SLOTS", "9"}});
   const st::Finding *slots = finding_on(nine, "XEN_SLOTS");
   expect(slots && slots->message == "between 1 and 8", "an arch's narrower range: llama runs at most 8 slots");
+  expect(!finding_on(check_on("muse_glimmer", {{"XEN_SLOTS", "16"}}), "XEN_SLOTS"), "muse_glimmer runs 16 slots");
+  const st::Report seventeen = check_on("muse_glimmer", {{"XEN_SLOTS", "17"}});
+  const st::Finding *past = finding_on(seventeen, "XEN_SLOTS");
+  expect(past && past->message == "between 1 and 16", "muse_glimmer's slots stop at 16");
   const st::Report zero = check_on("llama", {{"XEN_SLOTS", "0"}});
   const st::Finding *slots0 = finding_on(zero, "XEN_SLOTS");
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");
@@ -426,6 +430,13 @@ void test_tp_split() {
            std::string("qwen35 on one card refuses ") + split + " and names the fix");
   }
   expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", "even"}, {"XEN_TP", "1"}}), "XEN_TP_SPLIT"), "qwen35 on one card takes even");
+  // four cards: nemochonk's, refused by the other archs of the same setting; one card: refused by nemochonk
+  expect(!finding_on(check_on("nemochonk", {{"XEN_TP", "4"}}), "XEN_TP") && !finding_on(check_on("nemochonk", {{"XEN_TP", "2"}}), "XEN_TP") &&
+             finding_on(check_on("nemochonk", {{"XEN_TP", "1"}}), "XEN_TP"),
+         "nemochonk runs on two or four cards");
+  for (const char *arch : {"qwen35", "llama", "flint"})
+    expect(finding_on(check_on(arch, {{"XEN_TP", "4"}}), "XEN_TP") && !finding_on(check_on(arch, {{"XEN_TP", "1"}}), "XEN_TP"),
+           std::string(arch) + " refuses four cards");
   const st::Report malformed35 = check_on("qwen35", {{"XEN_TP_SPLIT", "nonsense"}});
   expect(finding(malformed35, "tp-split.form") != nullptr, "qwen35 refuses a value of no form with the forms it takes");
   // the archs of that runtime without an uneven split refuse any value but even, saying what it takes
@@ -446,6 +457,12 @@ void test_tp_split() {
   const st::Rule &declared_mlp = xenithium::arch::qwen35::backend_rule(xenithium::arch::qwen35::BackendRule::tp_split);
   expect(declared_mlp.id == "tp-split.uneven-mlp" && declared_mlp.backend_checked && declared_mlp.keys.front() == "XEN_TP_SPLIT",
          "the dense runtime's uneven-split refusal is a declared rule");
+}
+
+void test_mtp_expert_set_rule() {
+  const st::Rule &mtp_set = xenithium::arch::qwen38::backend_rule(xenithium::arch::qwen38::BackendRule::mtp_experts);
+  expect(mtp_set.id == "mtp.expert-set" && mtp_set.backend_checked && mtp_set.keys.front() == "XEN_MTP",
+         "the backend's refusal of an MTP layer's expert set is a declared rule, so the server ends on it as an option");
 }
 
 void test_unread_flags() {
@@ -843,6 +860,7 @@ int main() {
   test_unsupported();
   test_cjk_mask();
   test_tp_split();
+  test_mtp_expert_set_rule();
   test_unread_flags();
   test_qwen38_lm_head();
   test_moe_gguf_launch();

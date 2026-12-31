@@ -16,6 +16,7 @@
 #include <sycl/sycl.hpp>
 
 #include "w4a16_c32.hpp"
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 
@@ -25,7 +26,9 @@ namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = esimd::xmx;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-inline constexpr int kScaleLd = 32;  // the scales' layout: fp32 [k / 128][32 rows]
+inline constexpr int kScaleLd = 32;  // the scales' layout: fp32 [k / 128][32 rows], then the codes' group sums [k / 128][32 rows]
+// a matrix's scales with its fractional offsets: the sums quant() wrote behind the activation scales
+inline w4::W4Scales scales_of(const uint8_t *w, const sycl::half *sc, const float *as, int k) { return {sc, w4_offsets(w), as + static_cast<size_t>(k / kW4Group) * kScaleLd}; }
 
 // the instance's rows for a step of `live` rows (1..32)
 constexpr int rows_of(int live) { return live <= 4 ? 4 : live <= 8 ? 8 : live <= 16 ? 16 : live <= 24 ? 24 : 32; }
@@ -47,12 +50,14 @@ inline sycl::event quant(sycl::queue &q, int live, const bf16 *a, int k, int8_t 
       const esimd::simd<int8_t, kW4Group> cd = t;
       esimd::block_store<int8_t, kW4Group>(codes + at, cd);
       scales[static_cast<size_t>(g) * kScaleLd + r] = sv;
+      const esimd::simd<int32_t, kW4Group> ci = cd;
+      scales[static_cast<size_t>(ng + g) * kScaleLd + r] = static_cast<float>(esimd::reduce<int32_t>(ci, std::plus<>()));  // (the fractional offsets' sums)
     });
   });
 }
 
 template <int R>
-inline void groups(esimd::simd<float, R * kW4Width> &acc, const uint8_t *a8, const float *as, int k, int live, const uint8_t *w, const sycl::half *sc, int n,
+inline void groups(esimd::simd<float, R * kW4Width> &acc, const uint8_t *a8, const float *as, int k, int live, const uint8_t *w, w4::W4Scales sc, int n,
                    int ntiles, int tile, int g0, int g1) SYCL_ESIMD_FUNCTION {
   static_assert(R == 4 || R == 8 || R == 16 || R == 24 || R == 32, "W4A8 rows: 4 / 8 / 16 / 24 / 32 rows");
   constexpr int NC = (R + 7) / 8, RC = R >= 8 ? 8 : R;  // chains, rows per chain
@@ -75,9 +80,11 @@ inline void groups(esimd::simd<float, R * kW4Width> &acc, const uint8_t *a8, con
             cur, bc, esimd::simd<uint8_t, RC * 32>(at.template select<RC * 32, 1>(ch * 8 * 32).read()));
       }
     }
+    esimd::simd<float, R * kW4Width> gf = gs;
+    w4::add_offsets<R>(gf, sc, n, tile, g);
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      const esimd::simd<float, kW4Width> f = esimd::simd<int32_t, kW4Width>(gs.template select<kW4Width, 1>(r * kW4Width).read());
+      const esimd::simd<float, kW4Width> f = gf.template select<kW4Width, 1>(r * kW4Width).read();
       acc.template select<kW4Width, 1>(r * kW4Width) += f * (scale * static_cast<float>(sa[r]));
     }
   }
@@ -86,7 +93,7 @@ inline void groups(esimd::simd<float, R * kW4Width> &acc, const uint8_t *a8, con
 template <int KS, int R>
 class Gemm;
 template <int KS, int R>
-sycl::event launch(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event launch(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   const int ntiles = n / kW4Width, ng = k / kW4Group;
   constexpr int kAcc = R * kW4Width;
   return q.submit([&](sycl::handler &h) {
@@ -104,7 +111,7 @@ sycl::event launch(sycl::queue &q, int live, const uint8_t *a8, const float *as,
 template <int KS, int R>
 class Glu;
 template <int KS, int R>
-sycl::event launch_glu(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half,
+sycl::event launch_glu(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half,
                        int k) {
   const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width;
   const int ng = k / kW4Group;
@@ -137,14 +144,14 @@ sycl::event launch_glu(sycl::queue &q, int live, const uint8_t *a8, const float 
 }
 
 template <int R>
-sycl::event gemm_r(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ks) {
+sycl::event gemm_r(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k, int ks) {
   if (ks >= 16) return launch<16, R>(q, live, a8, as, w, sc, c, n, k);
   if (ks >= 8) return launch<8, R>(q, live, a8, as, w, sc, c, n, k);
   if (ks >= 4) return launch<4, R>(q, live, a8, as, w, sc, c, n, k);
   if (ks >= 2) return launch<2, R>(q, live, a8, as, w, sc, c, n, k);
   return launch<1, R>(q, live, a8, as, w, sc, c, n, k);
 }
-inline sycl::event gemm(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ks) {
+inline sycl::event gemm(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k, int ks) {
   switch (rows_of(live)) {
     case 4: return gemm_r<4>(q, live, a8, as, w, sc, c, n, k, ks);
     case 8: return gemm_r<8>(q, live, a8, as, w, sc, c, n, k, ks);
@@ -154,7 +161,7 @@ inline sycl::event gemm(sycl::queue &q, int live, const uint8_t *a8, const float
   }
 }
 template <int R>
-sycl::event glu_r(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k,
+sycl::event glu_r(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half, int k,
                   int ks) {
   if (ks >= 16) return launch_glu<16, R>(q, live, a8, as, w, sc, tab, h, n_half, k);
   if (ks >= 8) return launch_glu<8, R>(q, live, a8, as, w, sc, tab, h, n_half, k);
@@ -162,7 +169,7 @@ sycl::event glu_r(sycl::queue &q, int live, const uint8_t *a8, const float *as, 
   if (ks >= 2) return launch_glu<2, R>(q, live, a8, as, w, sc, tab, h, n_half, k);
   return launch_glu<1, R>(q, live, a8, as, w, sc, tab, h, n_half, k);
 }
-inline sycl::event glu(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half,
+inline sycl::event glu(sycl::queue &q, int live, const uint8_t *a8, const float *as, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half,
                        int k, int ks) {
   switch (rows_of(live)) {
     case 4: return glu_r<4>(q, live, a8, as, w, sc, tab, h, n_half, k, ks);

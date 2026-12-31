@@ -10,6 +10,19 @@
 
 namespace xenithium::arch::qwen35 {
 
+namespace {
+class HeadSoftcapK;
+// Muse's head post-processing: the multiplier is applied in f32 after the GEMM (the final norm is a
+// plain gain), then cap * tanh(x / cap). cap <= 0 is an identity for the other archs.
+sycl::event softcap(sycl::queue &q, float *logits, int n, float cap, float mult) {
+  return q.parallel_for<HeadSoftcapK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::item<1> it) {
+    const size_t i = it.get_linear_id();
+    const float x = logits[i] * mult;
+    logits[i] = cap > 0.f ? cap * sycl::tanh(x / cap) : x;
+  });
+}
+}  // namespace
+
 size_t HeadBytes::total() const {
   return card_alloc_bytes(res) + card_alloc_bytes(xn) + card_alloc_bytes(logits) + card_alloc_bytes(tokens) + card_alloc_bytes(pick_scratch) +
          card_alloc_bytes(select_scratch) + card_alloc_bytes(tiles) + wire_inbox.value_or(0) + card_alloc_bytes(wire_step) + card_alloc_bytes(wire_error);
@@ -34,18 +47,29 @@ HeadBytes Head::bytes_of(const Config &cfg, int cards, bool int8_copy, int rows)
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool int8_copy, int rows) : fab_(fab), rows_(rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("qwen35 head: rows 1..kRows");
   const int C = static_cast<int>(fab.size());
-  if (C > 2) throw std::runtime_error("qwen35 head: the pick wire pairs exactly two cards");
+  if (C > 2 && C != 4) throw std::runtime_error("qwen35 head: the pick wire pairs two cards or joins four (two hops)");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("qwen35 head: vocab does not split into 16-row tiles per card");
   hidden_ = cfg.hidden;
   vpc_ = card_vocab(cfg, C);
-  eps_ = static_cast<float>(cfg.rms_eps);
-  plain_ = cfg.flint ? 2 : !cfg.norm_offset ? 1 : 0;  // arch llama: bf16(w x bf16(norm(x))); arch flint: bf16(w x norm(x))
+  muse_ = cfg.muse;
+  embed_eps_ = static_cast<float>(cfg.rms_eps);
+  eps_ = static_cast<float>(cfg.rms_eps);  // the final norm uses rms_norm_eps, not post_norm_eps
+  plain_ = cfg.muse ? 2 : cfg.flint ? 2 : !cfg.norm_offset ? 1 : 0;  // llama: w x bf16(norm(x)); flint / Muse: bf16(w x norm(x))
+  soft_cap_ = cfg.muse_logit_cap;
+  soft_mult_ = cfg.muse_out_mult;
   const std::string P = cfg.prefix;
   const HeadBytes bytes = bytes_of(cfg, C, int8_copy, rows_);
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     auto get = [&](const std::string &n) -> const load::DeviceTensor & { return dense.at(c, n); };
+    if (muse_) {  // weightless embedding RMS norm: plain 2 with a gain of one
+      auto &q0 = fab.compute(static_cast<size_t>(c));
+      bf16 *one = static_cast<bf16 *>(fab.alloc(static_cast<size_t>(c), static_cast<size_t>(hidden_) * sizeof(bf16)));
+      std::vector<bf16> host_one(static_cast<size_t>(hidden_), static_cast<bf16>(1.f));
+      q0.memcpy(one, host_one.data(), host_one.size() * sizeof(bf16)).wait();
+      embed_one_.push_back(one);
+    }
     if (cfg.flint) {  // the 8-bit table + its group scales / biases (replicated raw)
       embed8_ = true;
       vocab_ = cfg.vocab;
@@ -94,7 +118,8 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     q.memset(k.res, 0, bytes.res);
     q.memset(k.xn, 0, bytes.xn);
     if (C > 1) {
-      k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
+      k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
+      if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // hop 2: the other pair
       std::vector<uint32_t> empty(kPickWireInboxBytes / sizeof(uint32_t), kernels::kMailEmpty);
       q.memcpy(k.wire.inbox, empty.data(), kPickWireInboxBytes).wait_and_throw();  // empty is stack-local: finish the copy before scope exit
       q.memset(k.wire.step, 0, *bytes.wire_step);
@@ -110,6 +135,8 @@ Head::~Head() {
     for (void *p : {(void *)k.res, (void *)k.xn, (void *)k.logits, (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step,
                     (void *)k.wire.error, k.sel_scratch, (void *)k.tiles, (void *)k.han_bits})
       if (p) fab_.release(p);
+  for (const bf16 *one : embed_one_)
+    if (one) fab_.release(const_cast<bf16 *>(one));
   if (ids_host_) fab_.release(ids_host_);
   if (han_host_) fab_.release(han_host_);
 }
@@ -128,10 +155,14 @@ sycl::event Head::gather(int c, const int32_t *ids, int rows, bf16 *out) { retur
 
 sycl::event Head::gather_on(sycl::queue &q, int c, const int32_t *ids, int rows, bf16 *out) const {
   const size_t k = static_cast<size_t>(c);
-  if (embed8_) return kernels::embed_aff8(q, rows, ids, e8_[k], e8s_[k], e8b_[k], vocab_, hidden_, out, hidden_);
   const int32_t vocab = static_cast<int32_t>(vocab_);  // ids outside the table clamp to row 0
-  if (!ext_.empty()) return kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_, vocab, ext_rows_);  // the image rows (set_ext)
-  return kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out, vocab);
+  sycl::event ev;
+  if (embed8_) ev = kernels::embed_aff8(q, rows, ids, e8_[k], e8s_[k], e8b_[k], vocab_, hidden_, out, hidden_);
+  else if (!ext_.empty()) ev = kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_, vocab, ext_rows_);  // the image rows (set_ext)
+  else ev = kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out, vocab);
+  // Muse normalizes token embeddings with a weightless RMS norm (gain 1, plain 2's one bf16 round).
+  if (muse_) return kernels::rms_norm(q, rows, hidden_, out, nullptr, nullptr, embed_one_[k], embed_eps_, out, 2);
+  return ev;
 }
 
 void Head::final_norm(int rows) {
@@ -195,11 +226,17 @@ void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits, bool han) {
   else e.lm = lm_gemm(q, rows, x, lm_[c], logits);
   if (mask) han_run(c, rows, logits);  // before the shortlist: the tiles are picked from the masked row
   e.selmax = e.sel = e.rescore = e.lm;
-  if (mode_ != HeadMode::rescore) return;
-  Card &k = cards_[c];
-  e.sel = kernels::head_select_tiles(q, logits, vpc_, rows, vpc_, tiles_, k.sel_scratch, k.tiles, &e.selmax);
-  e.rescore = kernels::dense_gemm_tiles(q, rows, x, lm8_[c], logits, k.tiles, tiles_ * kernels::head_select_parts(vpc_));
-  if (mask) han_run(c, rows, logits);  // the rescore wrote the selected tiles from the unmasked int8 rows
+  const bool rescore = mode_ == HeadMode::rescore;
+  if (rescore) {
+    Card &k = cards_[c];
+    e.sel = kernels::head_select_tiles(q, logits, vpc_, rows, vpc_, tiles_, k.sel_scratch, k.tiles, &e.selmax);
+    e.rescore = kernels::dense_gemm_tiles(q, rows, x, lm8_[c], logits, k.tiles, tiles_ * kernels::head_select_parts(vpc_));
+  }
+  // after every GEMM (including the rescore patch) and before the pick
+  const bool soft = soft_cap_ > 0.f || soft_mult_ != 1.f;
+  if (soft) e.soft = softcap(q, logits, rows * vpc_, soft_cap_, soft_mult_);
+  // the rescore wrote the selected tiles from the unmasked int8 rows, and the soft cap would make a denied -inf finite
+  if (mask && (rescore || soft)) han_run(c, rows, logits);
 }
 
 void Head::lm_pick(int rows) {

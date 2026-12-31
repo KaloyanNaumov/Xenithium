@@ -462,6 +462,10 @@ source) and search.
 **Chat** (Use): talk to the served model.
 - Conversations stay in this browser only. Sampling can be set per chat. The answer's footer shows its speed, tokens
   and cost; **Show how it was generated** marks which tokens came from the model and which from the drafter.
+- Answers are typeset: `$...$`, `\( ... \)` and a whole-paragraph `$$ ... $$` or `\[ ... \]` become a formula
+  (KaTeX, bundled — the console needs no network); money like `$5 and $6` stays text and an answer that does not
+  parse shows its LaTeX source. With **Show how it was generated** on, a formula stays one unit: the piece that
+  began it owns its colour and its hover note; a whole-block formula shows uncoloured.
 
 **Console settings** (link under the side menu): where the console keeps its files, and what this browser keeps (unsaved
 edits, the last 15 minutes of live numbers).

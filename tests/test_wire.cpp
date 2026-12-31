@@ -28,6 +28,11 @@ namespace k = xenithium::kernels;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 static int g_checks = 0, g_fail = 0;
+// the pieces of the peer's rows: from 2,048 rows two, on a multiple of 64 rows, none under the library GEMMs' row threshold
+static_assert(k::pair_split_send_pieces(2047, 256) == 1 && k::pair_split_send_pieces(2048, 1024) == 2 && k::pair_split_send_pieces(2048, 2048) == 1);
+static_assert(k::pair_split_send_piece_rows({8, 2059}, 0, 2).hi == 1032 && k::pair_split_send_piece_rows({8, 2059}, 1, 2).lo == 1032 &&
+              k::pair_split_send_piece_rows({8, 2059}, 1, 2).hi == 2059);
+
 static void expect(bool ok, const std::string &what) {
   ++g_checks;
   if (!ok) ++g_fail;
@@ -138,7 +143,9 @@ static void test_quad(const xenithium::l0::Loader &loader) {
 static void test_quad_split(const xenithium::l0::Loader &loader, bool host_flags = false) {
   constexpr int kC = 4, kNMax = 2560, kCalls = 2;
   constexpr uint32_t kUnread = 0xffffffffu;
-  const int rows_max = host_flags ? 24 : 1040;
+  // 1034: ceil(1034 / 4) = 259 is not a step of 4, so the step-4 slots round up (to the 260-row quarters of 1031 rows)
+  const int rows_max = host_flags ? 24 : 1034, kRowsMax = rows_max;
+  constexpr xenithium::rt::PairRows kStep4{.step = 4};
   xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
   float *part[kC], *addp[kC], *adds[kC];
   bf16 *out[kC];
@@ -153,7 +160,7 @@ static void test_quad_split(const xenithium::l0::Loader &loader, bool host_flags
     out[c] = static_cast<bf16 *>(f.alloc(c, size_t(rows_max) * kNMax * 2));
     k::PairSplit &s = sp[c];
     s.cards = kC, s.card = c, s.rows_max = rows_max, s.n_max = kNMax;
-    s.recv = static_cast<float *>(f.alloc(c, k::pair_split_recv_elems(rows_max, kNMax, kC) * 4));
+    s.recv = static_cast<float *>(f.alloc(c, k::pair_split_recv_elems(rows_max, kNMax, kC, c, kStep4) * 4));  // (the larger slots)
     s.flags = static_cast<uint32_t *>(f.alloc_mailbox(c, k::kPairSplitFlagBytes, host_flags));
     q.memset(s.flags, 0, k::kPairSplitFlagBytes).wait();
     if (host_flags) {
@@ -177,13 +184,27 @@ static void test_quad_split(const xenithium::l0::Loader &loader, bool host_flags
     bool b16, add;
     const char *name;
   };
+  for (const int step : {1, 4})  // PairSplit::rows.step: 4 rounds the quarter cuts (Muse's W4A8 codes)
   for (const Mode md : {Mode{false, false, "fp32"}, Mode{true, false, "bf16"}, Mode{false, true, "fp32 + add"}})
     for (const int n : {2560, 1152})
-      for (const int rows : {24, 61, 256, 1031})
+      for (const int rows : {24, 61, 256, 1031, 1034})
         for (const int path : {0, 1, 2}) {  // pair_split_rows; send + finish + wait; send + finish (owner) + share + wait
           if (host_flags && (n != 2560 || rows != 24)) continue;
           const bool producers = path >= 1, owner = path == 2;
           if (md.b16 && n % 256) continue;  // the bf16 wire takes n % 256 == 0
+          if (step > 1 && (md.add || n != 2560)) continue;  // (the step changes the rows only)
+          k::PairSplit cut = sp[0];
+          cut.rows.step = step;
+          int covered = 0, empty = 0;
+          for (int d = 0; d < kC; ++d) {
+            const k::RowRange r = k::pair_split_owner_rows(cut, d, rows);
+            empty += r.hi <= r.lo, covered += r.lo == covered ? r.hi - r.lo : -1000000;
+            empty += r.hi - r.lo > static_cast<int>(k::pair_split_recv_elems(kRowsMax, kNMax, kC, d, cut.rows) / kC / kNMax);
+          }
+          if (path == 0)
+            expect(covered == rows && empty == 0 && (step == 1 || k::pair_split_aligned(cut, rows, step)),
+                   "pair_split four cards, step " + std::to_string(step) + ", " + std::to_string(rows) +
+                       " rows: the quarters cover the rows in order, none empty or past its slot, every cut a whole step");
           constexpr uint16_t kPoison = 0x7fc1;  // what the rows no copy may touch hold before an owner-only sum
           size_t bad = 0, differ = 0, touched = 0;
           for (int call = 0; call < kCalls; ++call) {
@@ -209,7 +230,7 @@ static void test_quad_split(const xenithium::l0::Loader &loader, bool host_flags
             k::PairSplitAdd ad[kC];
             for (int c = 0; c < kC; ++c) {
               qs[c] = &f.compute(c), sd[c] = &side[static_cast<size_t>(c)], pp[c] = part[c], oo[c] = out[c];
-              ss[c] = sp[c], ss[c].bf16 = md.b16;
+              ss[c] = sp[c], ss[c].bf16 = md.b16, ss[c].rows.step = step;
               ad[c] = k::PairSplitAdd{addp[c], adds[c]};
             }
             if (!producers) {
@@ -271,7 +292,7 @@ static void test_quad_split(const xenithium::l0::Loader &loader, bool host_flags
           }
           static const char *const kPaths[] = {"pair_split_rows", "send + finish + wait, side queues", "send + finish (owner rows) + share + wait"};
           expect(bad == 0 && differ == 0 && touched == 0 && e == 0, std::string(host_flags ? "host flags: " : "") + "pair_split four cards (" + kPaths[path] +
-                                                        "), " + md.name + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " + std::to_string(kCalls) +
+                                                        "), " + md.name + (step > 1 ? ", step " + std::to_string(step) : std::string()) + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " + std::to_string(kCalls) +
                                                         " calls: every card == host (p0 + p1) + (p2 + p3)" + (bad ? " (" + std::to_string(bad) + " differ)" : "") +
                                                         (differ ? " (cards disagree in " + std::to_string(differ) + ")" : "") +
                                                         (touched ? " (an owner-only sum wrote " + std::to_string(touched) + " words of other owners' rows)" : "") +
@@ -809,10 +830,10 @@ static void test_owner(const xenithium::l0::Loader &loader, const int kC) {
 // card's rows of out untouched), then the owners' share. recv and stage are allocated at the sizes the split gives.
 static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
   namespace rt = xenithium::rt;
-  constexpr int kC = 2, kRowsMax = 1040, kNMax = 2560, kCalls = 2, kSplits = 4;
+  constexpr int kC = 2, kRowsMax = 1040, kNMax = 2560, kCalls = 2, kSplits = 5;
   // the halves first (the reference), then the divisions by weight
   const rt::PairRows splits[kSplits] = {rt::PairRows{}, rt::PairRows{.weight = {89600, 48000}}, rt::PairRows{.weight = {48000, 89600}},
-                                        rt::PairRows{.weight = {9, 1}}};
+                                        rt::PairRows{.weight = {9, 1}}, rt::PairRows{.step = 4}};
   xenithium::Fabric f(loader, {0, 1}, false);
   float *part[kC], *addp[kC], *adds[kC];
   bf16 *out[kC];
@@ -890,7 +911,7 @@ static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
   for (const Mode md : {Mode{false, false, "fp32"}, Mode{true, false, "bf16"}, Mode{false, true, "fp32 + add"}})
     for (const int n : {2560, 1152})
       for (const int rows : {24, 61, 256, 1031})
-        for (const int path : {0, 1, 2}) {  // pair_split_rows; send + finish + wait; send + finish (owner) + share + wait
+        for (const int path : {0, 1, 2, 3}) {  // pair_split_rows; send + finish + wait; send + finish (owner) + share + wait; send in pieces + finish + wait
           if (md.b16 && n % 256) continue;  // the bf16 wire takes n % 256 == 0
           constexpr uint16_t kPoison = 0x7fc1;  // what the rows no copy may touch hold before an owner-only sum
           size_t off_host = 0, off_halves = 0, cards_differ = 0, touched = 0;
@@ -922,8 +943,13 @@ static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
               }
               if (path == 0) {
                 k::pair_split_rows(qs, rows, n, pp, oo, ss, seq[v], md.add ? ad : nullptr);
-              } else if (path == 1) {
-                for (int c = 0; c < kC; ++c) k::pair_split_send(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v]);
+              } else if (path == 1 || path == 3) {
+                for (int c = 0; c < kC; ++c) {
+                  if (path == 1) k::pair_split_send(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v]);
+                  const k::RowRange peer = k::pair_split_owner_rows(ss[c], 1 - c, rows);
+                  for (int i = 0; path == 3 && i < 3; ++i)
+                    k::pair_split_send_piece(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v], {peer.lo + peer.rows() * i / 3, peer.lo + peer.rows() * (i + 1) / 3});
+                }
                 k::pair_split_finish(qs, sd, rows, n, pp, oo, ss, seq[v], md.add ? ad : nullptr, k::SplitRows::deferred);
                 for (int c = 0; c < kC; ++c) k::pair_split_wait(*qs[c], ss[c], seq[v]);
               } else {
@@ -967,7 +993,7 @@ static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
           }
           uint32_t e[kC];
           for (int c = 0; c < kC; ++c) f.compute(c).memcpy(&e[c], err[c], 4).wait();
-          static const char *const kPaths[] = {"pair_split_rows", "send + finish + wait, side queues", "send + finish (owner rows) + share + wait"};
+          static const char *const kPaths[] = {"pair_split_rows", "send + finish + wait, side queues", "send + finish (owner rows) + share + wait", "send in 3 pieces + finish + wait"};
           expect(off_host == 0 && off_halves == 0 && cards_differ == 0 && touched == 0 && e[0] == 0 && e[1] == 0,
                  std::string("pair split by card, ") + md.name + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " + kPaths[path] + ", " +
                      std::to_string(kSplits) + " divisions x " + std::to_string(kCalls) + " calls: every division == the halves == the host, both cards alike" +

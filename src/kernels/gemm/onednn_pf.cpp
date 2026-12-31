@@ -9,6 +9,7 @@
 // The int8 dense matrices (pf_dense's oneDNN route, onednn_i8_pf below) are repacked per call from the VNNI blocks.
 #include <dnnl.hpp>
 #include <dnnl_sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -21,6 +22,8 @@
 #include <unordered_map>
 
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -78,6 +81,17 @@ struct Dev {
   uint64_t dstamp[kDenseSlotsMax] = {};
   uint64_t dclock = 0;
   uint32_t *diff = nullptr;  // onednn_words_differ's counter
+  // fractional offsets (w4_set_offsets): each matrix's (o + 8) s in bf16 [k/256][n], and A's row sums per 256-k group
+  struct Off {
+    bf16 *b = nullptr;  // (o + 8) s
+    sycl::half *s = nullptr;  // s [k/256][n] (the g128 rows hold each scale twice)
+    int n = 0, k = 0;  // the matrix the tables belong to
+  };
+  std::unordered_map<const uint8_t *, Off> corr;
+  bf16 *rsum = nullptr;
+  size_t rcap = 0;
+  float *s2scr = nullptr;  // the activation scales [m][k/256]
+  size_t s2cap = 0;
 };
 std::mutex g_mu;
 std::vector<std::unique_ptr<Dev>> g_devs;
@@ -261,16 +275,17 @@ dnnl::matmul &prim_i8(Dev &d, int mode, int m, int n, int k, int lda, bool scale
 
 // C = A8 (m x k s8, scales [k/128][lds] fp32 group-major). W (n x k s4 at w, scales s [k/128] rows of stride lds_w)
 // into dst (dst_dt, row stride ldd); post: 0 none, 1 swish, 2 multiply by mul (bf16 [m][ldmul]).
-dnnl::matmul &prim(Dev &d, int m, int n, int k, int lds, int lds_w, dt dst_dt, int ldd, int post, int ldmul) {
-  const std::string kk = key("mm", {m, n, k, lds, lds_w, static_cast<int>(dst_dt), ldd, post, ldmul});
+dnnl::matmul &prim(Dev &d, int m, int n, int k, int lds, int lds_w, dt dst_dt, int ldd, int post, int ldmul, int G = 128) {
+  const std::string kk = key("mm", {G, m, n, k, lds, lds_w, static_cast<int>(dst_dt), ldd, post, ldmul});
   auto it = d.prims.find(kk);
   if (it != d.prims.end()) return it->second;
   dnnl::primitive_attr attr;
-  attr.set_scales(DNNL_ARG_SRC, 3, {1, 128}, dt::f32);
-  attr.set_scales(DNNL_ARG_WEIGHTS, 3, {128, 1}, dt::f16);
+  attr.set_scales(DNNL_ARG_SRC, 3, {1, G}, dt::f32);
+  attr.set_scales(DNNL_ARG_WEIGHTS, 3, {G, 1}, dt::f16);
   dnnl::post_ops po;
   if (post == 1) po.append_eltwise(dnnl::algorithm::eltwise_swish, 1.f, 0.f);
   if (post == 2) po.append_binary(dnnl::algorithm::binary_mul, dnnl::memory::desc({m, n}, dt::bf16, dnnl::memory::dims{ldmul, 1}));
+  if (post == 3) po.append_sum(1.f);  // onto put_offsets' term
   if (post) attr.set_post_ops(po);
   const dnnl::memory::desc smd({m, k}, dt::s8, dnnl::memory::dims{k, 1});
   const dnnl::memory::desc wmd({k, n}, dt::s4, tag::ba);
@@ -281,17 +296,71 @@ dnnl::matmul &prim(Dev &d, int m, int n, int k, int lds, int lds_w, dt dst_dt, i
 }
 
 sycl::event run(Dev &d, dnnl::matmul &mm, int m, int n, int k, const int8_t *aq, const float *as, int lds, const uint8_t *w, const sycl::half *s, int lds_w,
-                void *dst, dt dst_dt, int ldd, const bf16 *mul, int ldmul) {
+                void *dst, dt dst_dt, int ldd, const bf16 *mul, int ldmul, int G = 128) {
   using namespace dnnl;
   auto mk = [&](const memory::desc &md, const void *p) { return sycl_interop::make_memory(md, d.eng, sycl_interop::memory_kind::usm, const_cast<void *>(p)); };
   std::unordered_map<int, memory> args{
       {DNNL_ARG_SRC, mk(memory::desc({m, k}, dt::s8, memory::dims{k, 1}), aq)},
       {DNNL_ARG_WEIGHTS, mk(memory::desc({k, n}, dt::s4, tag::ba), w)},
       {DNNL_ARG_DST, mk(memory::desc({m, n}, dst_dt, memory::dims{ldd, 1}), dst)},
-      {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, mk(memory::desc({m, k / 128}, dt::f32, tag::ab), as)},
-      {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, mk(memory::desc({k / 128, n}, dt::f16, memory::dims{lds_w, 1}), s)}};
+      {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, mk(memory::desc({m, k / G}, dt::f32, tag::ab), as)},
+      {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, mk(memory::desc({k / G, n}, dt::f16, memory::dims{lds_w, 1}), s)}};
   if (mul) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1] = mk(memory::desc({m, n}, dt::bf16, memory::dims{ldmul, 1}), mul);
   return sycl_interop::execute(mm, d.st, args);
+}
+
+class OneDnnOffsetWeights;
+class OneDnnOffsetSums;
+
+// (o + 8) s [k/256][n] of a matrix with fractional offsets, and its scales one per 256-k group, computed once and kept
+// (onednn_pf_offsets_prepare at load; else at the matrix's first call)
+const Dev::Off &offset_weights(Dev &d, const uint8_t *w_packed, const sycl::half *off, const sycl::half *s, int n, int k) {
+  if (k % kW4OffGroup) throw std::logic_error("onednn_pf: a matrix with fractional offsets has k = " + std::to_string(k) + ", not a multiple of 256");
+  auto it = d.corr.find(w_packed);
+  if (it != d.corr.end()) {
+    if (it->second.n != n || it->second.k != k)
+      throw std::logic_error("onednn_pf: offsets kept for " + std::to_string(it->second.n) + " x " + std::to_string(it->second.k) + ", called as " +
+                             std::to_string(n) + " x " + std::to_string(k));
+    return it->second;
+  }
+  const size_t G = static_cast<size_t>(k / kW4OffGroup), N = static_cast<size_t>(n);
+  bf16 *b = sycl::malloc_device<bf16>(G * N, d.q);
+  if (!b) throw std::runtime_error("onednn_pf: no VRAM for a matrix's offsets");
+  d.q.parallel_for<OneDnnOffsetWeights>(sycl::range<2>(G, N), [=](sycl::id<2> i) {
+    b[i[0] * N + i[1]] = static_cast<bf16>((static_cast<float>(off[i[0] * N + i[1]]) + 8.f) * static_cast<float>(s[2 * i[0] * N + i[1]]));  // (s: g128 rows, equal in pairs)
+  });
+  sycl::half *s2 = sycl::malloc_device<sycl::half>(G * N, d.q);
+  if (!s2) throw std::runtime_error("onednn_pf: no VRAM for a matrix's scales");
+  for (size_t g = 0; g < G; ++g) d.q.memcpy(s2 + g * N, s + 2 * g * N, N * sizeof(sycl::half));
+  return d.corr.emplace(w_packed, Dev::Off{.b = b, .s = s2, .n = n, .k = k}).first->second;
+}
+
+// dst [m][n] = (A's sums per 256-k group) (o + 8) s: the part of w = (q - 8) s + (o + 8) s the symmetric matmul leaves out,
+// on the same A8 activations; the main matmul then adds onto it. as [m][k/128], equal in pairs (w4_a8_pairs), goes to
+// as2 [m][k/256] on the way.
+sycl::event put_offsets(Dev &d, int m, int n, int k, const int8_t *aq, const float *as, float *as2, const bf16 *b, void *dst, dt dst_dt, int ldd) {
+  using namespace dnnl;
+  namespace esimd = sycl::ext::intel::esimd;
+  const int G = k / kW4OffGroup;
+  bf16 *rs = grow(d.q, d.rsum, d.rcap, static_cast<size_t>(m) * G);
+  d.q.parallel_for<OneDnnOffsetSums>(sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(G)), [=](sycl::id<2> id) [[intel::sycl_explicit_simd]] {
+    const size_t row = id[0], g = id[1];
+    const esimd::simd<int8_t, kW4OffGroup> c = esimd::block_load<int8_t, kW4OffGroup>(aq + row * k + g * kW4OffGroup);
+    const esimd::simd<int16_t, kW4OffGroup> x = c;
+    const esimd::simd<float, 1> s = esimd::block_load<float, 1>(as + row * 2 * G + 2 * g);
+    const esimd::simd<float, 1> f = s * static_cast<float>(esimd::reduce<int>(x, std::plus<>()));
+    const esimd::simd<bf16, 1> h = f;
+    h.copy_to(rs + row * G + g);
+    s.copy_to(as2 + row * G + g);
+  });
+  const memory::desc smd({m, G}, dt::bf16, tag::ab), wmd({G, n}, dt::bf16, tag::ab), dmd({m, n}, dst_dt, memory::dims{ldd, 1});
+  const std::string kk = key("off", {m, n, G, static_cast<int>(dst_dt), ldd});
+  auto it = d.prims.find(kk);
+  if (it == d.prims.end()) {
+    it = d.prims.emplace(kk, matmul(matmul::primitive_desc(d.eng, smd, wmd, dmd))).first;
+  }
+  auto mk = [&](const memory::desc &md, const void *p) { return sycl_interop::make_memory(md, d.eng, sycl_interop::memory_kind::usm, const_cast<void *>(p)); };
+  return sycl_interop::execute(it->second, d.st, {{DNNL_ARG_SRC, mk(smd, rs)}, {DNNL_ARG_WEIGHTS, mk(wmd, b)}, {DNNL_ARG_DST, mk(dmd, dst)}});
 }
 
 }  // namespace
@@ -302,6 +371,9 @@ void w4a16_pf_set_onednn(int min_n) {
   for (auto &d : g_devs) {
     for (auto &key : d->wkey) key = nullptr;  // weights may have been reloaded at the same address
     d->keep.clear();
+    if (!d->corr.empty()) d->q.wait();
+    for (auto &[w, o] : d->corr) sycl::free(o.b, d->q), sycl::free(o.s, d->q);
+    d->corr.clear();
   }
 }
 
@@ -347,6 +419,13 @@ void onednn_pf_keep_count(sycl::queue &q, int *kept, int *filled) {
   if (filled) *filled = f;
 }
 int w4a16_pf_onednn() { return g_min_n; }
+
+void onednn_pf_offsets_prepare(sycl::queue &q, const uint8_t *w_packed, const sycl::half *scales, int n, int k) {
+  const sycl::half *off = w4_offsets(w_packed);
+  if (!off) throw std::logic_error("onednn_pf_offsets_prepare: the matrix has no fractional offsets (w4_set_offsets)");
+  std::lock_guard<std::mutex> lk(g_mu);
+  offset_weights(dev_of(q), w_packed, off, scales, n, k);
+}
 // experiment: rows per call below which the ESIMD body stays
 int g_min_m = util::env_int_or("XEN_PF_ONEDNN_MIN_M", 1024);
 void w4a16_pf_set_onednn_rows(int min_m) { g_min_m = std::max(1, min_m); }
@@ -384,6 +463,19 @@ sycl::event onednn_w4a8_pf(sycl::queue &q, int m, int n, int k, const int8_t *aq
     scales_rows(q, as, lds, m, k / 128, sr);
     as = sr;
   }
+  if (const sycl::half *off = w4_offsets(w_packed)) {  // fractional offsets: their term first, then the matmul on groups of 256
+    const Dev::Off &o = offset_weights(d, w_packed, off, scales, n, k);
+    float *as2 = grow(q, d.s2scr, d.s2cap, static_cast<size_t>(m) * (k / kW4OffGroup));
+    const dt ddt = h ? dt::bf16 : dt::f32;
+    bf16 *gu2 = h ? grow(q, d.gscr, d.gcap, static_cast<size_t>(m) * n) : nullptr;
+    void *dst = h ? static_cast<void *>(gu2) : static_cast<void *>(c);
+    const int ldd = h ? n : ldc;
+    put_offsets(d, m, n, k, aq, as, as2, o.b, dst, ddt, ldd);
+    auto &mm = prim(d, m, n, k, lds, n, ddt, ldd, 3, 0, kW4OffGroup);
+    const sycl::event e = run(d, mm, m, n, k, aq, as2, lds, wr, o.s, n, dst, ddt, ldd, nullptr, 0, kW4OffGroup);
+    if (!h) return e;
+  }
+  const bool done = w4_offsets(w_packed) != nullptr;  // (gu holds the finished [gate | up])
   if (!h) {
     auto &mm = prim(d, m, n, k, lds, n, dt::f32, ldc, 0, 0);
     return run(d, mm, m, n, k, aq, as, lds, wr, scales, n, c, dt::f32, ldc, nullptr, 0);
@@ -402,8 +494,8 @@ sycl::event onednn_w4a8_pf(sycl::queue &q, int m, int n, int k, const int8_t *aq
     });
   }
   bf16 *gu = grow(q, d.gscr, d.gcap, static_cast<size_t>(m) * n);
-  auto &mm = prim(d, m, n, k, lds, n, dt::bf16, n, 0, 0);
-  const sycl::event e = run(d, mm, m, n, k, aq, as, lds, wr, scales, n, gu, dt::bf16, n, nullptr, 0);
+  sycl::event e;
+  if (!done) e = run(d, prim(d, m, n, k, lds, n, dt::bf16, n, 0, 0), m, n, k, aq, as, lds, wr, scales, n, gu, dt::bf16, n, nullptr, 0);
   if (gu_out) {  // the caller's epilogue (swiglu + down's quantiser)
     *gu_out = gu;
     if (tab_out) *tab_out = d.silu;

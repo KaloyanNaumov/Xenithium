@@ -89,6 +89,11 @@ inline constexpr int kW4AffGroup = 64;
 // c[m][n] = sum over the groups in order of (double) s x (sum_{k in g} a q) + (double) b x (sum_{k in g} a).
 void w4aff_ref(const float *a, const uint32_t *packed, const float *scales, const float *biases, int m, int n, int k, double *c);
 
+// ---- fractional offsets, group 256 (quantisation-aware int4 checkpoints, w = (q + o) s) ----
+// w = (q + o) x s per (row n, 256-k group), q 0..15, s fp16 (stored twice, as two g128 scales), o fp16. The codes are
+// packed as the symmetric form (q - 8), the offsets [k/256][n] beside them: w = (q - 8) s + (o + 8) s.
+inline constexpr int kW4OffGroup = 256;
+
 // ---- W4A8 ----------------------------------------------------------------------------------
 // W4A8 CPU reference: c[m][n] = sum over the 128-groups g in order of (double) (sum_{k in g} aq[r][k] (q - 8)) x as[g][r]
 // x scale[g][n]; aq int8 [m][k], as group-major [k/128][lds] (row_quant_rows' layout), qweight / scales as w4a16_ref.

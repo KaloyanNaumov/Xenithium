@@ -52,6 +52,10 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
 
+namespace xenithium::l0 {
+class Loader;
+}
+
 namespace xenithium::arch {
 
 struct DFlashConfig {
@@ -129,6 +133,10 @@ struct DFlashOptions {
   int rows = 0;  // block rows a pass holds (0 = kRows; the target's step rows, 16 unless 32-row steps)
   int prefill_rows = 2048;  // most prompt rows one prefill chunk captures features for
   bool profile = false;     // pass(): wait on both cards after every stage and add its wall time to stage_ms() (diagnostic)
+  bool step_graphs = false; // the target replays recorded decode step graphs (they share the pass graphs' VRAM: fewer kept)
+  // the cards' free VRAM (sysman): with it, the pass graphs keep the step graphs' floor (XEN_GRAPH_ROOM_MIB), each new
+  // graph first dropping 4 old ones under it on the tighter card. Null: the cap alone.
+  const l0::Loader *loader = nullptr;
   // A context-only pass (block_rows 0: no drafts, e.g. at depth 0 with many streams) only stashes its feature rows, up
   // to this many per slot; settle() runs them as one many-row context pass (prefill_ctx's kernels) before anything reads
   // the slot's ring (a drafting pass, a snapshot, a prefill). 0 = every pass runs.
@@ -244,6 +252,20 @@ class DFlash {
     return slot >= 0 && static_cast<size_t>(slot) < probs_.size() ? probs_[static_cast<size_t>(slot)] : none;
   }
   void keep_draft_probs(bool on) { keep_probs_ = on; }
+  // After a pass (grammar draft pick, XEN_GRAMMAR_DRAFT_LOG): each of the slot's block rows' kDfTopK candidates (best first; draft
+  // row j's at [16 j, 16 j + 16), chains and trees alike: a tree node at depth d drew from row d). Kept only after
+  // keep_draft_cands(true).
+  const std::vector<int32_t> &draft_cands(int slot) const {
+    static const std::vector<int32_t> none;
+    return slot >= 0 && static_cast<size_t>(slot) < cands_.size() ? cands_[static_cast<size_t>(slot)] : none;
+  }
+  void keep_draft_cands(bool on) { keep_cands_ = on; }
+  // per slot, set before each pass: only the slots that want them decode their candidates (the rest keep none)
+  void want_draft_cands(int slot, bool on) {
+    if (slot < 0) return;
+    if (want_cands_.size() <= static_cast<size_t>(slot)) want_cands_.resize(static_cast<size_t>(slot) + 1, 0);
+    want_cands_[static_cast<size_t>(slot)] = on;
+  }
   void set_tree(int budget, double cut, int seqs = 1) {
     opt_.tree = budget;
     opt_.tree_cut = cut;
@@ -372,6 +394,9 @@ class DFlash {
   void probs_of(const std::vector<int32_t> &drafts, int row0, std::vector<double> &out) const;  // (draft_probs)
   std::vector<std::vector<float>> probs_;  // per slot (draft_probs)
   bool keep_probs_ = false;                // (keep_draft_probs)
+  std::vector<std::vector<int32_t>> cands_;  // per slot (draft_cands)
+  bool keep_cands_ = false;
+  std::vector<char> want_cands_;  // per slot (want_draft_cands)
   Fabric &fab_;
   std::string dir_;
   DFlashConfig cfg_;

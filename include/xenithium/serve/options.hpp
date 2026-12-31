@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -83,6 +84,8 @@ struct Options {
   std::string prefill_w4 = "a8";  // exact | dequant | a8
   int attn_tail = 2;  // qwen35 / llama prefill attention context splits: 1 = the last wave's work-groups, 2 = + calls under one wave, 0 = none
   int attn_dec_fa = 1;  // qwen35 decode: a long chain or a wide tree on the fa attention body (0 = the segment kernels)
+  int fa_muse_wide = 0;   // muse_glimmer prefill: the wide attention body (kernels::gqa_muse_wide_set)
+  int dec_muse_wide = 0;  // muse_glimmer decode: a 2..16-row step shares one read of the context (kernels::gqa_muse_wide_set)
   int prefill_gemm_rows = 1024;  // qwen35: rows per call from which the wide W4A8 GEMMs take oneDNN (128..4096; below 1024 a numerics change that pays with KV lending)
   int prefill_short = 32;  // qwen35: prefill calls of <= N rows run their int4 GEMMs on the decode kernels (0 off, 1..32)
   std::string prefill_gemm = "onednn";  // onednn | onednn-all | esimd: qwen35 W4A8 prefill GEMMs n >= 6144 (onednn-all: every one) on oneDNN; qwen38 int8 trunk with chunks >= 2048
@@ -122,7 +125,9 @@ struct Options {
   std::string gdn_w4 = "int8";  // qwen38
   int w4_items = 1024;  // qwen35
   int attn_select = 0;  // qwen35
-  int prefill_select = 0;  // qwen35: page-selected prefill attention, pages; 0 = dense
+  int prefill_select = 0;  // qwen35, muse_glimmer: page-selected prefill attention, pages; 0 = dense
+  std::string prefill_select_grow = "1/3";  // muse_glimmer: the share of the pages prefill_select grows to; 0 = fixed
+  int prefill_select_recent = 512;  // muse_glimmer: the last pages before a row it always reads
   std::string select_heads = "auto";  // qwen35: auto = each sequence measures its heads' page counts (--attn-select) | same
   std::string decode_attn = "auto";  // qwen35: auto | exact | fast | int8 | int8-fast; auto = int8-fast on the int8 KV with dense attention, else exact
   std::string decode_w4 = "exact";  // qwen35: exact | a8: the decode int4 GEMMs on int8 activations; opt-in
@@ -188,6 +193,8 @@ struct Options {
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
+  int jump_forward = 1;  // a constrained request verifies its grammar's forced tokens as drafts (0 = off)
+  int grammar_draft_pick = 1;  // a ruled-out draft is replaced by the drafter's best candidate the grammar allows (0 = off)
   int lookup_deep = 1;  // a copying request's lookup proposes as many tokens as one sequence's rows carry (0 = the drafter's depth)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 
@@ -204,6 +211,15 @@ struct Options {
   // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
+  int pf_resume_align = 0;  // muse_glimmer: snapshots at multiples of this many tokens (ModelOptions::resume_align); 0 = the prefill chunk
+  int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
+  int constraint_in_prompt = 0;  // server::Config::constraint_in_prompt (off here: it changes a constrained request's prompt)
+  std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
+  // The most ms a request's grammar may take to match per generated token (core::BatchConfig::grammar_match) and per mask
+  // in the grammar check (server::Config::grammar_match); 0 = no bound. The default is of the order of a decode step on
+  // the cards (13-17 ms measured on Qwen3.8 Flash-Next, four B70, 1-4 streams), which a grammar past it adds again to
+  // every step of the batch.
+  int grammar_match_ms = 20;
 
   // ---- KV offloading (vLLM's flags; core::BatchConfig::kv_spill_*, model/kv_offload_plan.hpp, model/kv_spill.hpp) ----
   // What the cards give up (a parked conversation evicted for pages, a preempted request) is kept in a pinned host pool and
@@ -292,6 +308,19 @@ struct Options {
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)
+// --prefill-select-grow: "A/B" with 0 < A <= B <= 4096 -> {A, B}; "0" -> {0, 1}. False on any other text.
+inline bool parse_page_share(std::string_view s, int &num, int &den) {
+  if (s == "0") return num = 0, den = 1, true;
+  const size_t cut = s.find('/');
+  if (cut == std::string_view::npos) return false;
+  int a = 0, b = 0;
+  const auto whole = [](std::string_view t, int &v) {
+    const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
+    return ec == std::errc() && end == t.data() + t.size();
+  };
+  if (!whole(s.substr(0, cut), a) || !whole(s.substr(cut + 1), b) || a < 1 || b < a || b > 4096) return false;
+  return num = a, den = b, true;
+}
 inline bool parse_draft_depths(const std::string &s, std::vector<int> &out) {
   out.clear();
   if (s.empty()) return true;

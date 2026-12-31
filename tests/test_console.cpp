@@ -238,10 +238,11 @@ struct StubEngine {
 
 volatile sig_atomic_t g_stub_stop = 0;
 
-// --stub-engine PORT: the engine a fake start script runs; serves until SIGTERM. It names itself as the server does
-// (/proc/PID/comm "xenithium-serve"), so the launchers' search for a running server finds it.
+// --stub-engine PORT: the engine a fake start script runs; serves until SIGTERM. The console knows a running server by
+// the name its argv[0] carries and takes its model from the --settings file on its command line, so the start script
+// passes this binary under the server's name with that flag (LifecycleRig); the name is not set here.
 int run_stub_engine(int port) {
-  prctl(PR_SET_NAME, "xenithium-serve");
+  prctl(PR_SET_NAME, "xenithium-serve");  // what top and pgrep show, as the server's main does
   struct sigaction sa {};
   sa.sa_handler = [](int) { g_stub_stop = 1; };
   sigaction(SIGTERM, &sa, nullptr);
@@ -676,6 +677,27 @@ void test_hub_and_history() {
   expect(h.points(0).size() == 2, "history: points older than 15 minutes leave");
 }
 
+// A crash report in the followed server log: its stack frames take the level of the report line above them (a frame
+// naming throw_error is no error of its own, a frame of an error report is part of it).
+void test_server_log_levels() {
+  EventHub hub;
+  LogBook log(hub, "");
+  const fs::path file = scratch_dir("server-log-levels") / "server.log";
+  write_file(file,
+             "server: stub engine on http://127.0.0.1:8000 (model m, max_model_len 1024)\n"
+             "server: crashed on SIGSEGV (segmentation fault) (signal 11, exit status 139); backtrace:\n"
+             "  #0 xenithium::core::BatchEngine::loop() at src/core/batch_engine.cpp:812\n"
+             "  #1 xenithium::l0::throw_error(_ze_result_t, char const*) in libxenithium_kernels.so\n");
+  log.follow_server_log(file.string());
+  log.poll_server_log();
+  const std::vector<LogLine> kept = log.lines(10, std::nullopt);
+  const bool levels = kept.size() == 4 && kept[0].level == LogLevel::ok && kept[1].level == LogLevel::error && kept[2].level == LogLevel::error &&
+                      kept[3].level == LogLevel::error;
+  expect(levels, "server log: a crash report's frames take its level (" + std::to_string(kept.size()) + " lines)");
+  expect(level_of_server_line("  #0 xenithium::l0::throw_error(_ze_result_t, char const*) at src/rt/l0.cpp:41", LogLevel::info) == LogLevel::info,
+         "server log: a frame after an info line stays info, whatever its words");
+}
+
 // A log line per request: one when a tick first shows it, none while it keeps running, one when it ends; the lines'
 // words; and the bytes a process has read (the load bar while a server reads its checkpoint).
 void test_request_lines() {
@@ -1002,6 +1024,8 @@ struct LifecycleRig {
   LifecycleRig(const LifecycleRig &) = delete;
   LifecycleRig &operator=(const LifecycleRig &) = delete;
   LifecycleRig() {
+    // The exec line is scripts/start-server.sh's shape: the server's name in argv[0] and its settings file as
+    // --settings, which is how the console names a running server and finds the model it runs.
     setenv("CONSOLE_TEST_PIDS", stub_pids.c_str(), 1);
     write_file(dir / "root/scripts/start-server.sh",
                "# The console test's start script: the stub engine on the settings' port, or a start that fails.\n"
@@ -1011,7 +1035,7 @@ struct LifecycleRig {
                "echo \"start-server: the stub engine on $port, preset '${XEN_PRESET_NAME:-}', admin token ${XEN_ADMIN_TOKEN:+set}, "
                "$lines file lines for them\"\n"
                "echo $$ >> \"$CONSOLE_TEST_PIDS\"\n"
-               "exec \"$CONSOLE_TEST_STUB\" --stub-engine \"$port\"\n");
+               "exec -a xenithium-server \"$CONSOLE_TEST_STUB\" --settings \"$SERVE_ENV\" --stub-engine \"$port\"\n");
     write_file(dir / "models/stubmodel/config.json", R"({"model_type":"console_test"})");
     // A settings file is the model's by its XEN_MODEL line.
     write_file(dir / "envs/stubmodel.env", "XEN_MODEL=" + (dir / "models/stubmodel").string() + "\nXEN_STUB=1\nXEN_HOST=127.0.0.1\nXEN_PORT=" + std::to_string(engine_port) + "\n");
@@ -1149,6 +1173,8 @@ void test_adopt() {
   second.start();
   const bool adopted = wait_for([&] { return second.server.state() == ServerState::serving; }, std::chrono::seconds(10));
   expect(adopted && int_at(second.server.info(), "pid") == pid, "adopt: a server named by server.pid is found and followed");
+  const std::string adopted_model = string_at(second.server.info(), "model_id").value_or("");
+  expect(adopted_model == "stubmodel", "adopt: the settings file's XEN_MODEL names the model, so Restart has one");
   expect(second.activity.entries(5).size() > 0 && second.activity.entries(5)[0].text.find("Found the running server") != std::string::npos, "adopt: noted in the activity");
   second.server.stop();
   // Not the console's child here: it ends as a zombie of this test process until reaped.
@@ -1160,8 +1186,16 @@ void test_adopt() {
 
 }  // namespace
 
+// The stub engine's port from a start script's command line, which carries the server's own flags as well (--settings);
+// -1 says this is a test run, not the engine a start script was asked to serve.
+static int stub_engine_port(int argc, char **argv) {
+  for (int i = 1; i + 1 < argc; ++i)
+    if (std::string(argv[i]) == "--stub-engine") return std::atoi(argv[i + 1]);
+  return -1;
+}
+
 int main(int argc, char **argv) {
-  if (argc == 3 && std::string(argv[1]) == "--stub-engine") return run_stub_engine(std::atoi(argv[2]));
+  if (const int stub_port = stub_engine_port(argc, argv); stub_port >= 0) return run_stub_engine(stub_port);
   setenv("XEN_ADMIN_TOKEN", kAdminToken, 1);
   setenv("CONSOLE_TEST_OWNER", std::to_string(getpid()).c_str(), 1);  // the stub engines end with this process
   unsetenv("XEN_CONSOLE_TOKEN");
@@ -1179,6 +1213,7 @@ int main(int argc, char **argv) {
   test_shipped_console_env();
   test_assets_and_machine();
   test_hub_and_history();
+  test_server_log_levels();
   test_request_lines();
   test_static_and_proxy();
   test_refused_admin_token();

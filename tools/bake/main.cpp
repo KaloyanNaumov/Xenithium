@@ -26,6 +26,7 @@
 
 #include "bake.hpp"
 #include "xenithium/quant/calib.hpp"
+#include "xenithium/util/crash_report.hpp"
 
 namespace q = xenithium::quant;
 using xenithium::bake::Args;
@@ -77,6 +78,7 @@ int cmd_calib(const Args &a) {
 }  // namespace
 
 int main(int argc, char **argv) {
+  xenithium::util::install_crash_report("bake");
   if (argc < 2) {
     std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds41|expert-stripe [--options]\n");
     return 2;

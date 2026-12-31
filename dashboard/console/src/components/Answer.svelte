@@ -14,6 +14,7 @@
   import { REQUEST_TRACE } from '../lib/features.ts';
   import Alert from './Alert.svelte';
   import CopyButton from './CopyButton.svelte';
+  import MathRun from './MathRun.svelte';
   import { href } from '../lib/state/route.ts';
 
   interface Props {
@@ -101,7 +102,10 @@
 
 {#snippet styled(r: Run)}{#if r.style === 'code'}<code class="mono">
       {r.text}
-    </code>{:else if r.style === 'bold'}<b>{r.text}</b>{:else}{r.text}{/if}{/snippet}
+    </code>{:else if r.style === 'math'}<MathRun
+      latex={r.text}
+      display={false}
+    />{:else if r.style === 'bold'}<b>{r.text}</b>{:else}{r.text}{/if}{/snippet}
 
 {#snippet runsOf(runs: Run[])}
   {#each runs as r, j (j)}{#if r.piece === null}{@render styled(r)}{:else}<span
@@ -138,6 +142,11 @@
             <span class="mono">{b.language}</span><CopyButton text={b.text} what="code" small />
           </div>
           <pre class="mono">{@render runsOf(b.runs)}</pre>
+        </div>
+      {:else if b.kind === 'math'}
+        <div class="mathblock">
+          <MathRun latex={b.latex} display={true} />
+          <CopyButton text={b.latex} what="LaTeX" small />
         </div>
       {:else}
         <p class="pre">{@render runsOf(b.runs)}</p>
@@ -206,9 +215,15 @@
     </div>
   {/if}
   {#if !writing && m.text !== ''}
-    <div class="row phone">
+    <div class="row">
       <CopyButton text={m.text} what="answer" />
-      <button type="button" class="btn" aria-pressed={overlay} onclick={() => onoverlay(!overlay)}>
+      <!-- the same switch as the head checkbox, for the narrow layout that folds the drawer away -->
+      <button
+        type="button"
+        class="btn trace phone-only"
+        aria-pressed={overlay}
+        onclick={() => onoverlay(!overlay)}
+      >
         How it was generated
       </button>
     </div>
@@ -300,6 +315,14 @@
     align-items: center;
     background: var(--fill-inset);
   }
+  .mathblock {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    margin: 0 0 12px;
+    max-width: 100%;
+  }
   pre {
     margin: 0;
     padding: 10px 12px;
@@ -313,14 +336,14 @@
     border-radius: 4px;
     padding: 1px 4px;
   }
-  .phone {
+  .phone-only {
     display: none;
   }
   @media (max-width: 800px) {
-    .phone {
-      display: flex;
+    .phone-only {
+      display: inline-flex;
     }
-    .phone :global(.btn) {
+    .row :global(.btn) {
       min-height: 44px;
     }
   }

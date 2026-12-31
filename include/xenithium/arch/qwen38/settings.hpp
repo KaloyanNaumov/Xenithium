@@ -15,6 +15,7 @@ namespace xenithium::arch::qwen38 {
 // The refusals serve.cpp makes itself (they need the checkpoint, the drafter's config, the plan or the device).
 enum class BackendRule : uint8_t {
   mtp_self,  // --mtp self on a checkpoint without the MTP layer
+  mtp_experts,  // an MTP layer whose routed experts are not all in one form, or fewer than the target's
   qsa_prefill_rows,  // --qsa-prefill-rows off the kernel's batch
   qsa_prefill_xmx,  // --qsa-prefill xmx on a shape its kernel is not built for
   drafter_not_dflash2,  // --drafter-model's config.json does not name DFlash 2

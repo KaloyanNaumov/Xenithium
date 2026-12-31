@@ -182,7 +182,12 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_logprobs(int32_t token, int top_n, core::TokenLogprob &out) override;
   void prefill_each(int slot, const int32_t *tokens, int n, int32_t next, const EachFn &on_rows) override;
   int cand_tiles() const override { return HeadCands::max_tiles(); }  // 
+  int cand_cards() const override { return m_.cards(); }
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
+  bool cand_masks() const override { return true; }
+  int logits_cands_masked(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) override {
+    return m_.logits_cands(rows, T, ids, vals, masks);
+  }
   // the shared KV pool (ModelOptions:kv_pool_tokens); 0 with the fixed per-slot layout
   int64_t kv_pool_tokens() const override { return m_.kv_shared() ? m_.kv_pool_tokens() : 0; }
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
@@ -216,6 +221,7 @@ class StepModelAdapter final : public core::StepModel {
   // continuation starts at a chunk boundary and runs the cold read's own calls (measured: cached == cold, logprobs bit
   // for bit, round 101).
   int snap_align() const override { return m_.call_align(); }
+  int prefill_min_rows() const override { return m_.call_min_rows(); }  // ModelOptions::resume_align
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override {

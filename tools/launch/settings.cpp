@@ -871,6 +871,11 @@ std::vector<std::string> list_dir(const std::string &dir) {
   return out;
 }
 
+// What marks a directory as a checkpoint: config.json, or params.json alone - a Mistral-style checkpoint ships
+// params.json and no config.json, and the engine's ModelConfig::load (src/model/config.cpp) falls back to it. The
+// scan, the probe and the QSA-bank exclusion must agree on the marker, or a folder runs past one and stops at the other.
+bool has_model_config(const std::string &dir) { return is_file(join_path(dir, "config.json")) || is_file(join_path(dir, "params.json")); }
+
 uint64_t tree_bytes(const std::string &dir, int depth) {
   uint64_t sum = 0;
   for (const auto &n : list_dir(dir)) {
@@ -900,12 +905,12 @@ ModelInfo probe_model(const std::string &dir_in) {
     m.error = "directory not found";
     return m;
   }
-  m.has_config = is_file(join_path(dir, "config.json"));
+  m.has_config = has_model_config(dir);
   m.drafter = is_file(join_path(dir, "mtp-dense.safetensors"));
   m.dflash = is_dflash_dir(dir);
   m.bytes = tree_bytes(dir, 2);
   if (!m.has_config) {
-    m.error = "no config.json";
+    m.error = "no config.json or params.json";
     return m;
   }
   try {
@@ -925,8 +930,21 @@ ModelInfo probe_model(const std::string &dir_in) {
       if (m.moe_inter == 0)
         if (const auto *e = o->get("moe_intermediate_size"); e && e->is_int()) m.moe_inter = static_cast<int64_t>(e->num);
     }
+    // A params.json checkpoint (nemochonk) names the same figures differently: n_layers and dim at the root, the MoE
+    // figures inside the "moe" object (src/arch/nemochonk/arch.cpp Config::parse). The HF names above win where present.
+    const json::Value *moe_obj = cfg.root().get_object("moe");
+    if (m.layers == 0)
+      if (const auto *e = cfg.root().get("n_layers"); e && e->is_int()) m.layers = static_cast<int64_t>(e->num);
+    if (m.hidden == 0)
+      if (const auto *e = cfg.root().get("dim"); e && e->is_int()) m.hidden = static_cast<int64_t>(e->num);
+    if (moe_obj) {
+      if (m.experts == 0)
+        if (const auto *e = moe_obj->get("num_experts"); e && e->is_int()) m.experts = static_cast<int64_t>(e->num);
+      if (m.moe_inter == 0)
+        if (const auto *e = moe_obj->get("expert_hidden_dim"); e && e->is_int()) m.moe_inter = static_cast<int64_t>(e->num);
+    }
     // MoE layers: mlp_layer_types' "sparse" entries, else the layers past
-    // first_k_dense_replace, else every layer (qwen38).
+    // first_k_dense_replace (the params.json form keeps it in the "moe" object), else every layer (qwen38).
     if (m.experts > 0 && m.layers > 0) {
       m.moe_layers = m.layers;
       const auto &t = cfg.text();
@@ -934,8 +952,10 @@ ModelInfo probe_model(const std::string &dir_in) {
         int64_t n = 0;
         for (const auto &x : mt->arr) n += x.is_string() && x.str == "sparse" ? 1 : 0;
         if (n > 0) m.moe_layers = n;
-      } else if (const auto *fk = t.get("first_k_dense_replace"); fk && fk->is_int() && fk->num > 0 && fk->num < m.layers) {
-        m.moe_layers = m.layers - static_cast<int64_t>(fk->num);
+      } else {
+        const json::Value *fk = t.get("first_k_dense_replace");
+        if (!fk && moe_obj) fk = moe_obj->get("first_k_dense_replace");
+        if (fk && fk->is_int() && fk->num > 0 && fk->num < m.layers) m.moe_layers = m.layers - static_cast<int64_t>(fk->num);
       }
     }
     // bits: the expert weight precision - config.json's quantization_config.bits, else a separate
@@ -967,7 +987,7 @@ std::vector<ModelInfo> scan_models(const std::string &dir) {
   std::vector<ModelInfo> out;
   for (const auto &n : list_dir(dir)) {
     const std::string p = join_path(dir, n);
-    if (!is_dir(p) || !is_file(join_path(p, "config.json"))) continue;
+    if (!is_dir(p) || !has_model_config(p)) continue;
     out.push_back(probe_model(p));
   }
   return out;
@@ -1002,7 +1022,7 @@ bool probe_qsa_bank(const std::string &dir_in, QsaBank &out) {
   while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
   out = QsaBank{};
   out.path = dir;
-  if (!is_dir(dir) || is_file(join_path(dir, "config.json"))) return false;  // a checkpoint, not a bank
+  if (!is_dir(dir) || has_model_config(dir)) return false;  // a checkpoint, not a bank
   std::set<int> layers;
   static const std::string tag = ".self_attn._qsa_indexer.";
   for (const auto &n : list_dir(dir)) {

@@ -439,6 +439,110 @@ void mtp_host() {
   expect(same && inexact == 0, "mtp: packed expert blob decodes to the g128 codes and scales (gate|up, down, fp16 exact, padding zero)");
 }
 
+// The MTP layer's routed-expert form, read from expert 0's gate_proj tensors: each stored form is told apart (FP8's
+// weight beside its weight_scale_inv is not taken as BF16), and a layer in none of them is refused naming the
+// tensors looked for instead of failing later on one missing name.
+void mtp_expert_formats() {
+  namespace q38 = xenithium::arch::qwen38;
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-mtp-format-" + std::to_string(::getpid()));
+  const std::string P = "mtp.layers.0.mlp.experts.0.gate_proj.";
+  auto tensor = [&](const std::string &part, const char *dtype, int elem_bytes, int at) {  // 4 bytes at `at`
+    constexpr int kBytes = 4;
+    return "\"" + P + part + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + std::to_string(kBytes / elem_bytes) + "],\"data_offsets\":[" +
+           std::to_string(at) + "," + std::to_string(at + kBytes) + "]}";
+  };
+  auto format_of = [&](const std::string &tensors, std::string *error) -> std::optional<q38::MtpExpertFormat> {
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    write_shard(dir / "m-1.safetensors", "{" + tensors + "}", std::string(16, '\0'));
+    try {
+      return q38::mtp_expert_format(m::Checkpoint::open(dir.string()));
+    } catch (const std::exception &e) {
+      if (error) *error = e.what();
+      return std::nullopt;
+    }
+  };
+  using F = q38::MtpExpertFormat;
+  expect(format_of(tensor("qweight", "I32", 4, 0) + "," + tensor("scales", "F16", 2, 4), nullptr) == F::int4_g128, "mtp format: qweight + scales = a baked g128 drafter");
+  expect(format_of(tensor("weight_packed", "I32", 4, 0) + "," + tensor("weight_scale", "BF16", 2, 4), nullptr) == F::int4_g32, "mtp format: weight_packed = int4 g32");
+  expect(format_of(tensor("weight", "F8_E4M3", 1, 0) + "," + tensor("weight_scale_inv", "F32", 4, 4), nullptr) == F::fp8, "mtp format: weight + weight_scale_inv = FP8");
+  expect(format_of(tensor("weight", "BF16", 2, 0), nullptr) == F::bf16, "mtp format: a BF16 weight = BF16 (quantised at load)");
+  std::string error;
+  expect(!format_of(tensor("weight", "F32", 4, 0), &error) && error.find(P + "qweight, weight_packed") != std::string::npos,
+         "mtp format: an F32 weight is refused naming the forms looked for (" + error + ")");
+  fs::remove_all(dir);
+}
+
+// The MTP routed-expert set as a whole, checked before any of it is read. The drafter takes the target's expert count
+// and reads every one of them in the form expert 0's gate_proj shows, so a block that leaves the later experts in
+// another form, or stops short of the target's count, is refused naming the expert and projection it tripped on and
+// how many experts the block holds. Without this the same checkpoint fails part-way through the load as one bare
+// "no tensor mtp.layers.0.mlp.experts.5.gate_proj.weight_packed".
+void mtp_expert_sets() {
+  namespace q38 = xenithium::arch::qwen38;
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-mtp-set-" + std::to_string(::getpid()));
+  const char *kProj[3] = {"gate_proj", "up_proj", "down_proj"};
+  enum class Stored { bf16, g32, absent };  // how one expert's three projections are kept
+
+  auto build = [&](int experts, const std::vector<Stored> &per_expert, std::string *header, size_t *bytes) {
+    header->clear();
+    *bytes = 0;
+    auto add = [&](const std::string &name, const char *dtype, int elem_bytes) {
+      *header += (header->empty() ? std::string() : std::string(",")) +
+                 ("\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + std::to_string(4 / elem_bytes) + "],\"data_offsets\":[" +
+                  std::to_string(*bytes) + "," + std::to_string(*bytes + 4) + "]}");
+      *bytes += 4;
+    };
+    for (int e = 0; e < experts; ++e) {
+      if (per_expert[static_cast<size_t>(e)] == Stored::absent) continue;
+      const bool g32 = per_expert[static_cast<size_t>(e)] == Stored::g32;
+      for (const char *p : kProj) {
+        const std::string base = std::string(q38::kMtpLayer) + "mlp.experts." + std::to_string(e) + "." + p + ".";
+        if (g32) {
+          add(base + "weight_packed", "I32", 4);
+          add(base + "weight_scale", "BF16", 2);
+        } else {
+          add(base + "weight", "BF16", 2);
+        }
+      }
+    }
+  };
+
+  auto checked = [&](int experts, const std::vector<Stored> &per_expert, int target,
+                     std::string *error) -> std::optional<q38::MtpExpertFormat> {
+    std::string header;
+    size_t bytes = 0;
+    build(experts, per_expert, &header, &bytes);
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    write_shard(dir / "m-1.safetensors", "{" + header + "}", std::string(bytes, '\0'));
+    try {
+      return q38::mtp_check_experts(m::Checkpoint::open(dir.string()), target);
+    } catch (const std::exception &e) {
+      if (error) *error = e.what();
+      return std::nullopt;
+    }
+  };
+
+  using F = q38::MtpExpertFormat;
+  constexpr int kE = 4;
+  std::string error;
+  std::vector<Stored> all_bf16(kE, Stored::bf16), mixed(kE, Stored::g32), short_set(kE, Stored::g32);
+  mixed[2] = mixed[3] = Stored::bf16;
+  short_set[3] = Stored::absent;
+  expect(checked(kE, all_bf16, kE, &error) == F::bf16, "mtp set: a block with every expert BF16 is a whole set (" + error + ")");
+  expect(checked(kE, mixed, 2, &error) == F::int4_g32, "mtp set: only the target's experts are walked, so a shorter target reads what it needs (" + error + ")");
+  error.clear();
+  expect(!checked(kE, mixed, kE, &error) && error.find("experts.2.gate_proj is BF16") != std::string::npos && error.find("2 of the model's 4") != std::string::npos,
+         "mtp set: experts left in another form after expert 1 are refused naming the projection and the block's count (" + error + ")");
+  error.clear();
+  expect(!checked(kE, short_set, kE, &error) && error.find("experts.3.gate_proj is nothing") != std::string::npos && error.find("3 of the model's 4") != std::string::npos,
+         "mtp set: a block short of the target's expert count is refused naming the first missing expert (" + error + ")");
+  fs::remove_all(dir);
+}
+
 // A dense Llama-family checkpoint (arch llama: Nanbeige4.3-33B-INT4, compressed-tensors int4 asymmetric g32): config
 // selects the module, the checkpoint validates, the zero points' layout, the budget arithmetic and the dense plan.
 void real_model_flint() {
@@ -1701,6 +1805,8 @@ int main() {
     weights_identity();
     bulk_synthetic();
     mtp_host();
+    mtp_expert_formats();
+    mtp_expert_sets();
     real_model();
     real_model_qwen35();
     real_model_llama();

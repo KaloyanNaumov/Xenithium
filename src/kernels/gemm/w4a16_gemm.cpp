@@ -6,6 +6,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
@@ -25,7 +27,7 @@ int g_rows8 = 1;  // w4a16_rows8_mode
 // One 128-k block's group terms into acc: ZP 0 = symmetric g128 (one fp16 scale), 1 = zero points (four 32-k groups),
 // 2 = affine (two 64-k groups; `sc` holds bf16 scale bits, `zp` the bf16 biases).
 template <int kRows, int ZP>
-inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t *w, const sycl::half *sc, const uint8_t *zp, const bf16 *a, int n,
+inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t *w, w4::W4Scales sc, const uint8_t *zp, const bf16 *a, int n,
                        int k, int ntiles, int tile, int g) SYCL_ESIMD_FUNCTION {
   const auto raw = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile) * kW4BlockBytes);
   auto a_rows = [&]() SYCL_ESIMD_FUNCTION {
@@ -36,7 +38,7 @@ inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t 
     return a_group;
   };
   if constexpr (ZP == 2) {
-    const auto *sb = reinterpret_cast<const uint16_t *>(sc), *bb = reinterpret_cast<const uint16_t *>(zp);
+    const auto *sb = reinterpret_cast<const uint16_t *>(sc.sc), *bb = reinterpret_cast<const uint16_t *>(zp);
     esimd::simd<uint32_t, 2 * kW4Width> su, bu;
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
@@ -56,7 +58,9 @@ inline void block_into(esimd::simd<float, kRows * kW4Width> &acc, const uint8_t 
     w4::block_dot_zp<kRows>(acc, raw, a_rows(), zb, scs);
   } else {  // symmetric g128, in the order block, scale, A
     const esimd::simd<float, kW4Width> scale = esimd::block_load<sycl::half, kW4Width>(sc + static_cast<size_t>(g) * n + tile * kW4Width);
-    w4::apply_scale<kRows>(acc, w4::group_dot<kRows>(raw, a_rows()), scale);
+    esimd::simd<float, kRows * kW4Width> gsum = w4::group_dot<kRows>(raw, a_rows());
+    w4::add_offsets<kRows>(gsum, sc, n, tile, g);
+    w4::apply_scale<kRows>(acc, gsum, scale);
   }
 }
 
@@ -64,7 +68,7 @@ template <int M, int KS, int ZP>
 class W4A16M4;
 
 template <int kRows, int KS, int ZP>
-sycl::event launch(sycl::queue &q, const bf16 *a, const uint8_t *w, const sycl::half *sc, const uint8_t *zp, float *c, int n,
+sycl::event launch(sycl::queue &q, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const uint8_t *zp, float *c, int n,
                    int k) {
   const int ntiles = n / kW4Width;
   const int groups = k / kW4Group;
@@ -145,7 +149,7 @@ template <int M, int KS, int ZP>
 class W4A16Glu;
 
 template <int kRows, int KS, int ZP>
-sycl::event launch_glu(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const uint8_t *zp, const float *tab, bf16 *h,
+sycl::event launch_glu(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const uint8_t *zp, const float *tab, bf16 *h,
                        int n_half, int k) {
   const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width;
   const int groups = k / kW4Group;
@@ -184,7 +188,7 @@ constexpr int kPackPlainMaxRows = kW4PackPlainMaxRows, kPackGluMaxRows = kW4Pack
 
 // One 128-k group of two tiles (symmetric g128): block_into's arithmetic per tile, the A group loaded once.
 template <int kRows>
-inline void block_pair_into(esimd::simd<float, kRows * kW4Width> &acc0, esimd::simd<float, kRows * kW4Width> &acc1, const uint8_t *w, const sycl::half *sc,
+inline void block_pair_into(esimd::simd<float, kRows * kW4Width> &acc0, esimd::simd<float, kRows * kW4Width> &acc1, const uint8_t *w, w4::W4Scales sc,
                             const bf16 *a, int n, int k, int ntiles, int tile0, int tile1, int g) SYCL_ESIMD_FUNCTION {
   const auto raw0 = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile0) * kW4BlockBytes);
   const auto raw1 = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile1) * kW4BlockBytes);
@@ -194,8 +198,10 @@ inline void block_pair_into(esimd::simd<float, kRows * kW4Width> &acc0, esimd::s
 #pragma unroll
   for (int row = 0; row < kRows; ++row)
     a_group.template select<kW4Group, 1>(row * kW4Group) = esimd::block_load<bf16, kW4Group>(a + static_cast<size_t>(row) * k + g * kW4Group);
-  w4::apply_scale<kRows>(acc0, w4::group_dot<kRows>(raw0, a_group), scale0);
-  w4::apply_scale<kRows>(acc1, w4::group_dot<kRows>(raw1, a_group), scale1);
+  esimd::simd<float, kRows * kW4Width> g0 = w4::group_dot<kRows>(raw0, a_group), g1 = w4::group_dot<kRows>(raw1, a_group);
+  w4::add_offsets<kRows>(g0, sc, n, tile0, g), w4::add_offsets<kRows>(g1, sc, n, tile1, g);
+  w4::apply_scale<kRows>(acc0, g0, scale0);
+  w4::apply_scale<kRows>(acc1, g1, scale1);
 }
 
 template <int M, int KS>
@@ -204,7 +210,7 @@ class W4A16M4Pair;
 // launch's packed form: work-group t = KS items over tiles 2 t and 2 t + 1 (an odd last tile: the group's second tile
 // repeats its first and is not stored); slot (tile, part) of SLM as launch's slot (part) of each tile.
 template <int kRows, int KS>
-sycl::event launch_pair(sycl::queue &q, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event launch_pair(sycl::queue &q, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   const int ntiles = n / kW4Width, pairs = (ntiles + 1) / 2, groups = k / kW4Group;
   constexpr int kAcc = kRows * kW4Width;
   return q.submit([&](sycl::handler &h) {
@@ -248,7 +254,7 @@ class W4A16GluPair;
 // launch_glu's packed form: work-group = KS items, item `part` runs part `part` of gate tile t AND of up tile t; the
 // partials sit in launch_glu's SLM slots ([gate / up][part]) and its epilogue runs on them.
 template <int kRows, int KS>
-sycl::event launch_glu_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+sycl::event launch_glu_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half, int k) {
   const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width, groups = k / kW4Group;
   constexpr int kAcc = kRows * kW4Width;
   return q.submit([&](sycl::handler &hd) {
@@ -278,7 +284,7 @@ sycl::event launch_glu_pair(sycl::queue &q, int live, const bf16 *a, const uint8
 // The call loop of C16 is unrolled by 4 (fully unrolled it spills). 9-12 rows: C16's second chain on 4 rows; the halves
 // keep 8-row halves.
 template <int M2>
-inline void c16_groups(esimd::simd<float, (8 + M2) * kW4Width> &acc, const bf16 *a, int k, int live, const uint8_t *w, const sycl::half *sc, int n,
+inline void c16_groups(esimd::simd<float, (8 + M2) * kW4Width> &acc, const bf16 *a, int k, int live, const uint8_t *w, w4::W4Scales sc, int n,
                        int ntiles, int tile, int g0, int g1) SYCL_ESIMD_FUNCTION {
   constexpr int R = 8 + M2, kK = w4::kKPerCall;
   const auto *a16 = reinterpret_cast<const uint16_t *>(a);
@@ -297,6 +303,7 @@ inline void c16_groups(esimd::simd<float, (8 + M2) * kW4Width> &acc, const bf16 
     };
 #pragma unroll 4
     for (int j = 0; j < w4::kCalls; ++j) call(j);
+    w4::add_offsets<8>(s0, sc, n, tile, g), w4::add_offsets<M2>(s1, sc, n, tile, g, 8);
 #pragma unroll
     for (int row = 0; row < 8; ++row) acc.template select<kW4Width, 1>(row * kW4Width) += s0.template select<kW4Width, 1>(row * kW4Width) * scale;
 #pragma unroll
@@ -334,7 +341,7 @@ class W4A16H16;
 
 // C16: one item per (tile, part), rows 0.. 8 + M2 (live of them stored)
 template <int KS, int M2>
-sycl::event launch_c16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event launch_c16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   const int ntiles = n / kW4Width, groups = k / kW4Group;
   constexpr int R = 8 + M2, kAcc = R * kW4Width;
   return q.submit([&](sycl::handler &h) {
@@ -351,7 +358,7 @@ sycl::event launch_c16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w
 // H16: a work-group = two halves of KS items (items [half][part]): half 0 the 8-row body on rows 0-7, half 1 the M2-row
 // body on rows 8.. 8 + M2 (A rows up to row_shape(live) are read: the callers' buffers hold kMaxRows rows)
 template <int KS, int M2>
-sycl::event launch_h16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event launch_h16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   const int ntiles = n / kW4Width, groups = k / kW4Group;
   constexpr int kAcc8 = 8 * kW4Width;
   return q.submit([&](sycl::handler &h) {
@@ -368,7 +375,7 @@ sycl::event launch_h16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w
       } else {
         esimd::simd<float, M2 * kW4Width> acc(0.f);
         const bf16 *a1 = a + static_cast<size_t>(8) * k;
-        for (int g = g_begin; g < g_end; ++g) block_into<M2, 0>(acc, w, sc, nullptr, a1, n, k, ntiles, tile, g);
+        for (int g = g_begin; g < g_end; ++g) block_into<M2, 0>(acc, w, sc.from_row(8), nullptr, a1, n, k, ntiles, tile, g);
         store_rows<M2, KS>(acc, out_tile + static_cast<size_t>(8) * n, n, live - 8, part, slm0);
       }
     });
@@ -380,7 +387,7 @@ template <int KS, int M2>
 class W4A16Glu16;
 
 template <int KS, int M2>
-sycl::event launch_glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+sycl::event launch_glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half, int k) {
   const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width;
   const int groups = k / kW4Group;
   constexpr int R = 8 + M2, kAcc = R * kW4Width, kItems = 2 * KS;
@@ -406,7 +413,7 @@ sycl::event launch_glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t 
 // B70 held to 1,024 thread slots).
 template <int M2>
 inline void c16_pair_groups(esimd::simd<float, (8 + M2) * kW4Width> &acc0, esimd::simd<float, (8 + M2) * kW4Width> &acc1, const bf16 *a, int k, int live,
-                            const uint8_t *w, const sycl::half *sc, int n, int ntiles, int tile0, int tile1, int g0, int g1) SYCL_ESIMD_FUNCTION {
+                            const uint8_t *w, w4::W4Scales sc, int n, int ntiles, int tile0, int tile1, int g0, int g1) SYCL_ESIMD_FUNCTION {
   constexpr int R = 8 + M2, kK = w4::kKPerCall, kS1 = M2 > 0 ? M2 : 1;
   const auto *a16 = reinterpret_cast<const uint16_t *>(a);
   for (int g = g0; g < g1; ++g) {
@@ -427,6 +434,8 @@ inline void c16_pair_groups(esimd::simd<float, (8 + M2) * kW4Width> &acc0, esimd
     };
 #pragma unroll 4
     for (int j = 0; j < w4::kCalls; ++j) call(j);
+    w4::add_offsets<8>(s0, sc, n, tile0, g), w4::add_offsets<8>(t0, sc, n, tile1, g);
+    if constexpr (M2 > 0) w4::add_offsets<M2>(s1, sc, n, tile0, g, 8), w4::add_offsets<M2>(t1, sc, n, tile1, g, 8);
 #pragma unroll
     for (int row = 0; row < 8; ++row) {
       acc0.template select<kW4Width, 1>(row * kW4Width) += s0.template select<kW4Width, 1>(row * kW4Width) * scale0;
@@ -446,7 +455,7 @@ class W4A16C16Pair;
 // C16's packed form: work-group t = KS items over tiles 2 t and 2 t + 1 (an odd last tile repeated, not stored); each
 // tile's parts through store_rows' SLM sum, the second tile's slots after the first's.
 template <int KS, int M2>
-sycl::event launch_c16_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event launch_c16_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   const int ntiles = n / kW4Width, pairs = (ntiles + 1) / 2, groups = k / kW4Group;
   constexpr int R = 8 + M2, kAcc = R * kW4Width;
   constexpr uint32_t kSecondTileSlm = KS * kAcc * sizeof(float);
@@ -469,7 +478,7 @@ class W4A16Glu16Pair;
 // launch_glu16's packed form: work-group = KS items, item `part` runs part `part` of gate tile t and of up tile t on
 // one A load per call; the partials in launch_glu16's SLM slots, then its epilogue.
 template <int KS, int M2>
-sycl::event launch_glu16_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+sycl::event launch_glu16_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half, int k) {
   const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width, groups = k / kW4Group;
   constexpr int R = 8 + M2, kAcc = R * kW4Width;
   return q.submit([&](sycl::handler &hd) {
@@ -498,25 +507,61 @@ W4DecodeBody decode_body(sycl::queue &q, int rows, int n, int k, int ksplit, boo
 // The 2D A loads want a 64-byte aligned base and a row pitch of 64+ bytes in 16-byte steps (k % 128 holds the pitch)
 bool a2d_ok(const bf16 *a) { return reinterpret_cast<uintptr_t>(a) % 64 == 0; }
 
+class W4OffsetSums;
+// Each row's fp32 sum of a per 128-k group -> asum [k/128][kOffLd] (rows 0 .. rows - 1)
+sycl::event offset_sums(sycl::queue &q, int rows, const bf16 *a, int k, float *asum) {
+  const int groups = k / kW4Group;
+  return q.parallel_for<W4OffsetSums>(sycl::range<2>(static_cast<size_t>(groups), static_cast<size_t>(rows)), [=](sycl::id<2> id) [[intel::sycl_explicit_simd]] {
+    const int g = static_cast<int>(id[0]), r = static_cast<int>(id[1]);
+    const esimd::simd<bf16, kW4Group> v = esimd::block_load<bf16, kW4Group>(a + static_cast<size_t>(r) * k + g * kW4Group);
+    const esimd::simd<float, kW4Group> f = v;
+    esimd::simd<float, 1> s = esimd::reduce<float>(f, std::plus<>());
+    esimd::block_store<float, 1>(asum + static_cast<size_t>(g) * w4::kOffLd + r, s);
+  });
+}
+// The scales of a call of `rows` rows: a matrix with fractional offsets has its row sums launched here, into one scratch
+// per queue (the queues are in order: each GEMM has read it before the next one's sums are written).
+w4::W4Scales offset_scales(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w, w4::W4Scales sc, int k) {
+  const sycl::half *off = w4_offsets(w);
+  if (!off) return sc;
+  constexpr int kMaxGroups = 512;
+  if (k / kW4Group > kMaxGroups || rows > w4::kOffLd) throw std::invalid_argument("w4a16_gemm: fractional offsets past 32 rows or 65,536 columns");
+  static std::mutex mu;
+  static std::vector<std::pair<sycl::queue, float *>> scratch;
+  float *asum = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto &e : scratch)
+      if (e.first == q) asum = e.second;
+    if (!asum) {
+      asum = sycl::aligned_alloc_device<float>(4096, static_cast<size_t>(kMaxGroups) * w4::kOffLd, q);
+      if (!asum) throw std::runtime_error("w4a16_gemm: no VRAM for the offset sums");
+      scratch.emplace_back(q, asum);
+    }
+  }
+  offset_sums(q, rows, a, k, asum);
+  return {sc.sc, off, asum};
+}
+
 // The packed instances by launched k split (1, 2, 4: kW4PairMaxKSplit).
 template <int M>
-sycl::event pair_ks(sycl::queue &q, int ks, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event pair_ks(sycl::queue &q, int ks, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   return ks == 4 ? launch_pair<M, 4>(q, a, w, sc, c, n, k) : ks == 2 ? launch_pair<M, 2>(q, a, w, sc, c, n, k) : launch_pair<M, 1>(q, a, w, sc, c, n, k);
 }
 template <int M>
-sycl::event glu_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+sycl::event glu_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half, int k) {
   return ks == 4   ? launch_glu_pair<M, 4>(q, live, a, w, sc, tab, h, n_half, k)
          : ks == 2 ? launch_glu_pair<M, 2>(q, live, a, w, sc, tab, h, n_half, k)
                    : launch_glu_pair<M, 1>(q, live, a, w, sc, tab, h, n_half, k);
 }
 template <int M2>
-sycl::event c16_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+sycl::event c16_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k) {
   return ks == 4   ? launch_c16_pair<4, M2>(q, live, a, w, sc, c, n, k)
          : ks == 2 ? launch_c16_pair<2, M2>(q, live, a, w, sc, c, n, k)
                    : launch_c16_pair<1, M2>(q, live, a, w, sc, c, n, k);
 }
 template <int M2>
-sycl::event glu16_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half,
+sycl::event glu16_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, const float *tab, bf16 *h, int n_half,
                           int k) {
   return ks == 4   ? launch_glu16_pair<4, M2>(q, live, a, w, sc, tab, h, n_half, k)
          : ks == 2 ? launch_glu16_pair<2, M2>(q, live, a, w, sc, tab, h, n_half, k)
@@ -530,7 +575,7 @@ int w4a16_auto_ksplit(sycl::queue &q, int n, int k) {
 }
 
 template <int M, int ZP>
-sycl::event gemm_mz(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, const uint8_t *zp, float *c, int n, int k, int ksplit) {
+sycl::event gemm_mz(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, w4::W4Scales scales, const uint8_t *zp, float *c, int n, int k, int ksplit) {
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
   if constexpr (ZP == 0 && (M <= kPackPlainMaxRows || M == 2 * kGemmM4Rows)) {
@@ -548,10 +593,10 @@ sycl::event gemm_mz(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, cons
 }
 
 template <int M>
-sycl::event gemm_m(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, float *c, int n, int k, int ksplit) {
+sycl::event gemm_m(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, w4::W4Scales scales, float *c, int n, int k, int ksplit) {
   if (const uint16_t *b = w4_affine(w_packed)) return gemm_mz<M, 2>(q, a, w_packed, scales, reinterpret_cast<const uint8_t *>(b), c, n, k, ksplit);
   if (const uint8_t *zp = w4_zero_points(w_packed)) return gemm_mz<M, 1>(q, a, w_packed, scales, zp, c, n, k, ksplit);
-  return gemm_mz<M, 0>(q, a, w_packed, scales, nullptr, c, n, k, ksplit);
+  return gemm_mz<M, 0>(q, a, w_packed, offset_scales(q, M, a, w_packed, scales, k), nullptr, c, n, k, ksplit);
 }
 
 sycl::event w4a16_gemm_m4(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales,
@@ -563,7 +608,8 @@ sycl::event w4a16_gemm_m4(sycl::queue &q, const bf16 *a, const uint8_t *w_packed
 namespace {
 // 9-16 rows, symmetric g128 only (the archs with zero points / affine groups run 8-row steps: two 8-row launches here)
 template <int M2>
-sycl::event gemm16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ksplit) {
+sycl::event gemm16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k, int ksplit) {
+  sc = offset_scales(q, live, a, w, sc, k);
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
   const int ks = w4_launched_ksplit(ksplit, k);
@@ -589,7 +635,8 @@ sycl::event gemm16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, co
   }
 }
 template <int M2>
-sycl::event glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
+sycl::event glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
+  s = offset_scales(q, live, a, w, s, k);
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
   if constexpr (M2 <= kPackC16MaxM2) {
@@ -605,14 +652,15 @@ sycl::event glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, con
 // 17-32 rows: C32 at the 8-row k split (SLM per work-group <= 16 parts x 2 KB, the swiglu form 2 x that);
 // the instance of the live rows rounded up to 20 / 24 / 32 (c32:rows_of)
 template <int R>
-sycl::event gemm32_r(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ksplit) {
+sycl::event gemm32_r(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k, int ksplit) {
   if (ksplit >= 16) return c32::launch<16, 4, R>(q, live, a, w, sc, c, n, k);
   if (ksplit >= 8) return c32::launch<8, 4, R>(q, live, a, w, sc, c, n, k);
   if (ksplit >= 4) return c32::launch<4, 4, R>(q, live, a, w, sc, c, n, k);
   if (ksplit >= 2) return c32::launch<2, 4, R>(q, live, a, w, sc, c, n, k);
   return c32::launch<1, 4, R>(q, live, a, w, sc, c, n, k);
 }
-sycl::event gemm32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ksplit) {
+sycl::event gemm32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales sc, float *c, int n, int k, int ksplit) {
+  sc = offset_scales(q, live, a, w, sc, k);
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
   const int r = c32::rows_of(live);
@@ -620,14 +668,15 @@ sycl::event gemm32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, co
                                                                      : gemm32_r<32>(q, live, a, w, sc, c, n, k, ksplit);
 }
 template <int R>
-sycl::event glu32_r(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
+sycl::event glu32_r(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
   if (ksplit >= 16) return c32::launch_glu<16, 4, R>(q, live, a, w, s, tab, h, n_half, k);  // 16 parts x 2 halves x 2 KB: 64 KB of SLM
   if (ksplit >= 8) return c32::launch_glu<8, 4, R>(q, live, a, w, s, tab, h, n_half, k);
   if (ksplit >= 4) return c32::launch_glu<4, 4, R>(q, live, a, w, s, tab, h, n_half, k);
   if (ksplit >= 2) return c32::launch_glu<2, 4, R>(q, live, a, w, s, tab, h, n_half, k);
   return c32::launch_glu<1, 4, R>(q, live, a, w, s, tab, h, n_half, k);
 }
-sycl::event glu32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
+sycl::event glu32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
+  s = offset_scales(q, live, a, w, s, k);
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
   const int r = c32::rows_of(live);
@@ -651,6 +700,18 @@ void w4a16_set_min_items(const sycl::device &d, int items) {
   rt::install_launch_profile(d, p);
 }
 
+namespace {
+// The W4A8 body's auto k split: the device's (w4a16_auto_ksplit), halved while the launch needs more threads than the
+// card has. An overflowing launch runs a second, nearly empty wave: Muse's down (416 tiles) in 4 parts is 1,664
+// threads on a B65's 1,280 slots, 0.146 ms against 0.124 ms in 2 parts.
+int a8_auto_ksplit(sycl::queue &q, int n, int k) {
+  int ks = w4a16_auto_ksplit(q, n, k);
+  const int64_t tiles = n / kW4Width, slots = rt::launch_profile(q.get_device()).thread_slots;
+  while (slots > 0 && ks > 1 && tiles * ks > slots) ks /= 2;
+  return ks;
+}
+}  // namespace
+
 sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, float *c, int n, int k,
                             int ksplit) {
   if (rows < 1 || rows > kStepRows32) throw std::invalid_argument("w4a16_gemm_rows: rows 1..32");
@@ -658,9 +719,9 @@ sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8
     int8_t *codes = nullptr;
     float *as = nullptr;
     w4a8_rows_scratch(q, k, &codes, &as);
-    if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
+    if (ksplit <= 0) ksplit = a8_auto_ksplit(q, n, k);
     a8r::quant(q, rows, a, k, codes, as);
-    return a8r::gemm(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, scales, c, n, k, std::min(ksplit, k / kW4Group));
+    return a8r::gemm(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, a8r::scales_of(w_packed, scales, as, k), c, n, k, std::min(ksplit, k / kW4Group));
   }
   if (rows > kStepRows16) {  // 17-32 rows: C32, else two launches (rows 0-15, then the rest)
     const bool plain = !w4_affine(w_packed) && !w4_zero_points(w_packed);
@@ -688,7 +749,7 @@ sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8
 
 namespace {
 template <int M, int ZP>
-sycl::event glu_mz(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const uint8_t *zp, const float *tab, bf16 *h, int n_half,
+sycl::event glu_mz(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales s, const uint8_t *zp, const float *tab, bf16 *h, int n_half,
                    int k, int ksplit) {
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
@@ -704,10 +765,10 @@ sycl::event glu_mz(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, co
 }
 
 template <int M>
-sycl::event glu_m(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
+sycl::event glu_m(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4::W4Scales s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
   if (const uint16_t *b = w4_affine(w)) return glu_mz<M, 2>(q, live, a, w, s, reinterpret_cast<const uint8_t *>(b), tab, h, n_half, k, ksplit);
   if (const uint8_t *zp = w4_zero_points(w)) return glu_mz<M, 1>(q, live, a, w, s, zp, tab, h, n_half, k, ksplit);
-  return glu_mz<M, 0>(q, live, a, w, s, nullptr, tab, h, n_half, k, ksplit);
+  return glu_mz<M, 0>(q, live, a, w, offset_scales(q, M, a, w, s, k), nullptr, tab, h, n_half, k, ksplit);
 }
 }  // namespace
 
@@ -720,7 +781,7 @@ sycl::event w4a16_gemm_rows_swiglu(sycl::queue &q, int rows, const bf16 *a, cons
     w4a8_rows_scratch(q, k, &codes, &as);
     if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
     a8r::quant(q, rows, a, k, codes, as);
-    return a8r::glu(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, scales, silu_tab, h, n_half, k, std::min(ksplit, k / kW4Group));
+    return a8r::glu(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, a8r::scales_of(w_packed, scales, as, k), silu_tab, h, n_half, k, std::min(ksplit, k / kW4Group));
   }
   if (rows > kStepRows16) {  // 17-32 rows: C32, else two launches (as w4a16_gemm_rows)
     const bool plain = !w4_affine(w_packed) && !w4_zero_points(w_packed);

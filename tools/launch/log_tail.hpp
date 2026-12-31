@@ -8,6 +8,7 @@
 #include <cctype>
 #include <deque>
 #include <fstream>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -68,7 +69,14 @@ struct LogTail {
 // What a log line says, by its words: an error, a warning, the server ready, another server line, or plain output.
 enum class LogTone { error, warning, ready, server, plain };
 
+// A frame of a stack trace in a fatal-error report ("  #3 function at file:line", util/stack_trace.hpp frame_line): it
+// belongs to the report line above it, so its own words (a function named throw_error) say nothing.
+inline bool is_stack_frame_line(std::string_view line) {
+  return line.size() > 3 && line.starts_with("  #") && std::isdigit(static_cast<unsigned char>(line[3]));
+}
+
 inline LogTone tone_of(std::string_view line) {
+  if (is_stack_frame_line(line)) return LogTone::plain;
   std::string s(line);
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   const auto has = [&s](std::string_view w) { return s.find(w) != std::string::npos; };
@@ -81,6 +89,16 @@ inline LogTone tone_of(std::string_view line) {
   if (has("server: serving") || has("server: stub engine")) return LogTone::ready;
   if (s.rfind("server:", 0) == 0) return LogTone::server;
   return LogTone::plain;
+}
+
+// The line of a log's tail that tells why a run ended, for an alert: the last error line, else the last line with
+// text; never a stack frame (the report line above the frames names the cause).
+inline std::string failure_line(std::span<const std::string> tail) {
+  for (auto it = tail.rbegin(); it != tail.rend(); ++it)
+    if (tone_of(*it) == LogTone::error) return *it;
+  for (auto it = tail.rbegin(); it != tail.rend(); ++it)
+    if (!it->empty() && !is_stack_frame_line(*it)) return *it;
+  return {};
 }
 
 }  // namespace xenithium::launch

@@ -19,19 +19,8 @@
 // then go to every card's image rows exactly where a card encode's go. An encode begun on the CPU finishes there; one begun on the cards
 // finishes on the cards, whichever placement the tower is switched to meanwhile. The CPU encodes one image at a time (it uses its threads).
 //
-// The image rows (VisionStore's pool) live on EVERY card of the fabric too, because every card's embedding gather
-// reads them (a four-card model gathers on all four).
-//
-// VisionStore: the image embeddings a running request's prompt names. An image registered by the server (any thread)
-// gets `tokens` consecutive rows of a pool on every card and a range of virtual token ids [base, base + tokens): base >=
-// the vocabulary, issued once and never reused (a content hash finds an image already held, so the same picture sent
-// again gets the same ids and the prefix cache can continue a conversation over it; an evicted image registered again
-// gets new ids, so a cached prefix can never meet another image's rows). The engine thread calls prepare() over a
-// prefill chunk's tokens: images not yet encoded are encoded then, and the chunk's ids are mapped for the device to
-// vocab + pool row (the embedding gather reads rows >= vocab from the pool). A Lease keeps an image's rows while its
-// request lives; rows of images without a lease are evicted least recently used first when a new image needs room.
-// The engine can also encode a prompt's images ahead of its prefill calls, in parts with other requests' decode steps
-// between them (encode_ahead / encode_advance: core::StepModel::prefill_inputs_*); prepare() then finds them encoded.
+// The image rows (VisionStore = ImageStore<VisionTower>, image_store.hpp) live on EVERY card of the fabric, because
+// every card's embedding gather reads them (a four-card model gathers on all four).
 #pragma once
 
 #include <array>
@@ -48,6 +37,8 @@
 #include <vector>
 
 #include "xenithium/kernels/encoder/vit_host.hpp"
+#include "xenithium/arch/common/encode_times.hpp"
+#include "xenithium/arch/common/image_store.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/image.hpp"
@@ -57,34 +48,6 @@ class Checkpoint;
 }
 
 namespace xenithium::arch {
-
-// The tower's ops by kind, for the profile's split of an encode (exchange: the k / v rows the cards copy to each other
-// in every block; gather: the merged rows each card copies to every other card's image rows).
-enum class TowerOp : uint8_t { upload, embed, norm, qkv, rope, exchange, attention, proj, mlp, merger, gather };
-inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::gather) + 1;
-[[nodiscard]] std::string_view tower_op_name(TowerOp op);
-
-// Where one encode's wall time went, by the host clock. Always measured, with no wait the encode does not need anyway:
-// exchange_ms sums the waits for the copies of the k / v rows between the cards (each wait starts once every card has
-// written its own rows, so it times the copies alone), gather_ms is the wait for the merged rows' copies to every
-// card. build_ms is the host time oneDNN spent building kernels for a new image size. An encode in parts
-// (VisionTower::encode_advance) sums its parts' times: what other work ran between them is not in total_ms. Images
-// encoded at once (on other cards) each count the wall time of the parts they ran in, so their totals overlap.
-struct EncodeTimes {
-  double total_ms = 0;
-  int cards = 0;  // the cards the image's rows were split over (the most over a sum of encodes); 0 for an encode on the host CPU
-  bool host = false;  // the encode ran on the host CPU (kernels/encoder/vit_host.hpp)
-  int threads = 0;    // its threads
-  int parts = 0;  // the calls it ran in (1: whole)
-  double exchange_ms = 0;
-  double gather_ms = 0;
-  double build_ms = 0;
-  // Profiling only (VisionTowerOptions::profile): the wall time per op kind, from a host wait after every op. The
-  // waits keep the host from queueing ahead and run the cards one after another, so a profiled encode is slower than
-  // an unprofiled one.
-  std::optional<std::array<double, kTowerOps>> op_ms{};
-  EncodeTimes &operator+=(const EncodeTimes &o);
-};
 
 struct VisionTowerOptions {
   bool profile = false;  // EncodeTimes::op_ms: a host wait after every op (slows the encode)
@@ -100,6 +63,9 @@ struct VisionTowerOptions {
 
 class VisionTower {
  public:
+  using Input = model::VisionInput;
+  using Config = model::VisionConfig;
+
   // max_patches: the largest image's patches (scratch sizing; preprocess() never exceeds it at the server's cap). Also
   // makes oneDNN's kernels for the linears at every row count an encode can give them (the cards at once, on the host:
   // ~0.7-1.4 s at 4,096-49,152 patches per card on B70s), so no encode generates one.
@@ -112,6 +78,9 @@ class VisionTower {
   // backend reserves them before the hot experts fill the VRAM. The same on every card the tower runs on; 0 past them.
   static size_t bytes_on(const model::VisionConfig &vc, int max_patches, int cards, int c, const VisionTowerOptions &opts = {});
   size_t bytes(int c) const;
+  int max_patches() const { return max_patches_; }
+  size_t values_per_patch() const { return static_cast<size_t>(vc_.patch_dim()); }
+  int out_dim() const { return vc_.out_hidden; }  // a projected row's width
 
   // The cards an image of `patches` patches is split over: fewer than the tower's for a small image, where a card's
   // share of the work would be shorter than the copies between the cards.
@@ -238,131 +207,7 @@ class VisionTower {
   EncodeTimes last_{};
 };
 
-class VisionStore {
- public:
-  // rows: the pool's rows per card (the most image tokens held at once); a pool on every card of `fab`.
-  VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows);
-  VisionStore(const VisionStore &) = delete;
-  VisionStore &operator=(const VisionStore &) = delete;
-  ~VisionStore();
-
-  static size_t pool_bytes(const model::VisionConfig &vc, int64_t rows) { return static_cast<size_t>(rows) * vc.out_hidden * 2 + 4096; }
-
-  struct Lease {
-    int64_t base = 0;  // the first virtual token id
-    int tokens = 0;
-    VisionStore *store = nullptr;
-    uint64_t key = 0;
-    ~Lease();
-  };
-  // Tower placement (--vision-tower dynamic; core::TowerPlacement drives it on the engine thread; VisionTowerOptions::keep_host).
-  //   tower_resident: the tower is on the cards (any thread); tower_bytes: what an upload takes on each card;
-  //   tower_busy: an encode under way or waiting; needs_encode: whether tokens[0, m) name an image not encoded yet (it needs the
-  //   tower); release_tower / upload_tower: "" or why not (an upload that fails leaves the tower off the cards).
-  [[nodiscard]] bool tower_dynamic() const { return tower_->host_bytes() > 0; }
-  [[nodiscard]] bool tower_resident() const { return tower_->resident(); }
-  [[nodiscard]] size_t tower_bytes() const { return tower_->bytes(0); }
-  [[nodiscard]] size_t tower_host_bytes() const { return tower_->host_bytes(); }
-  [[nodiscard]] bool tower_busy() const;
-  [[nodiscard]] bool needs_encode(const int32_t *tokens, int m) const;
-  std::string release_tower();
-  std::string upload_tower();
-  // The tower's CPU placement (VisionTower::set_host_encode): encodes that begin from now run on the host CPU.
-  std::string set_host_encode(bool on, int threads, bool build_now = false) { return tower_->set_host_encode(on, threads, build_now); }
-  [[nodiscard]] bool host_encode() const { return tower_->host_encode(); }
-  [[nodiscard]] int host_threads() const { return tower_->host_threads(); }
-  [[nodiscard]] size_t host_weight_bytes() const { return tower_->host_weight_bytes(); }
-
-  // Any thread. The image (preprocessed) under its content hash; nullptr + err when the pool cannot hold it now.
-  // host: the time it took so far (fetch, decode, resize, patchify); add() times the hash and keeps the sum for the
-  // encode's log line and stats().
-  std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host = {});
-
-  // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
-  // first (one log line per call that encodes: the images' sizes, the tower's parts, their host time before it).
-  // out may equal tokens. An id of no held image maps to the image token (logged once). An encode ahead still under
-  // way runs to its end first.
-  void prepare(const int32_t *tokens, int m, int32_t *out);
-  // Engine thread, the encode ahead of the prefill calls (core::StepModel::prefill_inputs_*): encode_ahead takes the
-  // images tokens[0, m) name that are not encoded yet (held until encoded or dropped; true = some), encode_advance
-  // runs about budget_ms of their encodes (<= 0: all of them; one log line when the last ends) and returns true once
-  // none is left, encode_drop discards what is left (those images are encoded by a later call).
-  bool encode_ahead(const int32_t *tokens, int m);
-  [[nodiscard]] bool encode_advance(double budget_ms);
-  void encode_drop();
-  // Any thread: the image a virtual id names (its first id, tokens and merged grid: the M-RoPE geometry); false = none.
-  bool image(int64_t id, model::MropeImage &out) const;
-  // The token every id-based input (PLE n-grams, penalties) reads at an image position.
-  int32_t image_token() const { return vc_.image_token; }
-  // That token for a virtual id: the video token at a video frame's ids, else the image token.
-  int32_t pad_token(int64_t id) const;
-  int64_t vocab() const { return vocab_; }
-  // Card c's image rows; throws std::out_of_range for a card the store does not cover (a device kernel handed a
-  // pointer read past the list faults on the card and can take the host down with it).
-  const void *pool(int c) const { return pool_.at(static_cast<size_t>(c)); }
-  int cards() const { return static_cast<int>(pool_.size()); }
-  int64_t rows() const { return rows_; }
-  const model::VisionConfig &config() const { return vc_; }
-  int64_t max_pixels = 0;  // the server's cap (preprocess)
-
-  struct Stats {
-    uint64_t images = 0, encoded = 0, hits = 0, evicted = 0;  // images: every add() (video frames and hits too)
-    double encode_ms = 0;  // the tower's wall time over every encode
-    double build_ms = 0;   // of which oneDNN building kernels for new image sizes
-    // by where the tower ran each image (its own time, the parts' wall time: images that ran at once overlap): [0] the cards, [1] the host CPU
-    struct Placed {
-      uint64_t encoded = 0;
-      double encode_ms = 0, build_ms = 0;
-    } placed[2];
-    util::ImageHostMs host{};  // the host time of every add() before the tower (hits too: the hash finds them last)
-  };
-  Stats stats() const;
-
- private:
-  struct Entry {
-    int64_t base = 0;   // virtual ids [base, base + tokens)
-    int64_t row = -1;   // pool rows [row, row + tokens)
-    int tokens = 0;
-    int gh = 0, gw = 0;  // merged grid
-    bool video = false;  // a video's temporal patch
-    int refs = 0;
-    bool encoded = false;
-    uint64_t used = 0;  // LRU tick
-    std::unique_ptr<model::VisionInput> input;  // until encoded
-    util::ImageHostMs host{};  // its host time before the tower (the encode's log line)
-  };
-  int64_t alloc_rows(int tokens);  // -1 = no room (caller evicts)
-  void release(uint64_t key);
-  struct EncodeLog;
-  // The images tokens[0, m) name that are not encoded, not in `held` and not in the tower yet, appended to `held`; each
-  // gets a reference (held while it encodes outside the lock).
-  void collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held);
-  std::vector<void *> rows_of(int64_t row) const;  // every card's pool at a pool row
-  // Starts the tower on the held image `key`
-  void begin_encode(uint64_t key);
-  // The tower's encode of `key` ended: the entry is encoded, its reference dropped, its times into the log
-  void encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log);
-  // Starts the queue's images on the tower, in order, while its free cards can take the next one.
-  void start_queued(std::vector<uint64_t> &queue, EncodeLog &log);
-  // About budget_ms of the queue's encodes (<= 0: all of them), the ended ones logged; the time into the log and the
-  // stats. True once the queue is empty and the tower idle.
-  bool run_queue(std::vector<uint64_t> &queue, double budget_ms, EncodeLog &log);
-
-  Fabric &fab_;
-  std::unique_ptr<VisionTower> tower_;
-  model::VisionConfig vc_;
-  int64_t vocab_ = 0, rows_ = 0;
-  std::vector<void *> pool_;
-  mutable std::mutex mu_;
-  std::unordered_map<uint64_t, Entry> by_key_;  // content hash -> entry
-  std::map<int64_t, uint64_t> by_base_;         // first virtual id -> content hash
-  int64_t next_base_ = 0;
-  uint64_t tick_ = 0;
-  Stats stats_;
-  bool warned_ = false;
-  std::vector<uint64_t> in_tower_;        // the images the tower is encoding
-  std::vector<uint64_t> ahead_;           // the images of the encode ahead not started yet
-  std::unique_ptr<EncodeLog> ahead_log_;  // what it encoded so far
-};
+// The image rows of this tower's images (image_store.hpp).
+using VisionStore = ImageStore<VisionTower>;
 
 }  // namespace xenithium::arch

@@ -110,6 +110,7 @@
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/rt/device.hpp"
+#include "xenithium/util/crash_report.hpp"
 
 #include "probe.hpp"
 
@@ -1805,6 +1806,7 @@ int cmd_store(const Options &o) {
 
 
 int main(int argc, char **argv) {
+  xenithium::util::install_crash_report("probe");
   if (argc >= 2 && std::string(argv[1]) == "rank") {  // a hot-expert ranking for a MoE checkpoint (rank.cpp)
     try {
       return cmd_rank(argc - 2, argv + 2);

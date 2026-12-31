@@ -91,10 +91,9 @@ if [[ -z $node_bin ]]; then
 fi
 echo "build-console: Node.js $("$node_bin/node" --version) from $node_bin"
 
-if ! command -v icpx >/dev/null; then
-  # shellcheck disable=SC1091
-  source scripts/oneapi-env.sh
-fi
+# set up every time: an icpx already on PATH may be another oneAPI's
+# shellcheck disable=SC1091
+source scripts/oneapi-env.sh
 # Configure, or point an existing build/ at this Node.js (a build/ configured without one embeds the placeholder page).
 cmake_args=(-DXENITHIUM_CONSOLE=ON "-DXENITHIUM_NPM=$node_bin/npm" "-DXENITHIUM_NODE=$node_bin/node")
 if [[ -f build/CMakeCache.txt ]]; then

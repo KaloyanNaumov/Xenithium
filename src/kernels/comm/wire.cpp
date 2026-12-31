@@ -275,12 +275,20 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
 namespace {
 // The most rows of a two-card split sum of up to rows_max rows that `card` owns. The halves hold the larger half on
 // either card (an odd call's last row is card 1's), as these buffers always did.
-int pair_owner_rows_max(int rows_max, int card, const rt::PairRows &rows) { return rows.even() ? (rows_max + 1) / 2 : rows.most(card, rows_max); }
+int pair_owner_rows_max(int rows_max, int card, const rt::PairRows &rows) {
+  return rows.even() ? ((rows_max + 1) / 2 + rows.step - 1) / rows.step * rows.step : rows.most(card, rows_max);
+}
+// The rows of a four-card slot: the most rows a card owns of a call of up to rows_max rows. A quarter's cuts round up
+// to whole steps (pair_split_owner_rows), so a quarter is at most ceil(rows_max / 4) rounded up to a step.
+int quad_slot_rows(int rows_max, int cards, const rt::PairRows &rows) {
+  const int quarter = (rows_max + cards - 1) / cards, step = std::max(rows.step, 1);
+  return (quarter + step - 1) / step * step;
+}
 }  // namespace
 
 size_t pair_split_recv_elems(int rows_max, int n_max, int cards, int card, const rt::PairRows &rows) {
   if (cards <= 2) return static_cast<size_t>(pair_owner_rows_max(rows_max, card, rows)) * n_max;
-  return static_cast<size_t>(cards) * ((rows_max + cards - 1) / cards) * n_max;  // a slot per source card
+  return static_cast<size_t>(cards) * quad_slot_rows(rows_max, cards, rows) * n_max;  // a slot per source card
 }
 size_t pair_split_stage_elems(int rows_max, int n_max, int cards, int card, const rt::PairRows &rows) {
   if (cards <= 2) return static_cast<size_t>(pair_owner_rows_max(rows_max, 1 - card, rows)) * n_max;  // the peer's rows
@@ -293,7 +301,13 @@ sycl::event pair_split_seq_tab_init(sycl::queue &q, uint32_t *tab) {
 }
 
 RowRange pair_split_owner_rows(const PairSplit &sp, int card, int m) {
-  if (sp.cards == kWireCardsMax) return {m * card / kWireCardsMax, m * (card + 1) / kWireCardsMax};
+  if (sp.cards == kWireCardsMax) {
+    // The quarters' cuts rounded up to whole steps once a quarter holds a step: every quarter keeps rows, and the
+    // last loses at most step - 1 of them.
+    const int step = sp.rows.step > 1 && m >= kWireCardsMax * sp.rows.step ? sp.rows.step : 1;
+    const auto cut = [&](int k) { return k == kWireCardsMax ? m : (m * k / kWireCardsMax + step - 1) / step * step; };
+    return {cut(card), cut(card + 1)};
+  }
   const util::CardSpan own = sp.rows.of(card, m);
   return {own.start, own.end()};
 }
@@ -306,7 +320,7 @@ void check_split(int m, int n, const PairSplit &sp) {
     for (int c = 0; c < kWireCardsMax; ++c) named = named && sp.recv_of[c] && sp.flags_of[c];
     if (!named || !sp.recv || !sp.flags || !sp.error || n > sp.n_max || m > sp.rows_max || (sp.bf16 && (!sp.stage || n % kSumCols)))
       throw std::invalid_argument("pair_split_rows: four-card split buffers (every card's recv and flags, this card's index)");
-    if (!sp.rows.even()) throw std::invalid_argument("pair_split_rows: four cards own equal quarters of the rows (PairSplit::rows is the two-card split)");
+    if (!sp.rows.even()) throw std::invalid_argument("pair_split_rows: four cards own quarters of the rows (PairSplit::rows: its step only)");
     return;
   }
   if (sp.cards != 2) throw std::invalid_argument("pair_split_rows: two or four cards");
@@ -331,7 +345,6 @@ sycl::event to_bf16(sycl::queue &q, const float *part, bf16 *st, int lo, int hi,
   });
 }
 // a source card's slot in a four-card recv
-size_t quad_slot(const PairSplit &sp, int src) { return static_cast<size_t>(src) * ((sp.rows_max + sp.cards - 1) / sp.cards) * sp.n_max; }
 
 // A host flag can arrive before a copy into peer VRAM. Read back on the copy queue before publishing the flag.
 void split_flush(sycl::queue &q, const PairSplit &sp, const void *dst, size_t bytes = sizeof(uint32_t)) {
@@ -339,6 +352,7 @@ void split_flush(sycl::queue &q, const PairSplit &sp, const void *dst, size_t by
   static const bool on = util::env_unless_zero("XEN_SPLIT_FLUSH");
   if (on) q.memcpy(sp.flush_scratch, dst, std::min(bytes, sizeof(*sp.flush_scratch)));
 }
+size_t quad_slot(const PairSplit &sp, int src) { return static_cast<size_t>(src) * quad_slot_rows(sp.rows_max, sp.cards, sp.rows) * sp.n_max; }
 // The flag after a copy: on the side queue a 16-byte copy of the table's line (the copy engine, in
 // order after the data's copy); on the compute queue the store kernel.
 // after (side only): an event of another queue the copy follows.
@@ -386,15 +400,24 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
     }
     return e;
   }
+  return pair_split_send_piece(q, side, card, m, n, part, sp, seq, pair_split_owner_rows(sp, 1 - card, m));
+}
+
+sycl::event pair_split_send_piece(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq, RowRange r) {
+  check_split(m, n, sp);
+  if (seq == 0 || seq >= kPairSplitSeqs || (side && !sp.seq_tab)) throw std::invalid_argument("pair_split_send: seq / its table");
+  if (sp.cards != 2) throw std::invalid_argument("pair_split_send_piece: two cards");
   const RowRange peer = pair_split_owner_rows(sp, 1 - card, m);
-  const int lo = peer.lo, hi = peer.hi;
+  const int lo = r.lo, hi = r.hi;
+  if (lo < peer.lo || hi < lo || hi > peer.hi) throw std::invalid_argument("pair_split_send_piece: rows outside the peer's");
+  const size_t at = static_cast<size_t>(lo - peer.lo) * n;  // the piece in the stage and in the peer's recv
   sycl::queue &cq = side ? *side : q;
   sycl::event e;
   if (side && !(sp.bf16 && hi > lo)) side->ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});  // after everything on q so far
   if (sp.bf16 && hi > lo) {  // the peer's rows as bf16 into the stage first (on q, after their producer), then half the bytes
     const size_t items = static_cast<size_t>(hi - lo) * n / (4 * kCols);  // 256 columns per item (n % 256 == 0: check_split)
     const float *src = part + static_cast<size_t>(lo) * n;
-    bf16 *st = sp.stage;
+    bf16 *st = sp.stage + at;
     const sycl::event cv = q.parallel_for<PairSendBf16K>(sycl::nd_range<1>(items, items % 16 == 0 ? 16 : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       const size_t base = it.get_global_id(0) * (4 * kCols);
       esimd::simd<float, kCols> v[4];
@@ -410,12 +433,12 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
   }
   if (hi > lo) {
     if (sp.bf16)
-      e = cq.memcpy(sp.peer_recv, sp.stage, static_cast<size_t>(hi - lo) * n * 2);
+      e = cq.memcpy(reinterpret_cast<bf16 *>(sp.peer_recv) + at, sp.stage + at, static_cast<size_t>(hi - lo) * n * 2);
     else
-      e = cq.memcpy(sp.peer_recv, part + static_cast<size_t>(lo) * n, static_cast<size_t>(hi - lo) * n * 4);
-    split_flush(cq, sp, sp.peer_recv);
+      e = cq.memcpy(sp.peer_recv + at, part + static_cast<size_t>(lo) * n, static_cast<size_t>(hi - lo) * n * 4);
+    split_flush(cq, sp, sp.peer_recv + at);
   }
-  flag_after(cq, sp.peer_flags + kPairSplitRecvWord, seq, side != nullptr, sp.seq_tab);
+  if (hi == peer.hi) flag_after(cq, sp.peer_flags + kPairSplitRecvWord, seq, side != nullptr, sp.seq_tab);
   return e;
 }
 
@@ -923,17 +946,12 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
     wait_copy_sources(lines, others, esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);  // every source's rows
 #pragma unroll
     for (int c = 0; c < COLS / kCols; ++c) {
-      esimd::simd<float, kCols> p[C];
-#pragma unroll
-      for (int s = 0; s < C; ++s) {
-        if (s == card) p[s] = esimd::block_load<float, kCols>(mine + at + c * kCols);
-        else p[s] = esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
-      }
-      // (p0 + p1) + (p2 + p3), operands by card index: the mailbox owner sum's order (mail::owner_sum); two cards p0 + p1
-      esimd::simd<float, kCols> sum;
-      if constexpr (C == 4) sum = mail::opaque<kCols>(p[0] + p[1], zero) + mail::opaque<kCols>(p[2] + p[3], zero);
-      else sum = mail::opaque<kCols>(p[0] + p[1], zero);
-      const esimd::simd<bf16, kCols> v = sum;
+      auto part = [&](int s) SYCL_ESIMD_FUNCTION {
+        if (s == card) return esimd::block_load<float, kCols>(mine + at + c * kCols);
+        return esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
+      };
+      // operands by card index: the mailbox owner sum's order (mail::owner_sum)
+      const esimd::simd<bf16, kCols> v = mail::sum_cards<kCols, C>(part, zero);
       v.copy_to(o + at + c * kCols);
     }
   });

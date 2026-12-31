@@ -135,6 +135,30 @@ inline void block_dot_aff(esimd::simd<float, M * kW4Width> &acc, esimd::simd<uin
   }
 }
 
+// A symmetric g128 matrix's scales as the decode bodies take them, with its fractional offsets beside them (w4_set_offsets;
+// null: none). off fp16 [k/256][n]; asum fp32 [k/128][kOffLd]: each row's sum of a over the 128-k group (w4_offset_sums).
+// Converts to and from the plain scale pointer, so the bodies index it as before.
+inline constexpr int kOffLd = 32;
+struct W4Scales {
+  const sycl::half *sc = nullptr, *off = nullptr;
+  const float *asum = nullptr;
+  W4Scales(const sycl::half *s) : sc(s) {}
+  W4Scales(const sycl::half *s, const sycl::half *o, const float *as) : sc(s), off(o), asum(as) {}
+  operator const sycl::half *() const { return sc; }
+  W4Scales from_row(int r) const { return {sc, off, off ? asum + r : nullptr}; }  // the bodies that start at row r of the step
+};
+
+// gsum[row] += (o + 8) x (sum of a over the group), before the group's scale: w = (q - 8) s + (o + 8) s.
+template <int R>
+inline void add_offsets(esimd::simd<float, R * kW4Width> &gsum, const W4Scales &z, int n, int tile, int g, int row0 = 0) SYCL_ESIMD_FUNCTION {
+  if (!z.off) return;
+  const esimd::simd<sycl::half, kW4Width> oh = esimd::block_load<sycl::half, kW4Width>(z.off + static_cast<size_t>(g / 2) * n + tile * kW4Width);
+  const esimd::simd<float, kW4Width> o = esimd::simd<float, kW4Width>(oh) + 8.f;
+  const esimd::simd<float, R> as = esimd::block_load<float, R>(z.asum + static_cast<size_t>(g) * kOffLd + row0);
+#pragma unroll
+  for (int row = 0; row < R; ++row) gsum.template select<kW4Width, 1>(row * kW4Width) += o * static_cast<float>(as[row]);
+}
+
 // acc[row] += gsum[row] * scale (per column), the once-per-group fp16 scale.
 template <int M>
 inline void apply_scale(esimd::simd<float, M * kW4Width> &acc, esimd::simd<float, M * kW4Width> gsum,

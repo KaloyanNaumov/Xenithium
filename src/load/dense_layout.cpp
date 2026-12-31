@@ -27,6 +27,14 @@ std::string w4_scale_name(const std::string &packed_name, W4L layout) {
 std::string w4_zeros_name(const std::string &packed_name, W4L layout = W4L::gptq) {
   return w4_sibling(packed_name, layout, layout == W4L::gptq ? ".qzeros" : layout == W4L::mlx ? ".biases" : ".weight_zero_point");
 }
+// gptq: the optional fractional offsets o of a matrix with w = (q + o) s (F16 [k/256][n], groups of 256 k); nullptr: symmetric.
+const model::TensorInfo *w4_offsets_of(const model::Checkpoint &ck, const std::string &name, int64_t n, int64_t k) {
+  const std::string on = w4_sibling(name, W4L::gptq, ".qoffset");
+  const model::TensorInfo *o = ck.find(on);
+  if (o && (k % kernels::kW4OffGroup || n % 16 || o->dtype != model::DType::f16 || o->shape != std::vector<int64_t>{k / kernels::kW4OffGroup, n}))
+    throw std::runtime_error("dense store: " + on + " is not F16 [k/256, n]");
+  return o;
+}
 // The logical n of a packed tensor in its layout.
 int64_t w4_n(const model::TensorInfo &t, W4L layout) { return layout == W4L::gptq ? t.dim(1) : t.dim(0); }
 void w4_check(const model::Checkpoint &ck, const std::string &name, const model::TensorInfo &t, int64_t n, int64_t k, W4L layout) {
@@ -102,7 +110,7 @@ int span_piece(const DenseSpec &sp) {
 void check_spec_spans(const DenseSpec &sp, int64_t size, int cards) {
   const bool rows = sp.split == DenseSpec::Split::rows;
   if (!rows && sp.split != DenseSpec::Split::cols) throw std::runtime_error("dense store: " + sp.name + ": spans need a rows or cols split");
-  if (rows && (!sp.sections.empty() || !sp.row_ranges.empty() || sp.append_heads > 0 || sp.peer_block > 0))
+  if (rows && (!sp.sections.empty() || !sp.row_ranges.empty() || sp.append_heads > 0 || !sp.append_heads_each.empty() || sp.peer_block > 0))
     throw std::runtime_error("dense store: " + sp.name + ": a row split by spans takes no sections, row_ranges, append_heads or peer rows");
   if (sp.spans.cards != cards || !util::card_spans_tile(sp.spans, size, span_piece(sp)))
     throw std::runtime_error("dense store: " + sp.name + ": its spans " + spans_text(sp.spans) + " do not cut its " + std::to_string(size) +
@@ -161,6 +169,11 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
   if (w4 || w4d) it.src_s.assign(it.src_rows.size(), &ck.at(w4_scale_name(sp.name, layout)));
   if (sp.ct_i8) it.src_s.assign(it.src_rows.size(), &ck.at(ct_i8_scale_name(sp.name)));
   if ((w4 || w4d) && layout == W4L::gptq) it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));
+  if (w4 && layout == W4L::gptq)
+    if (const model::TensorInfo *o = w4_offsets_of(ck, sp.name, w4_n(t, layout), cols_all)) {
+      if (it.col0 % kernels::kW4OffGroup || it.cols % kernels::kW4OffGroup) throw std::runtime_error("dense store: " + sp.name + ": a column split cuts a 256-k offset group");
+      it.src_o.assign(it.src_rows.size(), o);
+    }
   if (layout == W4L::ct_zp) {
     if (!w4 || sp.w4_group != kernels::kW4ZpGroup) throw std::runtime_error("dense store: " + sp.name + ": ct_zp needs Store::w4 with group 32");
     it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name, layout)));
@@ -174,7 +187,12 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
   if (sp.append.empty()) return;
   if ((sp.split != DenseSpec::Split::replicate && sp.split != DenseSpec::Split::rows) || sp.store == DenseSpec::Store::raw)
     throw std::runtime_error("dense store: " + sp.name + ": appended rows need a replicated or row-split matrix");
-  for (const auto &an : sp.append) {
+  if (!sp.append_heads_each.empty() && sp.append_heads_each.size() != sp.append.size())
+    throw std::runtime_error("dense store: " + sp.name + ": append_heads_each names " + std::to_string(sp.append_heads_each.size()) + " tensors, append " +
+                             std::to_string(sp.append.size()));
+  for (size_t ai = 0; ai < sp.append.size(); ++ai) {
+    const std::string &an = sp.append[ai];
+    const int heads = sp.append_heads_each.empty() ? sp.append_heads : sp.append_heads_each[ai];
     const model::TensorInfo &a = ck.at(an);
     const int64_t a_n = w4 || w4d ? w4_n(a, layout) : a.dim(0);
     if (a.dtype != t.dtype || ((w4 || w4d) ? w4_k(a, layout) : a.numel() / std::max<int64_t>(1, a.dim(0))) != cols_all)
@@ -187,12 +205,17 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       w4_check(ck, an, a, a_n, cols_all, layout);
       it.src_s.push_back(&ck.at(w4_scale_name(an, layout)));
       if (layout == W4L::gptq) it.src_z.push_back(&ck.at(w4_zeros_name(an)));
+      if (w4 && layout == W4L::gptq) {
+        const model::TensorInfo *o = w4_offsets_of(ck, an, a_n, cols_all);
+        if ((o != nullptr) != !it.src_o.empty()) throw std::runtime_error("dense store: " + an + " and " + sp.name + " do not both have offsets");
+        if (o) it.src_o.push_back(o);
+      }
       if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
     }
-    if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C) {
+    if (sp.split == DenseSpec::Split::rows && heads > 0 && heads < C) {
       // fewer heads than cards: this card's head whole
-      if (C % sp.append_heads || a_n % sp.append_heads) throw std::runtime_error("dense store: " + an + ": heads do not divide over the cards");
-      const int64_t hr = a_n / sp.append_heads, h = static_cast<int64_t>(c) * sp.append_heads / C;
+      if (C % heads || a_n % heads) throw std::runtime_error("dense store: " + an + ": heads do not divide over the cards");
+      const int64_t hr = a_n / heads, h = static_cast<int64_t>(c) * heads / C;
       it.src_rows.push_back({h * hr, (h + 1) * hr});
     } else if (sp.split == DenseSpec::Split::rows && by_spans) {
       // the same rows as the first tensor's: row j of each tensor is one output column of the pair they form
@@ -227,6 +250,11 @@ void size_slice(const DenseSpec &sp, DenseSlice &it) {
       it.zero_off = it.bytes;
       it.bytes += dense_align_up(static_cast<size_t>(it.rows_pad * (it.cols / it.G) / 2));
       it.payload += static_cast<size_t>(it.rows * (it.cols / it.G) / 2);
+    }
+    if (!it.src_o.empty()) {  // + the fp16 fractional offsets, group 256
+      it.zero_off = it.bytes;
+      it.bytes += dense_align_up(static_cast<size_t>(it.rows_pad * (it.cols / kernels::kW4OffGroup)) * 2);
+      it.payload += static_cast<size_t>(it.rows * (it.cols / kernels::kW4OffGroup)) * 2;
     }
     if (sp.w4_layout == W4L::mlx) {  // + the bf16 biases
       it.zero_off = it.bytes;

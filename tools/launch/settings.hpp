@@ -189,10 +189,10 @@ std::string human_bytes(uint64_t b);
 struct ModelInfo {
   std::string path, name;
   std::string arch, arch_desc, model_type;  // arch "" = not served by this engine
-  bool has_config = false, drafter = false, dflash = false;  // drafter: an MTP checkpoint; dflash: config names a block drafter (DFlash 2 or DSpine)
+  bool has_config = false, drafter = false, dflash = false;  // has_config: config.json or (Mistral-style) params.json; drafter: an MTP checkpoint; dflash: config names a block drafter (DFlash 2 or DSpine)
   uint64_t bytes = 0;
   int64_t max_positions = 0;  // max_position_embeddings (text_config first), 0 = not in config.json
-  int64_t experts = 0, layers = 0;  // routed experts (per layer) and layers (text_config first), 0 = not in config.json
+  int64_t experts = 0, layers = 0;  // routed experts (per layer) and layers (text_config first, else a params.json checkpoint's n_layers / moe.num_experts), 0 = not in config.json
   int64_t moe_layers = 0;  // layers with routed experts, 0 = not a MoE
   int64_t hidden = 0, moe_inter = 0;  // hidden_size and moe_intermediate_size (text_config first), 0 = not in config.json
   double bits = 0;  // expert weight precision in bits (quantization_config), 0 = not found

@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,8 @@ struct VisionInput {
   bool video = false;  // a video's temporal patch (two frames), named by the video token
   int patches_n() const { return gh * gw; }
   int tokens(int merge) const { return gh * gw / (merge * merge); }
+  // The key of its content (content_hash below): the same pixels at the same size give the same key.
+  [[nodiscard]] uint64_t content_key() const;
 };
 
 // smart_resize of the image processor (factor = patch x merge). false + err for an aspect ratio over 200.
@@ -88,6 +91,7 @@ void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util
 // each kContentHashChunkBytes of the patches, those digests folded the same way. The chunks are fixed, so the key does
 // not depend on the thread count. Not a defence against crafted collisions.
 inline constexpr size_t kContentHashChunkBytes = size_t{1} << 20;
+[[nodiscard]] uint64_t content_hash(std::span<const uint16_t> patches, int gh, int gw, bool video, util::Workers &workers = util::media_workers());
 [[nodiscard]] uint64_t content_hash(const VisionInput &in, util::Workers &workers = util::media_workers());
 
 // Video sampling and sizing (the Qwen3-VL video loader and video processor):

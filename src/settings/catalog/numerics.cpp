@@ -11,7 +11,8 @@ constexpr Choice kPrefillMoeChoices[] = {{"auto"}, {"w4a8"}, {"w4a16"}, {"w4a16-
 constexpr Choice kW8ExpertActChoices[] = {{"bf16", "bf16 (W8A16, the same numerics as generation)"}, {"int8", "int8 (W8A8, numerics change)"}};
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
-constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
+constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"},
+    {"bf16", "bf16 as in the checkpoint (NemoChonk)"}};
 constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kPleResidentChoices[] = {{"off"}, {"map"}, {"lock"}};
 constexpr Choice kPleCacheChoices[] = {{"0"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}};
@@ -25,6 +26,8 @@ constexpr Choice kW4ItemsChoices[] = {{"512"}, {"1024"}};
 constexpr Choice kAttnSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kSelectHeadsChoices[] = {{"auto", "auto (each request measures its heads)"}, {"same", "same (the count for every head)"}};
 constexpr Choice kPrefillSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
+constexpr Choice kPrefillSelectGrowChoices[] = {{"0", "0 (a fixed page count)"}, {"1/3"}};
+constexpr Choice kPrefillSelectRecentChoices[] = {{"16", "16 (1K tokens)"}, {"256", "256 (16K tokens)"}, {"512", "512 (32K tokens)"}};
 constexpr Choice kDecodeW4Choices[] = {{"exact", "exact (bf16 activations)"}, {"a8", "a8 (int8 activations, numerics change)"}};
 constexpr Choice kDecodeAttnChoices[] = {{"auto", "auto (int8-fast on int8 KV, else exact)"}, {"exact", "exact (hi + lo P)"},
     {"fast", "fast (bf16 P, numerics change)"}, {"int8", "int8 q.k (int8 KV, numerics change)"},
@@ -103,13 +106,14 @@ constexpr Setting kEntries[] = {
          "\n"
          "Note: on a W4A16 checkpoint `w4a8` gives no speed and changes the numerics."},
     {.key = "XEN_GDN_W4", .flag = "--gdn-w4", .label = "GDN projections", .group = Group::numerics, .kind = Kind::choice,
-     .bounds = {.choices = kGdnW4Choices}, .bind = bind<&serve::Options::gdn_w4>(), .value_hint = "int8|int4|int4-qkvz",
+     .bounds = {.choices = kGdnW4Choices}, .bind = bind<&serve::Options::gdn_w4>(), .value_hint = "int8|int4|int4-qkvz|bf16",
      .needs = {Capability::moe_numerics},
      .brief = "qwen38, opt-in: format of the GDN (linear attention) projections.\n"
          "\n"
          "`int8`  converted at load\n"
          "`int4`  the folder's GPTQ int4 tensors (a gdn4-calib checkpoint)\n"
          "`int4-qkvz`  in_proj int4 only\n"
+         "`bf16`  the checkpoint's own rows, twice the memory of int8 (nemochonk only: its dense trunk)\n"
          "\n"
          "Gives (int4): + decode speed in long contexts.\n"
          "Takes (int4): - quality: further from the full-precision model than int8. `int4-qkvz` sits between the two on both."},
@@ -215,7 +219,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_SELECT", .flag = "--prefill-select", .label = "Long-prompt page selection", .group = Group::numerics, .kind = Kind::integer,
      .bounds = {.lo = 32, .hi = 4096, .choices = kPrefillSelectChoices, .zero_is_off = true}, .bind = bind<&serve::Options::prefill_select>(),
      .unit = "pages", .value_hint = "0|32..4096", .needs = {Capability::page_select}, .moves_memory = true,
-     .brief = "qwen35, opt-in: while a very long prompt is read, its rows attend only to the most relevant 64-token pages (the first, the last 16 and "
+     .brief = "qwen35 and muse_glimmer, opt-in: while a very long prompt is read, its rows attend only to the most relevant 64-token pages (the first, the last 16 and "
          "the best-scoring rest) instead of all of them. The prompt's last rows always read everything.\n"
          "\n"
          "`0`  read everything\n"
@@ -228,7 +232,36 @@ constexpr Setting kEntries[] = {
          "it was read. - a little KV pool: every KV page also stores its key bounds.\n"
          "Note: a prompt within 1.25x of the page count gains nothing; a shorter one is read as with `0`. Runs with `XEN_PREFILL_ATTN` auto or "
          "exact, on every KV cache (int8-v4 included). Beside the trained page selection it is the faster way to read long prompts: `256` there, "
-         "and the trained prompt reading (`XEN_TRAINED_QSA_PREFILL_XMX`) stays off."},
+         "and the trained prompt reading (`XEN_TRAINED_QSA_PREFILL_XMX`) stays off.\n"
+         "muse_glimmer: `1024` is the count to use, on the int8 KV with `XEN_PREFILL_ATTN` auto. Only its 13 full-attention layers select, the count grows with "
+         "the context (`XEN_PREFILL_SELECT_GROW`) and the most recent tokens are always read in full (`XEN_PREFILL_SELECT_RECENT`).\n"
+         "Its cost on muse_glimmer, measured downstream as next-token loss at 299K tokens against a full read: +0.004 when only the last prompt call selects; "
+         "+0.058 after 200K tokens were read at a third of the pages without the recent window. With the default window a whole 334K-token prompt of code and docs cost under 0.001 "
+         "(docs/muse-glimmer.md)."},
+    {.key = "XEN_PREFILL_SELECT_GROW", .flag = "--prefill-select-grow", .label = "Page selection: growth", .group = Group::numerics, .kind = Kind::text,
+     .bounds = {.choices = kPrefillSelectGrowChoices}, .bind = bind<&serve::Options::prefill_select_grow>(), .value_hint = "0|A/B",
+     .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer with `XEN_PREFILL_SELECT`: the share of the context's pages a row keeps once that is more than the setting's count, so a longer "
+         "prompt is not read through ever thinner a selection.\n"
+         "\n"
+         "`1/3`  a third of the pages (with 1,024 pages: from 197K tokens on)\n"
+         "`0`  the same count at every length\n"
+         "\n"
+         "Gives (a larger share): + accuracy on very long prompts.\n"
+         "Takes (a larger share): - prompt reading speed.\n"
+         "Note: any fraction `A/B` up to 1 with `B` up to 4096. A row never keeps more than 4,096 pages."},
+    {.key = "XEN_PREFILL_SELECT_RECENT", .flag = "--prefill-select-recent", .label = "Page selection: recent pages", .group = Group::numerics, .kind = Kind::integer,
+     .bounds = {.lo = 16, .hi = 2048, .choices = kPrefillSelectRecentChoices}, .bind = bind<&serve::Options::prefill_select_recent>(), .unit = "pages",
+     .value_hint = "16..2048", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer with `XEN_PREFILL_SELECT`: the 64-token pages right before a row that it always reads, so only older text is selected from. "
+         "The pages past 16 come on top of the count.\n"
+         "\n"
+         "`512`  the last 32K tokens\n"
+         "`256`  the last 16K tokens: a little faster, a little less accurate\n"
+         "`16`  the last 1K tokens\n"
+         "\n"
+         "Gives (more pages): + accuracy.\n"
+         "Takes (more pages): - prompt reading speed. - the length from which selection starts: 1,024 pages and 512 recent ones select past 97K tokens."},
     {.key = "XEN_DECODE_W4", .flag = "--decode-w4", .label = "Decode int4 GEMMs", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kDecodeW4Choices}, .bind = bind<&serve::Options::decode_w4>(), .value_hint = "exact|a8",
      .needs = {Capability::decode_numerics}, .output = Output::numerics,
@@ -299,6 +332,31 @@ constexpr Setting kEntries[] = {
          "Note: the body adds up the attention in another order than the segment kernels, so `on` and `off` give slightly different "
          "replies. With `XEN_DECODE_ATTN=fast` on an 8-bit KV cache it multiplies queries and keys in bf16, where the segment kernels use two "
          "8-bit codes per query. Not used with the trained page selection or page-selected attention."},
+    {.key = "XEN_FA_MUSE_WIDE", .flag = "--fa-muse-wide", .label = "Prefill attention: Muse wide body", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::fa_muse_wide>(), .value_hint = "0|1", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer, one or two cards: a prompt call of 256 rows or more on the 8-bit KV cache with the int8-fast prompt numerics (the "
+         "defaults) attends with 16 rows per work-item and the softmax as whole matrices.\n"
+         "\n"
+         "`off`  the default: every prompt call uses the fa body\n"
+         "`on`  the wide body\n"
+         "\n"
+         "Gives: + prompt reading speed on long prompts.\n"
+         "Takes: - bit-exactness: the wide body adds up the attention in another order than the fa body, and only calls of 256 rows or more "
+         "take it (on two cards, each card's row range), so a prompt's bits depend on how it is cut into calls: a resumed prompt is not "
+         "bit-identical to a cold read, nor two cards to four.\n"
+         "Note: refused with `XEN_PREFILL_SELECT` (a selected prompt keeps the fa body) and on four cards."},
+    {.key = "XEN_DEC_MUSE_WIDE", .flag = "--dec-muse-wide", .label = "Decode attention: Muse wide body", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::dec_muse_wide>(), .value_hint = "0|1", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer, one or two cards: a decode step of 2 to 16 rows of one sequence (a drafted chain's check) on the 8-bit KV cache "
+         "with the int8-fast decode numerics reads the context once for all its rows, split over the Xe cores.\n"
+         "\n"
+         "`off`  the default: every decode step uses the segment kernels\n"
+         "`on`  the wide body\n"
+         "\n"
+         "Gives: + decode speed with the drafter.\n"
+         "Takes: - bit-exactness: one-row steps and steps of several sequences keep the segment kernels, which add up in another order, so "
+         "replies with the drafter can differ slightly from replies without it, and a stream alone from the same stream batched.\n"
+         "Note: refused on four cards."},
     {.key = "XEN_ATTN_TAIL", .flag = "--attn-tail", .label = "Prefill attention: context splits", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kAttnTailChoices}, .bind = bind<&serve::Options::attn_tail>(), .value_hint = "0|1|2", .needs = {Capability::gqa_prefill},
      .output = Output::numerics, .hidden = true,
@@ -402,6 +460,7 @@ constexpr Setting kEntries[] = {
          "Takes (int4): - quality: the 4-bit scores pick differently.\n"
          "Gives (int4-rescore): + decode speed at int8's quality.\n"
          "Takes (int4-rescore): - VRAM: it keeps both heads, 0.1 GiB per card more than `int8`.\n"
+         "Note: `int4-rescore` works without a 4-bit head in the folder (such as Muse's): the int4 copy is then made at load.\n"
          "Note: qwen38 takes auto (int8), int8 and int4-rescore; its int4 copy is made at load (about 0.27 GiB per card for "
          "Qwen4-35B-A3B's vocabulary) and it rescores 16 tiles per card."},
     {.key = "XEN_LM_HEAD_TILES", .flag = "--lm-head-tiles", .label = "Two-stage head: tiles per card", .group = Group::numerics, .kind = Kind::integer,
@@ -413,7 +472,7 @@ constexpr Setting kEntries[] = {
          "Takes (more): - nothing noticeable."},
     {.key = "XEN_GRAPHS", .flag = "--graphs", .label = "Step graphs", .group = Group::numerics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::graphs>(), .value_hint = "0|1", .needs = {Capability::step_graphs},
-     .brief = "qwen38 / flint: replays pre-recorded GPU step graphs instead of launching each kernel separately.\n"
+     .brief = "qwen38 / flint / nemochonk: replays pre-recorded GPU step graphs instead of launching each kernel separately.\n"
          "\n"
          "`on`  replay the graphs\n"
          "`off`  plain launches (for debugging)\n"
@@ -427,16 +486,18 @@ constexpr Setting kEntries[] = {
          "launching the step's ~2,000 kernels one by one. Needs XEN_GRAPHS on (the default).\n"
          "\n"
          "`1`  replay recorded step graphs\n"
-         "`0`  plain launches (the default)\n"
+         "`0`  plain launches (the default; arch muse_glimmer on four cards: `1`)\n"
          "\n"
-         "Gives (1): + decode speed when the host CPU or its link is the bottleneck. On a fast host: the same.\n"
+         "Gives (1): + decode speed when the host CPU or its link is the bottleneck. On a fast host: the same. Four cards (Muse "
+         "TP4) launch twice the kernels of two: + decode speed there on any host.\n"
          "Takes (1): - ~42 ms the first time each step shape runs, - about 7.5 MiB per step graph per card (XEN_STEP_GRAPHS_MAX); the drafter's "
          "pass graphs (XEN_DRAFT_GRAPHS) drop to 72 so the total stays about the same.\n"
          "Output: the same greedy text, except with a trained bank and the adaptive depth on: the replays time differently, so the depth picks "
          "other step shapes at some steps, and the trained selection follows them (XEN_ADAPTIVE_DEPTH 0: the same).\n"
          "Note: not used with page-selected attention (XEN_ATTN_SELECT) or while XEN_QSA_SCORE_CHECK or XEN_QSA_PACK_CHECK is set.",
      .docs = "qwen35 (Qwen3.8-27B): replay the decode step as a recorded GPU graph (with `XEN_GRAPHS` on; flint always does). Off by "
-        "default.<br><br>Gives: + decode speed when the CPU is the bottleneck: a step's ~2,000 kernel launches cost one replay. Measured with "
+        "default, on for arch muse_glimmer on four cards (an eager four-card step waits on the host's launches: 82 -> 117 tok/s at "
+        "one stream without a drafter; `XEN_STEP_GRAPHS=0` turns it off).<br><br>Gives: + decode speed when the CPU is the bottleneck: a step's ~2,000 kernel launches cost one replay. Measured with "
         "the server held to a quarter of one EPYC 7532 core: 98 / 177 / 251 -> 165 / 283 / 378 tok/s at 1 / 2 / 4 streams. On a fast host: the "
         "same as without.<br>Takes: - ~42 ms the first time each step shape runs (recorded once), - about 7.5 MiB per step graph per card "
         "(`XEN_STEP_GRAPHS_MAX`); the drafter's cap (`XEN_DRAFT_GRAPHS`) drops to 72 so the total stays the same.<br>Output: the same greedy "

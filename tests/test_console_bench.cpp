@@ -269,9 +269,10 @@ struct StubEngine {
 
 volatile sig_atomic_t g_stub_stop = 0;
 
-// --stub-engine PORT FILE: serves until SIGTERM, named as the server is (the launchers' search finds it).
+// --stub-engine PORT FILE: serves until SIGTERM. This test's console launches the engine itself and never adopts one,
+// so the name in argv[0] that identifies a server (proc.cpp) is not part of this rig.
 int run_stub_engine(int port, const std::string &settings_file) {
-  prctl(PR_SET_NAME, "xenithium-serve");
+  prctl(PR_SET_NAME, "xenithium-serve");  // what top and pgrep show, as the server's main does
   struct sigaction sa {};
   sa.sa_handler = [](int) { g_stub_stop = 1; };
   sigaction(SIGTERM, &sa, nullptr);

@@ -42,6 +42,7 @@ std::string_view content_type_of(const fs::path &p) {
       {".ico", "image/x-icon"},
       {".woff2", "font/woff2"},
       {".woff", "font/woff"},
+      {".ttf", "font/ttf"},  // KaTeX ships its TrueType fallbacks beside the woff2
       {".txt", "text/plain; charset=utf-8"},
       {".md", "text/markdown; charset=utf-8"},
   };

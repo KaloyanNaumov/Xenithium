@@ -22,8 +22,9 @@ enum class LogSource { server, console, bench, requests };
 
 [[nodiscard]] std::string_view name_of(LogLevel l);
 [[nodiscard]] std::string_view name_of(LogSource s);
-// A server line's level from its words (the launcher's own reading: log_tail.hpp).
-[[nodiscard]] LogLevel level_of_server_line(std::string_view text);
+// A server line's level from its words (the launcher's own reading: log_tail.hpp). A stack frame takes the level of the
+// line before it (`previous`: the report it belongs to).
+[[nodiscard]] LogLevel level_of_server_line(std::string_view text, LogLevel previous);
 
 struct LogLine {
   int64_t id = 0;
@@ -63,7 +64,8 @@ class LogBook {
   std::deque<LogLine> lines_;
   int64_t next_id_ = 1;
   LogTail server_log_;
-  size_t server_seen_ = 0;  // server_log_.total when last polled
+  size_t server_seen_ = 0;                  // server_log_.total when last polled
+  LogLevel server_level_ = LogLevel::info;  // the level of the server's last line (a stack frame after it takes it)
 };
 
 }  // namespace xenithium::launch::web

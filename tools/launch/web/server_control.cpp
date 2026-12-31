@@ -68,6 +68,17 @@ class FlagScope {
   bool &flag_;
 };
 
+// The checkpoint a settings file names: the launcher's and the console's launch carries --settings FILE with XEN_MODEL
+// in it, no --model flag on the command line, and an adopted server's Restart needs the model the file serves.
+std::optional<std::string> model_in_settings(const std::string &path) {
+  std::string text;
+  if (!read_text(path, text)) return std::nullopt;
+  const Values v = EnvFile::parse(text).values();
+  const auto it = v.find("XEN_MODEL");
+  if (it == v.end() || it->second.empty()) return std::nullopt;
+  return expand_home(it->second);
+}
+
 std::optional<std::string> flag_value(const std::string &cmdline, std::string_view flag) {
   std::istringstream in(cmdline);
   std::string word, value;
@@ -299,10 +310,13 @@ void ServerControl::adopt_if_running() {
   for (const ProcInfo &p : servers)
     if (p.pid == r.pid) cmdline = p.cmdline;
   r.host = flag_value(cmdline, "--host").value_or(std::string(kDefaultServerHost));
-  if (const std::optional<std::string> model = flag_value(cmdline, "--model")) {
-    r.model_id = ModelShelf::id_of_path(*model);
+  const auto note_model = [&](const std::string &model_path) {
+    r.model_id = ModelShelf::id_of_path(model_path);
     if (const std::optional<ModelInfo> m = shelf_.find(*r.model_id)) r.size_gb = static_cast<double>(m->bytes) / kBytesPerGb;
-  }
+  };
+  if (const std::optional<std::string> model = flag_value(cmdline, "--model")) note_model(*model);
+  else if (const std::optional<std::string> settings_file = flag_value(cmdline, "--settings"))
+    if (const std::optional<std::string> model = model_in_settings(*settings_file)) note_model(*model);
   if (const double age_s = proc_age(r.pid); age_s >= 0) r.started_at_ms = unix_now_ms() - static_cast<int64_t>(age_s * 1000);
   {
     std::lock_guard<std::mutex> g(mu_);
@@ -344,14 +358,7 @@ void ServerControl::check_process() {
   if (code != INT_MIN) handle_exit(pid, code);
 }
 
-std::string ServerControl::last_error_line() const {
-  const std::vector<std::string> tail = log_.server_tail(kErrorSearchLines);
-  for (auto it = tail.rbegin(); it != tail.rend(); ++it)
-    if (tone_of(*it) == LogTone::error) return *it;
-  for (auto it = tail.rbegin(); it != tail.rend(); ++it)
-    if (!it->empty()) return *it;
-  return {};
-}
+std::string ServerControl::last_error_line() const { return failure_line(log_.server_tail(kErrorSearchLines)); }
 
 void ServerControl::handle_exit(pid_t pid, int code) {
   read_log();  // its last words

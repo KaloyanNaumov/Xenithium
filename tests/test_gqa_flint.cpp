@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -88,13 +89,16 @@ struct Rig {
 };
 
 // sliding: window 513 + rope + a ring of `ring` pages; else full (no rope, linear pages over cap)
-Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t seed, bool sinks = true) {
+Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t seed, bool sinks = true, bool muse = false) {
   Rig r;
   r.s = k::GqaShape{512, 32, 4, 1, 0, 1e-6f, kv};
   r.s.head_dim = 128, r.s.gate = false, r.s.qk_norm = true, r.s.norm_plus1 = false;
+  if (muse) {  // arch muse_glimmer: 16 q heads per kv head, weightless norms with a query scale, a gate of its own
+    r.s.kv_heads = 2, r.s.gate = true, r.s.muse = true, r.s.norm_weighted = false, r.s.q_scale = 1.5f;
+  }
   r.s.rot = sliding ? 128 : 0;
   r.s.window = sliding ? 513 : 0;
-  r.s.split_merge = std::getenv("XEN_T_WALK_MERGE") == nullptr;
+  r.s.split_merge = !muse && std::getenv("XEN_T_WALK_MERGE") == nullptr;
   r.cap = cap;
   std::mt19937 rng(seed);
   // x / 8 below keeps q.k / sqrt(128) of order +-8 after the norms
@@ -109,7 +113,7 @@ Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t see
     cx.q.memcpy(p, v.data(), v.size() * 2).wait();
     return p;
   };
-  r.w.q_norm = up16(r.qn_h), r.w.k_norm = up16(r.kn_h);
+  if (!muse) r.w.q_norm = up16(r.qn_h), r.w.k_norm = up16(r.kn_h);
   if (sinks) r.w.sinks = up16(r.sink_h);
   r.phys = sliding ? ring : cap / 64;
   r.c.max_tokens = cap;
@@ -433,6 +437,349 @@ void run_rows(Ctx &cx, k::QsaKv kv, bool sliding, int m, int pos0) {
   cx.clear();
 }
 
+// Muse's wide attention bodies for one scope (process-wide switches, off by default)
+struct MuseWideScope {
+  bool prefill = k::gqa_muse_wide_prefill(), decode = k::gqa_muse_wide_decode();
+  MuseWideScope(bool on_prefill, bool on_decode) { k::gqa_muse_wide_set(on_prefill, on_decode); }
+  ~MuseWideScope() { k::gqa_muse_wide_set(prefill, decode); }
+  MuseWideScope(const MuseWideScope &) = delete;
+  MuseWideScope &operator=(const MuseWideScope &) = delete;
+};
+
+// Arch muse_glimmer (group 16 at head_dim 128): a row's bits are its own, whatever rows it runs with. Many rows: the same
+// rows cut into groups 4 rows later (a tile one group reads whole, another masks); decode: 8 rows == 8 one-row steps.
+void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
+  Rig r = make_rig(cx, k::QsaKv::i8, 4352, sliding, (513 + m - 2) / 64 + 2, 500 + pos0, false, true);
+  const int H = r.s.hidden;
+  std::mt19937 rng(17 + m);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<bf16> xh(static_cast<size_t>(m) * H);
+  for (auto &v : xh) v = bf16(nd(rng));
+  auto *x = cx.alloc<bf16>(xh.size());
+  cx.q.memcpy(x, xh.data(), xh.size() * 2).wait();
+  auto *dp4 = cx.alloc<int32_t>((m + 3) / 4);
+  k::GqaRowsScratch sc;
+  sc.y = cx.alloc<float>(static_cast<size_t>(m) * r.s.qkv_n());
+  sc.q = cx.alloc<bf16>(static_cast<size_t>(m) * r.s.o_k());
+  sc.part = cx.alloc<float>(k::gqa_part_floats(r.s, k::kGqaRowsBatch));
+  sc.attn = cx.alloc<bf16>(static_cast<size_t>(m) * r.s.o_k());
+  sc.partial = cx.alloc<float>(static_cast<size_t>(m) * H);
+  auto *out = cx.alloc<bf16>(static_cast<size_t>(m) * H);
+  const int slot_pages = r.c.slot_pages;
+  auto rows = [&](int skip, bool p_lo, int qk) {
+    std::vector<int32_t> p4((m - skip + 3) / 4);
+    for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + skip + 4 * static_cast<int>(i);
+    cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
+    r.c.slot_pages = 0;
+    k::gqa_rows(cx.q, r.s, m - skip, x + static_cast<size_t>(skip) * H, r.w, r.c, r.rope, dp4, pos0 + skip, sc, nullptr, 0, out, k::kGqaAttnFa, 0, p_lo, qk);
+    cx.q.wait_and_throw();
+    r.c.slot_pages = slot_pages;
+    std::vector<uint16_t> a(static_cast<size_t>(m - skip) * r.s.o_k());
+    cx.q.memcpy(a.data(), sc.attn, a.size() * 2).wait();
+    return a;
+  };
+  for (const auto &[p_lo, qk] : {std::pair{true, 0}, std::pair{false, 1}}) {
+    const auto a = rows(0, p_lo, qk), b = rows(4, p_lo, qk);
+    size_t differ = 0, nan = 0;
+    for (size_t i = 0; i < b.size(); ++i) {
+      differ += b[i] != a[i + 4 * static_cast<size_t>(r.s.o_k())];
+      nan += !std::isfinite(k::bf16_value(b[i]));
+    }
+    char lab[200];
+    std::snprintf(lab, sizeof lab, "group 16 %s fa body (q.k %d): %d rows at %d == the same rows grouped 4 later, bit for bit (%zu differ, %zu non-finite)",
+                  sliding ? "sliding" : "full", qk, m, pos0, differ, nan);
+    expect(differ == 0 && nan == 0, lab);
+  }
+  {  // the prep and the attention in two row ranges, the later first (a two-card prompt call), over the rows another x left
+    const int cut = m / 8 * 4, ok = r.s.o_k(), ldy = r.s.qkv_n();
+    const auto a = rows(0, false, 1);
+    std::vector<float> y(static_cast<size_t>(m) * ldy);
+    cx.q.memcpy(y.data(), sc.y, y.size() * 4).wait();
+    std::vector<bf16> neg(xh.size());
+    for (size_t i = 0; i < neg.size(); ++i) neg[i] = -xh[i];
+    cx.q.memcpy(x, neg.data(), neg.size() * 2).wait();
+    rows(0, false, 1);
+    cx.q.memcpy(sc.y, y.data(), y.size() * 4).wait();
+    std::vector<int32_t> p4((m + 3) / 4);
+    for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + 4 * static_cast<int>(i);
+    cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
+    r.c.slot_pages = 0;
+    for (const auto &[lo, hi] : {std::pair{cut, m}, std::pair{0, cut}}) k::gqa_prep_rows(cx.q, r.s, lo, hi, r.w, r.c, r.rope, dp4, sc);
+    for (const auto &[lo, hi] : {std::pair{cut, m}, std::pair{0, cut}})
+      k::gqa_attn_fa(cx.q, r.s, hi - lo, r.c, dp4 + lo / 4, sc.y + static_cast<size_t>(lo) * ldy, ldy, sc.q + static_cast<size_t>(lo) * ok,
+                     sc.attn + static_cast<size_t>(lo) * ok, 0, false, 1);
+    cx.q.wait_and_throw();
+    r.c.slot_pages = slot_pages;
+    std::vector<uint16_t> b(a.size());
+    cx.q.memcpy(b.data(), sc.attn, b.size() * 2).wait();
+    expect(a == b, std::string("group 16 ") + (sliding ? "sliding" : "full") + " prep and fa body: " + std::to_string(m) + " rows at " + std::to_string(pos0) +
+                       " in two ranges, the later first == one call bit for bit");
+  }
+  const int p = pos0 + m;
+  for (const bool fast : {false, true}) {
+    r.s.dec_qk = fast ? 1 : 0, r.s.dec_p_lo = !fast;
+    const auto a = step(cx, r, 8, p);
+    bool same = true;
+    for (int i = 0; i < 8; ++i) {
+      const auto one = step(cx, r, 1, p + i, 0, 0, r.x + static_cast<size_t>(i) * H);
+      same &= std::equal(one.begin(), one.end(), a.begin() + static_cast<size_t>(i) * r.s.o_k());
+    }
+    expect(same, std::string("group 16 ") + (sliding ? "sliding" : "full") + " decode (" + (fast ? "int8-fast" : "exact") + "): 8 rows at " + std::to_string(p) +
+                     " == 8 one-row steps bit for bit");
+  }
+  // the wide bodies (opt-in: XEN_FA_MUSE_WIDE, XEN_DEC_MUSE_WIDE) against the fa body and the segment kernels; they sum in
+  // another order, so the check is a relative rms
+  const auto rel_rms = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
+    double err = 0, ref = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double u = k::bf16_value(a[i]), v = k::bf16_value(b[i]);
+      err += (u - v) * (u - v), ref += u * u;
+    }
+    return std::sqrt(err / ref);
+  };
+  constexpr double kWideMostRelRms = 0.01;  // order changes measured 2e-4 to 1.6e-3 (B70); a wrong row reads far above it
+  {
+    const auto fa = rows(0, false, 1);
+    const MuseWideScope wide(true, false);
+    const double rel = rel_rms(rows(0, false, 1), fa);
+    char lab[200];
+    std::snprintf(lab, sizeof lab, "group 16 %s wide prefill body: %d rows at %d vs the fa body, relative rms %.5f", sliding ? "sliding" : "full", m, pos0, rel);
+    expect(rel < kWideMostRelRms, lab);  // (a NaN fails)
+  }
+  r.s.dec_qk = 1, r.s.dec_p_lo = false;
+  for (const int n : {2, 5, 8}) {
+    const auto seg = step(cx, r, n, p);
+    const MuseWideScope wide(false, true);
+    const double rel = rel_rms(step(cx, r, n, p), seg);
+    char lab[200];
+    std::snprintf(lab, sizeof lab, "group 16 %s wide decode: %d rows at %d vs the segment kernels, relative rms %.5f", sliding ? "sliding" : "full", n, p, rel);
+    expect(rel < kWideMostRelRms, lab);  // (a NaN fails)
+  }
+  cx.clear();
+}
+
+// A W4 matrix from host GPTQ words (qweight [k / 8][n], fp16 scales [k / 128][n]).
+k::W4Mat w4_dev(Ctx &cx, const std::vector<uint32_t> &qw, const std::vector<sycl::half> &sc, int n, int kk) {
+  std::vector<uint8_t> blocks(static_cast<size_t>(n) * kk / 2);
+  k::pack_w4_gptq(qw.data(), n, kk, blocks.data());
+  auto *wb = cx.alloc<uint8_t>(blocks.size());
+  auto *sb = cx.alloc<sycl::half>(sc.size());
+  cx.q.memcpy(wb, blocks.data(), blocks.size());
+  cx.q.memcpy(sb, sc.data(), sc.size() * 2).wait();
+  k::W4Mat m;
+  m.w = wb, m.scales = sb, m.n = n, m.k = kk;
+  return m;
+}
+
+// Arch muse_glimmer on four cards (TP4): card c holds q heads 8c .. 8c + 7 and their kv head c / 2 whole (each pair
+// of cards one of the 2 kv heads, group 8 on a card). Every card's run against the whole model's group-16 run on one
+// card, with the same weights (the card's q | k | v | gate columns), KV and rows: the many-row fa body at the chunk's
+// rows and an 8-row decode step after them, both numerics each. The card's attention (the gated o_proj input) is its
+// heads' part of the whole run's within 1 bf16 ulp (the projection's sums may run in another order at the card's width).
+void run_muse_split(Ctx &cx, bool sliding, int m, int pos0) {
+  Rig r = make_rig(cx, k::QsaKv::i8, 4352, sliding, (513 + m - 2) / 64 + 2, 900 + pos0, false, true);
+  const int H = r.s.hidden, D = 128, N = r.s.qkv_n(), KV = r.s.kv_heads, HQ = r.s.q_heads, C = 4;
+  std::mt19937 rng(23 + m + pos0);
+  std::vector<uint32_t> qw(static_cast<size_t>(H / 8) * N);
+  for (auto &v : qw) v = static_cast<uint32_t>(rng());
+  std::vector<sycl::half> qs(static_cast<size_t>(H / 128) * N);
+  std::uniform_real_distribution<float> us(0.5f, 1.5f);
+  for (auto &v : qs) v = sycl::half(us(rng) / 4.6f);
+  r.w.qkv = w4_dev(cx, qw, qs, N, H);
+  // the KV history as stored before any run (each run writes its rows' K / V over it)
+  const size_t pages = static_cast<size_t>(r.phys), elems = pages * KV * 64 * D, ns = pages * KV * 64;
+  std::vector<uint8_t> hk(elems), hv(elems);
+  std::vector<float> ks(ns), vs(ns);
+  cx.q.memcpy(hk.data(), r.c.k, elems);
+  cx.q.memcpy(hv.data(), r.c.v, elems);
+  cx.q.memcpy(ks.data(), r.c.ks, ns * 4);
+  cx.q.memcpy(vs.data(), r.c.vs, ns * 4).wait();
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<bf16> xh(static_cast<size_t>(m) * H);
+  for (auto &v : xh) v = bf16(nd(rng));
+  auto *x = cx.alloc<bf16>(xh.size());
+  cx.q.memcpy(x, xh.data(), xh.size() * 2).wait();
+  auto *dp4 = cx.alloc<int32_t>((m + 3) / 4);
+  {
+    std::vector<int32_t> p4((m + 3) / 4);
+    for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + 4 * static_cast<int>(i);
+    cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
+  }
+  // one rig's runs: [mode][rows x its o_k] for the rows (P hi + lo exact, int8-fast) then the decode (exact, int8-fast)
+  // each decode run's inputs as the attention read them, whole run first: fp32 projections [8][qkv_n], the normed q
+  // [8][hq][D] and the cache after the step (K / V codes and scales, all pages)
+  struct DecIn {
+    std::vector<float> y, ks, vs;
+    std::vector<uint16_t> q;
+    std::vector<uint8_t> k, v;
+  };
+  std::vector<DecIn> ins;
+  auto runs = [&](Rig &g) {
+    std::vector<std::vector<uint16_t>> out;
+    k::GqaRowsScratch sc;
+    sc.y = cx.alloc<float>(static_cast<size_t>(m) * g.s.qkv_n());
+    sc.q = cx.alloc<bf16>(static_cast<size_t>(m) * g.s.o_k());
+    sc.part = cx.alloc<float>(k::gqa_part_floats(g.s, k::kGqaRowsBatch));
+    sc.attn = cx.alloc<bf16>(static_cast<size_t>(m) * g.s.o_k());
+    sc.partial = cx.alloc<float>(static_cast<size_t>(m) * H);
+    auto *o = cx.alloc<bf16>(static_cast<size_t>(m) * H);
+    const int slot_pages = g.c.slot_pages;
+    for (const auto &[p_lo, qk] : {std::pair{true, 0}, std::pair{false, 1}}) {
+      g.c.slot_pages = 0;
+      k::gqa_rows(cx.q, g.s, m, x, g.w, g.c, g.rope, dp4, pos0, sc, nullptr, 0, o, k::kGqaAttnFa, 0, p_lo, qk);
+      cx.q.wait_and_throw();
+      g.c.slot_pages = slot_pages;
+      std::vector<uint16_t> a(static_cast<size_t>(m) * g.s.o_k());
+      cx.q.memcpy(a.data(), sc.attn, a.size() * 2).wait();
+      out.push_back(std::move(a));
+    }
+    for (const bool fast : {false, true}) {
+      g.s.dec_qk = fast ? 1 : 0, g.s.dec_p_lo = !fast;
+      out.push_back(step(cx, g, 8, pos0 + m));
+      DecIn in;
+      const size_t ge = pages * g.s.hkv() * 64 * D, gn = pages * g.s.hkv() * 64;
+      in.y.resize(8ull * g.s.qkv_n()), in.q.resize(8ull * g.s.o_k()), in.k.resize(ge), in.v.resize(ge), in.ks.resize(gn), in.vs.resize(gn);
+      cx.q.memcpy(in.y.data(), g.sc.y, in.y.size() * 4);
+      cx.q.memcpy(in.q.data(), g.sc.q, in.q.size() * 2);
+      cx.q.memcpy(in.k.data(), g.c.k, ge);
+      cx.q.memcpy(in.v.data(), g.c.v, ge);
+      cx.q.memcpy(in.ks.data(), g.c.ks, gn * 4);
+      cx.q.memcpy(in.vs.data(), g.c.vs, gn * 4).wait();
+      ins.push_back(std::move(in));
+    }
+    return out;
+  };
+  const auto whole = runs(r);
+  const char *mode[] = {"fa body exact", "fa body int8-fast", "decode exact", "decode int8-fast"};
+  size_t dec_heads_same_in[2] = {}, dec_bad[2] = {}, dec_heads_diff_in[2] = {}, dec_moved[2] = {};
+  double dec_same_worst[2] = {};
+  std::vector<double> worst(4, 0.0);
+  std::vector<size_t> same(4, 0), total(4, 0), nan(4, 0);
+  for (int c = 0; c < C; ++c) {
+    Rig g = r;
+    // the card's shape (8 q heads of one kv head, group 8) on this one card: the kernels see the card's heads only
+    g.s.q_heads = HQ / C, g.s.kv_heads = 1;
+    const int hq = g.s.hq(), kvh = c / (C / KV), n = g.s.qkv_n();
+    if (g.s.grp() != 8) throw std::runtime_error("muse split: a TP4 card runs group 8");
+    // the card's columns of q | k | v | gate (the dense plan's q_proj with k, v whole per kv head and its gate quarter)
+    std::vector<int> cols;
+    for (int i = 0; i < hq * D; ++i) cols.push_back(c * hq * D + i);
+    for (int i = 0; i < D; ++i) cols.push_back(HQ * D + kvh * D + i);
+    for (int i = 0; i < D; ++i) cols.push_back(HQ * D + KV * D + kvh * D + i);
+    for (int i = 0; i < hq * D; ++i) cols.push_back(HQ * D + 2 * KV * D + c * hq * D + i);
+    if (static_cast<int>(cols.size()) != n) throw std::runtime_error("muse split: the card's columns are not its qkv_n");
+    std::vector<uint32_t> cw(static_cast<size_t>(H / 8) * n);
+    std::vector<sycl::half> cs(static_cast<size_t>(H / 128) * n);
+    for (int rr = 0; rr < H / 8; ++rr)
+      for (int j = 0; j < n; ++j) cw[static_cast<size_t>(rr) * n + j] = qw[static_cast<size_t>(rr) * N + cols[j]];
+    for (int gg = 0; gg < H / 128; ++gg)
+      for (int j = 0; j < n; ++j) cs[static_cast<size_t>(gg) * n + j] = qs[static_cast<size_t>(gg) * N + cols[j]];
+    g.w.qkv = w4_dev(cx, cw, cs, n, H);
+    g.w.o = make_w4(cx, H, g.s.o_k(), 1.f / std::sqrt(static_cast<float>(g.s.o_k())), rng);
+    // the card's KV: kv head kvh of every page as stored before the runs
+    const size_t ce = pages * 64 * D, cn = pages * 64;
+    std::vector<uint8_t> ck(ce), cv(ce);
+    std::vector<float> cks(cn), cvs(cn);
+    for (size_t p = 0; p < pages; ++p) {
+      const size_t src = (p * KV + kvh) * 64;
+      std::memcpy(&ck[p * 64 * D], &hk[src * D], 64 * D);
+      std::memcpy(&cv[p * 64 * D], &hv[src * D], 64 * D);
+      std::memcpy(&cks[p * 64], &ks[src], 64 * 4);
+      std::memcpy(&cvs[p * 64], &vs[src], 64 * 4);
+    }
+    g.c.k = cx.alloc<uint8_t>(ce), g.c.v = cx.alloc<uint8_t>(ce);
+    g.c.ks = cx.alloc<float>(cn), g.c.vs = cx.alloc<float>(cn);
+    cx.q.memcpy(g.c.k, ck.data(), ce);
+    cx.q.memcpy(g.c.v, cv.data(), ce);
+    cx.q.memcpy(g.c.ks, cks.data(), cn * 4);
+    cx.q.memcpy(g.c.vs, cvs.data(), cn * 4).wait();
+    g.sc.y = cx.alloc<float>(8ull * n);
+    g.sc.q = cx.alloc<bf16>(8ull * hq * D);
+    g.sc.part = cx.alloc<float>(k::gqa_part_floats(g.s, 8));
+    g.sc.attn = cx.alloc<bf16>(8ull * hq * D);
+    g.sc.partial = cx.alloc<float>(8ull * H);
+    g.pos = cx.alloc<int32_t>(1);
+    g.out = cx.alloc<bf16>(8ull * H);
+    const auto part = runs(g);
+    // decode: the W4 GEMM's k split follows its width, so the card's fp32 projections may differ from the whole run's in
+    // the last bits. Where a head's normed q and the K / V codes and scales of the step's 8 rows of its kv head match bit
+    // for bit, its attention must be within 1 bf16 ulp of each value or 1/256 of the head's rms (its gate's fp32
+    // projections may still differ in the last bits; a long context's segments merge in another order); the others are
+    // counted (input rounding).
+    const int p = pos0 + m;
+    std::vector<int32_t> pt(pages);
+    cx.q.memcpy(pt.data(), r.c.pages, pages * 4).wait();
+    auto slot = [&](int t, int hkv, int h) {
+      const int lp = r.c.ring_pages ? (t / 64) % r.c.ring_pages : t / 64;
+      return (static_cast<size_t>(pt[static_cast<size_t>(lp)]) * hkv + h) * 64 + t % 64;
+    };
+    for (int f = 0; f < 2; ++f) {
+      const DecIn &W = ins[static_cast<size_t>(f)], &P = ins[ins.size() - 2 + static_cast<size_t>(f)];
+      bool kv_same = true;
+      for (int t = p; t < p + 8; ++t) {
+        const size_t a = slot(t, 1, 0), b = slot(t, KV, kvh);
+        kv_same &= std::memcmp(&P.k[a * D], &W.k[b * D], D) == 0 && std::memcmp(&P.v[a * D], &W.v[b * D], D) == 0 && P.ks[a] == W.ks[b] && P.vs[a] == W.vs[b];
+      }
+      for (int rr = 0; rr < 8; ++rr)
+        for (int h = 0; h < hq; ++h) {
+          bool in_same = kv_same;
+          for (int d = 0; d < D; ++d) in_same &= P.q[(static_cast<size_t>(rr) * hq + h) * D + d] == W.q[(static_cast<size_t>(rr) * HQ + c * hq + h) * D + d];
+          const uint16_t *a = &part[2 + f][(static_cast<size_t>(rr) * hq + h) * D];
+          const uint16_t *b = &whole[2 + f][static_cast<size_t>(rr) * r.s.o_k() + static_cast<size_t>(c * hq + h) * D];
+          double ss = 0;
+          for (int d = 0; d < D; ++d) ss += static_cast<double>(k::bf16_value(b[d])) * k::bf16_value(b[d]);
+          const double rms = std::sqrt(ss / D);
+          bool out_same = true;
+          double e_head = 0;
+          for (int d = 0; d < D; ++d) {
+            const float va = k::bf16_value(a[d]), vb = k::bf16_value(b[d]);
+            out_same &= std::fabs(va - vb) <= std::max(static_cast<double>(ulp_bf16(vb)), rms / 256);
+            e_head = std::max(e_head, std::fabs(va - vb) / std::max({static_cast<double>(std::fabs(vb)), rms, 1e-30}));
+          }
+          if (in_same) dec_same_worst[f] = std::max(dec_same_worst[f], e_head);
+          if (in_same) dec_heads_same_in[f] += 1, dec_bad[f] += !out_same;
+          else dec_heads_diff_in[f] += 1, dec_moved[f] += !out_same;
+        }
+    }
+    for (int md = 0; md < 4; ++md) {
+      const int rows = md < 2 ? m : 8, ok = g.s.o_k(), wk = r.s.o_k();
+      for (int rr = 0; rr < rows; ++rr)
+        for (int h = 0; h < hq; ++h) {
+          const uint16_t *a = &part[md][(static_cast<size_t>(rr) * hq + h) * D];
+          const uint16_t *b = &whole[md][static_cast<size_t>(rr) * wk + static_cast<size_t>(c * hq + h) * D];
+          double ss = 0;
+          for (int d = 0; d < D; ++d) ss += static_cast<double>(k::bf16_value(b[d])) * k::bf16_value(b[d]);
+          const double rms = std::sqrt(ss / D);
+          for (int d = 0; d < D; ++d) {
+            const float va = k::bf16_value(a[d]), vb = k::bf16_value(b[d]);
+            ++total[md];
+            same[md] += a[d] == b[d];
+            if (!std::isfinite(va)) ++nan[md];
+            const double e = std::fabs(va - vb) / std::max({static_cast<double>(std::fabs(vb)), rms, 1e-30});
+            worst[md] = std::isfinite(e) ? std::max(worst[md], e) : HUGE_VAL;
+          }
+        }
+      (void)ok;
+    }
+  }
+  for (int md = 0; md < 4; ++md) {
+    char lab[400];
+    if (md < 2) {
+      std::snprintf(lab, sizeof lab, "Muse TP4 split (group 8 per card) %s %s, %d rows at %d: the group-16 run's heads bit for bit (%zu / %zu same, worst %.2e, %zu non-finite)",
+                    sliding ? "sliding" : "full", mode[md], m, pos0, same[md], total[md], worst[md], nan[md]);
+      expect(same[md] == total[md] && nan[md] == 0, lab);
+      continue;
+    }
+    const int f = md - 2;
+    std::snprintf(lab, sizeof lab, "Muse TP4 split (group 8 per card) %s %s, 8 rows at %d: %zu / %zu same bits; %zu heads with the same q and K / V within 1 ulp "
+                  "(%zu not, worst %.2e of max(|ref|, rms)); %zu heads whose inputs differ in rounding, %zu moved (worst %.2e), %zu non-finite",
+                  sliding ? "sliding" : "full", mode[md], pos0 + m, same[md], total[md], dec_heads_same_in[f], dec_bad[f], dec_same_worst[f], dec_heads_diff_in[f],
+                  dec_moved[f], worst[md], nan[md]);
+    expect(dec_bad[f] == 0 && same[md] * 100 >= total[md] * 99 && nan[md] == 0 && worst[md] <= 0.25, lab);
+  }
+  cx.clear();
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +791,10 @@ int main() {
     }
     xenithium::Device dev = xenithium::Device::open(loader, 0);
     Ctx cx{dev, dev.compute(), {}};
+    for (const bool sl : {true, false})
+      for (const auto &[m, pos0] : std::vector<std::pair<int, int>>{{300, 0}, {300, 1000}, {700, 300}}) run_muse(cx, sl, m, pos0);
+    for (const bool sl : {true, false})
+      for (const auto &[m, pos0] : std::vector<std::pair<int, int>>{{300, 0}, {300, 1000}, {700, 300}}) run_muse_split(cx, sl, m, pos0);
     for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})
       for (const bool sl : {true, false}) run(cx, kv, sl);
     for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})

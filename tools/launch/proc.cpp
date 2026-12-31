@@ -330,6 +330,39 @@ std::vector<pid_t> pids_named(const std::string &comm_want) {
   return out;
 }
 
+namespace {
+
+// The process name a server's argv[0] must end with; also the name the server keeps its comm at (tools/server/main.cpp).
+constexpr const char *kServerProgram = "xenithium-server";
+
+// The argv words of a process (/proc/PID/cmdline, NUL-separated), empty for a dead or unreadable one.
+std::vector<std::string> proc_args(pid_t pid) {
+  std::ifstream cl("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
+  std::stringstream ss;
+  ss << cl.rdbuf();
+  std::vector<std::string> args;
+  std::string a;
+  for (const char ch : ss.str()) {
+    if (ch == '\0') {
+      args.push_back(a);
+      a.clear();
+    } else
+      a += ch;
+  }
+  if (!a.empty()) args.push_back(a);
+  return args;
+}
+
+}  // namespace
+
+bool named_server(const std::vector<std::string> &args) {
+  if (args.empty()) return false;
+  const std::string &prog = args[0];
+  return prog.substr(prog.find_last_of('/') + 1) == kServerProgram;  // find_last_of's npos + 1 = 0: a bare name is its own
+}
+
+bool proc_is_server(pid_t pid) { return named_server(proc_args(pid)); }
+
 bool serving_command(const std::vector<std::string> &args) {
   // xenithium-server's mode words (tools/server/options.cpp, split): each prints and exits
   static constexpr std::array<std::string_view, 6> kPrintAndExit = {"--plan", "--check", "--print-command", "--explain", "--help", "-h"};
@@ -343,29 +376,12 @@ std::vector<ProcInfo> find_servers() {
   while (dirent *e = readdir(d)) {
     const char *n = e->d_name;
     if (*n < '1' || *n > '9') continue;
-    const std::string base = std::string("/proc/") + n;
-    std::ifstream c(base + "/comm");
-    std::string comm;
-    std::getline(c, comm);
-    if (comm != "xenithium-serve") continue;
+    const pid_t pid = static_cast<pid_t>(std::atoi(n));
+    const std::vector<std::string> args = proc_args(pid);
+    if (!named_server(args) || !serving_command(args)) continue;
+    if (!pid_alive(pid)) continue;
     ProcInfo p;
-    p.pid = static_cast<pid_t>(std::atoi(n));
-    if (!pid_alive(p.pid)) continue;
-    std::ifstream cl(base + "/cmdline", std::ios::binary);
-    std::stringstream ss;
-    ss << cl.rdbuf();
-    std::vector<std::string> args;
-    std::string a;
-    for (const char ch : ss.str()) {
-      if (ch == '\0') {
-        args.push_back(a);
-        a.clear();
-      } else {
-        a += ch;
-      }
-    }
-    if (!a.empty()) args.push_back(a);
-    if (!serving_command(args)) continue;
+    p.pid = pid;
     p.port = 8000;
     for (size_t i = 0; i < args.size(); ++i) {
       p.cmdline += (i ? " " : "") + args[i];

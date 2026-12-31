@@ -142,9 +142,15 @@ const EXAMPLES: Record<string, string> = {
   'Write a one-line slogan for a fast server': ' Every word, as fast as the memory allows.',
   'Write a haiku about GPU cores':
     '\nThirty-two small cores\nwake to read the weights once more,\none token at a time.',
+  'Show me Euler and a sum':
+    ' Euler says $e^{i\\pi}+1=0$, while $5 and $6 stay money.\n\n$$\\sum_{n=1}^{k} n = \\frac{k(k+1)}{2}$$\n\n\\[\nE = mc^2\n\\]',
 };
 const GENERIC =
   ' This reply is recorded for the fake engine. With xenithium-server, the engine writes it and the trace shows every step.';
+/** True when this prompt has an example answer of its own (a chat e2e asks one and reads what it renders). */
+export function hasExample(prompt: string): boolean {
+  return prompt.trim() in EXAMPLES;
+}
 const WRONG = [' for', ' in', ' memory', ' the', ' cache', ' that', ' is', ' each', ' a', ' of'];
 const ALTS = (
   ' memory cache active attention current weights whole pool layer same cost time size read model page quick' +

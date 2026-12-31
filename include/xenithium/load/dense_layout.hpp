@@ -36,9 +36,10 @@ struct DenseSlice {
   std::vector<const model::TensorInfo *> src_t{};  // the tensor of each range (appends)
   std::vector<const model::TensorInfo *> src_s{};  // w4: the scale tensor of each range
   std::vector<const model::TensorInfo *> src_z{};  // w4 gptq: the qzeros tensor of each range; ct_zp: weight_zero_point
+  std::vector<const model::TensorInfo *> src_o{};  // w4 gptq with fractional offsets: the .qoffset tensor of each range
   int64_t G = 128;  // w4: k per scale (ct_zp: 32)
   // w4 ct_zp: the zero-point nibbles [k/64][rows_pad] within the slice; affine: the bf16 biases [k/64][rows_pad]
-  size_t zero_off = 0;
+  size_t zero_off = 0;  // (gptq with src_o: the fp16 offsets [k/256][rows_pad])
   int64_t col0 = 0;  // first source column (cols split; w4: in k elements)
   int64_t rows = 0, cols = 0, rows_pad = 0;  // slice; rows padded to 16 for matrices (w4: cols = k)
   size_t esize = 0;  // source element size

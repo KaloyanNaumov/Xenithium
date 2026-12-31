@@ -21,6 +21,38 @@ test('answers, and the footer shows speed, cache and cost', async ({ page }) => 
   await expect(answer).toContainText('2.4 tokens per step', { timeout: 5000 });
 });
 
+test('typesets the LaTeX of an answer and leaves money as text', async ({ page }) => {
+  await go(page, '#/chat');
+  await ask(page, 'Show me Euler and a sum');
+  const answer = page.locator('article');
+  // KaTeX renders all three: the inline $...$, the $$ sum and the \[ ... \] block, each display one on its own line.
+  await expect(answer.locator('.katex')).toHaveCount(3, { timeout: 5000 });
+  await expect(answer.locator('.mathblock')).toHaveCount(2);
+  await expect(answer).toContainText('$5 and $6 stay money');
+});
+
+test('typesets the formula the trace explains, whole and coloured by its piece', async ({ page }) => {
+  await go(page, '#/chat');
+  await page.getByLabel('Show how it was generated').check();
+  await ask(page, 'Show me Euler and a sum');
+  const answer = page.locator('article');
+  await expect(answer.locator('.katex')).toHaveCount(3, { timeout: 5000 });
+  await expect(answer.locator('span.draft, span.model').first()).toBeVisible();
+  await expect(answer.getByText(/came from accepted drafts/)).toBeVisible();
+});
+
+test('copies an answer on a desktop layout too', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await go(page, '#/chat');
+  await ask(page, 'Why does a bigger KV pool not slow down decode?');
+  const answer = page.locator('article');
+  await expect(answer).toContainText('longer conversations fill those pages.');
+  await answer.getByRole('button', { name: 'Copy answer' }).click();
+  await expect(answer.getByRole('button', { name: /Copied/ })).toBeVisible();
+  const clipped = await page.evaluate(() => navigator.clipboard.readText());
+  expect(clipped).toContain('longer conversations fill those pages.');
+});
+
 test('the footer prices an answer at the token prices when they are in use', async ({ page, request }) => {
   const tariff = (await (await request.get('/api/power/tariff')).json()) as Record<string, unknown>;
   await request.put('/api/power/tariff', {

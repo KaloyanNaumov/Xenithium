@@ -557,6 +557,27 @@ std::vector<std::pair<int64_t, int64_t>> draft_vocab_rows(int64_t vocab, const s
   return {{0, vocab}, {s0, s0 + 128}};
 }
 
+void set_int4_lm_head(std::vector<model::DenseSpec> &plan, const model::Checkpoint &ck, bool rescore) {
+  using S = model::DenseSpec;
+  const bool rtn = rescore && !ck.find("lm_head.qweight");
+  std::vector<S> extra;
+  for (auto &sp : plan)
+    if (sp.key == "lm_head.weight" || sp.name == "lm_head.weight") {
+      if (rescore) {  // the int8 rows too, under their own key (the two-stage head's rescore)
+        S i8 = sp;
+        i8.key = kHeadI8Key;
+        i8.store = S::Store::i8;
+        extra.push_back(std::move(i8));
+      }
+      sp.name = rtn ? "lm_head.weight" : "lm_head.qweight";
+      sp.key = "lm_head.weight";
+      sp.store = rtn ? S::Store::w4r : S::Store::w4;
+      sp.w4_layout = rtn ? S::W4Layout::ct : S::W4Layout::gptq;
+      sp.w4_mse = rtn;
+    }
+  plan.insert(plan.end(), extra.begin(), extra.end());
+}
+
 std::vector<model::DenseSpec> mtp_dense_plan(const model::Checkpoint &ck, int dense_bytes, const std::vector<std::pair<int64_t, int64_t>> &head_rows, bool head_w4) {
   using S = model::DenseSpec;
   if (dense_bytes != 1 && dense_bytes != 2) throw std::invalid_argument("qwen35 mtp plan: dense_bytes 1 (int8) or 2 (bf16)");

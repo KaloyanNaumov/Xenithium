@@ -94,6 +94,14 @@ const uint8_t *w4_zero_points(const uint8_t *w_packed);  // nullptr: symmetric g
 void w4_set_affine(const uint8_t *w_packed, const uint16_t *biases);
 void w4_clear_affine(const uint8_t *w_packed);
 const uint16_t *w4_affine(const uint8_t *w_packed);  // nullptr: not affine
+// Fractional offsets (pack.hpp kW4OffGroup): offsets fp16 [k/256][n] on the card; the W4 GEMMs then compute
+// c = sum over the 128-k groups of (sum a (q - 8) + (o + 8) sum a) s.
+void w4_set_offsets(const uint8_t *w_packed, const sycl::half *offsets);
+void w4_clear_offsets(const uint8_t *w_packed);
+const sycl::half *w4_offsets(const uint8_t *w_packed);  // nullptr: none
+// true while matrices with fractional offsets (weight groups of 256 k) are registered: the W4A8 prompt quantisers then give
+// both 128-k groups of a 256-k pair one scale (the pair's amax), so oneDNN's matmul runs on native groups of 256.
+bool w4_a8_pairs();
 
 // A/B switch for 5-8 rows (process-wide): 1 = one M = 8 launch (default), 0 = two M = 4 launches.
 void w4a16_rows8_mode(int on);

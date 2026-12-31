@@ -184,7 +184,7 @@ std::vector<Rule> make_generic_rules() {
        .why = "only with lm_head int4-rescore (or auto on a two-head directory)"},
       {.id = "draft-head.needs-checkpoint-drafter", .keys = {"XEN_DRAFT_HEAD"}, .when = is("XEN_DRAFTER", "1"), .why = "needs the checkpoint drafter on"},
       {.id = "prefix-cache.needs-cache",
-       .keys = {"XEN_PREFIX_CACHE_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PREFIX_LIVE", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE", "XEN_PC_FORK_UNSHARED",
+       .keys = {"XEN_PREFIX_CACHE_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PREFIX_LIVE", "XEN_PF_RESUME_ALIGN", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE", "XEN_PC_FORK_UNSHARED",
                 "XEN_PC_LCP_LOG", "XEN_KV_OFFLOADING_SIZE", "XEN_KV_TRANSFER_CONFIG", "XEN_KV_OFFLOAD_PURGE", "XEN_KV_STORE_POLICY", "XEN_KV_STORE_AFTER_REQUESTS"},
        .when = is("XEN_PREFIX_CACHE", "1"),
        .why = "needs the prefix cache on"},

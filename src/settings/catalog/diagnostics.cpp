@@ -62,6 +62,13 @@ constexpr Setting kEntries[] = {
          "Takes (on): - time to first token of image requests: the server waits for every step of the encoder to finish before it queues the next. "
          "Never use it to measure speed.\n"
          "Output: identical."},
+    {.key = "XEN_MUSE_ANSWER_FALLBACK", .label = "Muse answer recovery", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true, .default_text = "1",
+     .brief = "muse_glimmer, only with a tokenizer that has no `<|message|>` token: a reply that came out as reasoning alone gives its "
+         "last message as the answer.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  such a reply keeps its reasoning and an empty answer"},
     {.key = "XEN_PF_PROFILE", .label = "Prefill profile", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kPfProfileChoices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
      .hidden = true,
@@ -196,6 +203,18 @@ constexpr Setting kEntries[] = {
          "rate measured at load. `XEN_DEC_PROFILE` turns it on too.\n"
          "\n"
          "Takes: - a little decode speed (a 40 KB copy every four steps)."},
+    {.key = "XEN_GRAMMAR_DRAFT_LOG", .label = "Log drafts a grammar rules out", .group = Group::diagnostics, .kind = Kind::path,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "Structured output with the DFlash drafter: a file that gets one JSON line per step whose drafts the request's grammar rules out: "
+         "the first such draft's position, the draft, the target's token there after the verify, the drafter's 16 candidates at that position "
+         "and which of them the grammar allows. For measuring a grammar-aware drafter. Empty (default): no log.\n"
+         "\n"
+         "Takes: - a little decode speed on constrained requests (each pass's candidates copied per request).\n"
+         "Output: the same.",
+     .docs = "Structured output with the DFlash drafter: a file that gets one JSON line per step whose drafts the request's grammar rules out: "
+        "the first such draft's position, the draft, the target's token there after the verify, the drafter's 16 candidates at that position "
+        "and which of them the grammar allows. For measuring a grammar-aware drafter. Empty (default): no log.<br><br>Takes: - a little "
+        "decode speed on constrained requests (each pass's candidates copied per request).<br>Output: the same."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "
@@ -222,15 +241,15 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_GRAPH_ROOM_MIB", .label = "Decode step graphs: VRAM room", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .needs = {Capability::dense_step},
      .hidden = true,
-     .brief = "Decode step graphs (XEN_STEP_GRAPHS 1): below this much free VRAM on the tighter card, each new step graph first drops 4 old ones. A "
-         "recording that fails drops all of them and runs that step without a graph.\n"
+     .brief = "Decode step graphs (XEN_STEP_GRAPHS 1) and the drafter's pass graphs: below this much free VRAM on the tighter card, each new graph "
+         "first drops 4 old ones of its kind. A step graph recording that fails drops all of them and runs that step without a graph.\n"
          "\n"
          "`empty`  128 MiB (the default)\n"
          "\n"
-         "Higher: + VRAM headroom for everything else. Takes: - fewer step graphs kept on tight cards.\n"
+         "Higher: + VRAM headroom for everything else. Takes: - fewer graphs kept on tight cards.\n"
          "Output: the same.",
-     .docs = "qwen35 step graphs: below this much free VRAM on the tighter card (default `128`), each new step graph first drops 4 old ones. A "
-        "recording that fails drops all of them and runs that step without a graph."},
+     .docs = "qwen35 step graphs and the drafter's pass graphs: below this much free VRAM on the tighter card (default `128`), each new graph first "
+        "drops 4 old ones of its kind. A step graph recording that fails drops all of them and runs that step without a graph."},
     {.key = "XEN_REQ_LOG", .label = "Request log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one `REQ_DONE` log line per finished request with its slot, prompt and cached tokens, tokens generated, time to first "

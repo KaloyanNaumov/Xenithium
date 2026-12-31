@@ -76,6 +76,14 @@ class DenseStore {
   // (output columns) of any (the oneDNN prefill route's scratch).
   void max_i8(int card, size_t *bytes, int64_t *rows, const std::vector<std::string> &skip = {}) const;
   const DenseStoreStats &stats() const { return stats_; }
+  // Some w4 matrix holds int4 fractional offsets (`.qoffset`, w = (q + o) s): the prompt GEMMs must run W4A8.
+  [[nodiscard]] bool has_w4_offsets() const { return !off_mats_.empty(); }
+  // Those matrices, each with its card, as the GEMMs are called on them.
+  struct W4OffsetMatrix {
+    int card = 0;
+    W4Weights w4;
+  };
+  [[nodiscard]] const std::vector<W4OffsetMatrix> &w4_offset_matrices() const { return off_mats_; }
 
  private:
   int read_ahead_ = 1;
@@ -85,6 +93,7 @@ class DenseStore {
   std::vector<std::map<std::string, DeviceTensor>> t_;  // [card] name -> tensor
   std::vector<void *> dev_blocks_, host_blocks_;
   std::vector<const uint8_t *> zp_registered_;  // w4 ct_zp matrices registered with kernels:w4_set_zero_points (cleared at destruction)
+  std::vector<W4OffsetMatrix> off_mats_;  // w4 gptq matrices with fractional offsets (kernels::w4_set_offsets)
   std::vector<const uint8_t *> aff_registered_;  // w4 affine matrices registered with kernels:w4_set_affine
   DenseStoreStats stats_;
 };

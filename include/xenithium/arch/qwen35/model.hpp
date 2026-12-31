@@ -50,8 +50,10 @@
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/kv_pages.hpp"
@@ -59,8 +61,9 @@
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 
-namespace xenithium::arch {
-class VisionStore;
+namespace xenithium::arch::muse_glimmer {
+class MuseVisionTower;
+using MuseVisionStore = ImageStore<MuseVisionTower>;
 }
 
 namespace xenithium::arch::flint {
@@ -73,6 +76,10 @@ namespace xenithium::arch::qwen35 {
 // kPairSplitMinRows is 64): same bits as the rows wire. Calls of 9-15 rows keep the rows wire, 1-8 rows run as decode
 // GEMMs.
 inline constexpr int kPfSplitMinRows = 16;
+// ModelOptions::resume_align: the fewest rows of a prefill call, and the most the library GEMMs' row threshold may be. A
+// card's part of a call that is split (512 rows or more) then has as many, so every GEMM of every call takes one route.
+// (Not fewer: the library gives other bits at 32 rows than from 33 on.)
+inline constexpr int kPfResumeRows = 128;
 
 struct ModelOptions {
   int64_t context = 8192;                  // tokens of KV per attention layer (rounded up to 64)
@@ -110,7 +117,8 @@ struct ModelOptions {
   bool head_w4 = false;
   // head_rescore: with head_w4, also load the int8 rows (Head's kHeadI8Key: +636 MB per card) and run the two-stage head:
   //   the int4 rows score the vocabulary, each row's top head_rescore 16-column tiles per card get the int8 rows' logits
-  //   (the int8 head's bits there; picks == the int8 head's whenever its pick lies in those tiles). 0 = the plain int4
+  //   (the int8 head's bits there; picks == the int8 head's whenever its pick lies in those tiles). A checkpoint without
+  //   lm_head.qweight gets its int4 rows from lm_head.weight at load (set_int4_lm_head). 0 = the plain int4
   //   head. StepOptions::head switches int8 / int4 / rescore at run time.
   // draft_head: the drafters' draft-vocabulary rows: -1 = as the target (head_w4), 0 = int8 rows, 1 = the int4
   //   lm_head.qweight rows (a draft pick only steers acceptance, never the output).
@@ -145,6 +153,11 @@ struct ModelOptions {
   // ... and the consumer (the norm, then the mixer's qkvz / qkv or the MLP's gate|up GEMM) runs the card's own rows before
   // it waits for the peer's
   bool prefill_defer = true;
+  // Arch muse_glimmer on four cards, a call of 2 x kPfLaneRows+ rows: its rows as up to four lanes (as many as
+  // prefill_chunk holds), every lane's sum and norm, then every lane's mixer or MLP, on each card's queue, so the links
+  // carry one lane's partials and codes while the cards compute the others (needs prefill_defer; KV and scratch per
+  // card: the other lanes' split sum buffers)
+  bool prefill_lanes = true;
   bool prefill_fused_swiglu = true;  // MLP gate|up with swiglu in its epilogue (w4a16_gemm_pf_swiglu)
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
@@ -226,6 +239,10 @@ struct ModelOptions {
   // Pinned host memory for the prefix cache's snapshots (GiB over both cards; 0 = no snapshots). One snapshot holds a
   // slot's GDN states (+ the DFlash rings; arch flint: the sliding layers' ring windows): snap_bytes.
   double snap_gib = 0;
+  // Arch muse_glimmer, > 0 (a multiple of 64 that fits twice in the prefill chunk): snapshots at multiples of it instead of
+  // the prefill chunk (call_align). Prefill calls then keep kPfResumeRows rows or more (call_min_rows), and the caller has
+  // set the library route's row threshold to kPfResumeRows or less, so a row's bits do not depend on its call's size.
+  int resume_align = 0;
   // Page-selected decode attention (opt-in). N > 0 keeps every attention page's key bounds (KV pool + 1/32 at int8 KV)
   // and lets a decode step whose context passes N pages attend, per sequence and kv head, to N of them: the first, the
   // last 16 and the best page scores of the rest (kernels::GqaStep::select). StepOptions::attn_select overrides it per
@@ -239,6 +256,10 @@ struct ModelOptions {
   // fa attention body on the int8 or bf16 KV; set_prefill_options switches the page count on a model loaded with N > 0
   // (the bounds and the page-set scratch are the load's). 0 = dense prefill.
   int prefill_select = 0;
+  // Arch muse_glimmer, whose full layers alone select (a sliding layer reads its window): the budget grows with the
+  // context to num / den of its pages, prefill_select being its floor (num 0 = prefill_select alone), and the last
+  // prefill_select_recent pages up to a row block are always read, those past 16 on top (kernels::gqa_select_total).
+  int prefill_select_num = 0, prefill_select_den = 1, prefill_select_recent = 16;
   bool page_bounds() const { return attn_select > 0 || prefill_select > 0; }  // the caches keep every page's key bounds
   // A sequence measures its own page counts. On its first select_self selected steps every
   // head keeps attn_select pages and the model reads the page scores the select launch computes anyway; from them
@@ -294,6 +315,7 @@ struct StepOptions {
   // its pick, 128 / 256); the same bits either way
   int attn_pf = -1;
   int attn_grf = 0;
+  int attn_rows = 0;  // A/B: the group kernel's rows per group (0 = auto: gqa_attn_group)
 };
 
 // Card 0's GPU time per module in the last step (us, summed over layers), and the step's GPU span.
@@ -356,7 +378,8 @@ namespace trained_qsa { class Device; }
 // one factor for every request. The rotary table holds the context's rows, then each tier's.
 [[nodiscard]] std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt);
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
-// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds).
+// The options a load runs with: arch llama / flint / Muse's prefill routes over whatever was asked (their kernels' builds).
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint, bool muse);
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
@@ -431,6 +454,7 @@ struct ModelRowsPathBytes {
   std::optional<size_t> sdpa, page_sets;  // the oneDNN attention's scratch, a page-selected prefill's page sets
   std::optional<size_t> split_recv, split_stage, split_seq_tab;  // TP2: the split sum
   std::optional<size_t> split_flags, wire_inbox;                 // TP2: the split's flags and the chunk sum, mailboxes
+  std::optional<size_t> lane_recv, lane_stage, lane_flags;       // the other prefill lanes' split sums, together (ModelOptions::prefill_lanes)
 };
 // Model's prefill chunk buffers on one card (bytes before the card_alloc_bytes floor).
 struct ModelPrefillBytes {
@@ -530,6 +554,10 @@ class Model {
   // sequence at position + its delta (segment records' kSegRope, snapshots keep it). Before the first request.
   void set_vision(VisionStore *store);
   VisionStore *vision() const { return vis_; }
+  // Muse Glimmer: image rows without M-RoPE (its trunk uses plain 1-D rotary). Only the embedding gather is
+  // extended; no rope rows / deltas are introduced, so a text-only Muse server keeps its exact text path.
+  void set_muse_vision(muse_glimmer::MuseVisionStore *store);
+  muse_glimmer::MuseVisionStore *muse_vision() const { return muse_vis_; }
   int64_t rope_delta(int slot) const { return seqs_.at(static_cast<size_t>(slot)).rope_delta; }
   // the static YaRN factor of the rotary table (1 = none; qsa_yarn_for). Arch flint keeps 1 at any context: its rotary
   // layers attend within a 513-token window and its full-attention layers have no rotary
@@ -603,7 +631,8 @@ class Model {
   // dst must hold pages for them). After either the slot continues with a prefill call at the snapshot's position.
   size_t snap_bytes(int c) const;  // one snapshot on card c
   int snap_capacity() const { return snap_cap_; }
-  int snap_save(int slot);         // an id, -1 = every snapshot in use
+  // an id, -1 = every snapshot in use, -2 = not a state to continue from (dense_tail_ at a page's end)
+  int snap_save(int slot);
   // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine finishes this at startup
   // before signalling ready / admitting requests). Returns the ids pinned (0: all are).
   int snap_prepin(int n);
@@ -664,8 +693,10 @@ class Model {
   int prefill_chunk() const { return prefill_chunk_rows(opt_); }
   // The prefix cache's alignment (StepModel::snap_align): 64 where a row's bits do not depend on its prefill call's size
   // (no fa-body context splits, no library GEMM route); else the prefill chunk, so a cached continuation runs the very
-  // calls a cold read runs (the tail splits and the library-vs-own GEMM choice follow the call's rows).
+  // calls a cold read runs (the tail splits and the library-vs-own GEMM choice follow the call's rows). With
+  // ModelOptions::resume_align: that.
   int call_align() const;
+  int call_min_rows() const { return opt_.resume_align > 0 ? kPfResumeRows : 0; }  // (StepModel::prefill_min_rows)
   // One prefill call in parts (): prefill_begin(ids, n <= prefill_chunk, next) on the current
   // slot, then prefill_advance(layers) runs that many more layers (at least 1) and returns true once all ran (picks /
   // logits / draft_after_prefill then as after prefill()). Same bits as one call. Between parts steps of OTHER slots may
@@ -718,7 +749,7 @@ class Model {
   void logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt);
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = cards x T x 16 returned; vals rounded as logits().
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
   // The residual after the step on card c (bf16 bits [rows][hidden]): both cards must agree.
   std::vector<uint16_t> residual(int card, int rows);
   std::vector<uint16_t> final_hidden(int card, int rows);
@@ -872,6 +903,8 @@ class Model {
   bool graph_step() const;
   void run_graph(int rows, int seg_rows, int pb = -1);  // pb = the step's attention bound (bucketed); -1 = cap
   int graphs_recorded() const;
+  // decode step graphs wanted: XEN_STEP_GRAPHS when set, else on for arch muse_glimmer on four cards
+  static bool step_graphs_wanted(const Config &cfg, int cards);
   // one sequence's host state; pos_ .. pf_last_row_ below mirror the current slot's (save_seq / load_seq)
   struct Seq {
     int64_t pos = 0;
@@ -921,17 +954,22 @@ class Model {
   void pf_tail_many(double split_ms);  // the end of a call of several sequences (pf_step)
   // rms_norm over the chunk's rows on card c: with a pending split sum (pend) the card's own rows of `add` first, then
   // proj(lo, hi) of them (the consumer's first GEMM in row parts), the wait for the peer's rows, then the rest likewise
-  //. Without pend proj is not called (the consumer projects every row itself).
+  //. Without pend every row is normed first, then proj runs over the same row parts (a call's later part: pf_step).
   // codes_only: xn's only readers are W4A8 GEMMs (the norm writes its codes, not its bf16 values; pf_codes_only)
-  // mode (with pend; the sum finished as SplitRows::owner, nothing copied back): owner = the card norms its own rows only
-  // and shares their codes (the peer's arrive the same way; needs codes_only), so the residual's peer rows go stale on
-  // this card; restore = the card norms its own rows, shares their residual, then norms the peer's rows from theirs.
+  // mode (with pend; the sum finished as SplitRows::owner, nothing copied back; two or four cards): owner = the card
+  // norms its own rows only and shares their codes (the other cards' arrive the same way; needs codes_only), so the
+  // residual's other rows go stale on this card; restore = the card norms its own rows, shares their residual, then
+  // norms the other rows from theirs.
   enum class PfNorm : uint8_t { both, owner, restore };
+  // phase (owner / restore): own = the card's own rows and their share only, rest = everything after them (the caller
+  // runs own on every card first: a card's wait for the others' shares never waits on the host submitting them).
+  enum class PfPhase : uint8_t { all, own, rest };
+  // post: the add's own norm (arch muse_glimmer), run with the add on whichever rows it is final (after pend for the peer's)
   void pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj = {}, bool codes_only = false,
-               PfNorm mode = PfNorm::both);
+               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {}, PfPhase phase = PfPhase::all);
   bool pf_codes_only(int m) const;
-  void pf_wait_pending();  // both cards wait for a pending split sum's peer rows
-  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other card (two cards)
+  void pf_wait_pending();  // every card waits for a pending split sum's other rows
+  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on every other card
 
   Fabric &fab_;
   Config cfg_;
@@ -978,6 +1016,7 @@ class Model {
     int layer0 = -1;
   };
   AttnCaches attn_caches(size_t card) const;
+  AttnCaches bound_caches(size_t card) const;  // those that keep page key bounds (a sliding layer's ring keeps none)
   // Page selection: a page's key bounds are written once, when its sequence's position leaves it
   // (kernels::gqa_bounds_page; a decode step writes none). step_positions(): the position of each segment of the last
   // step, taken before its accept; close_pages(those): after the accept's counts and a tree's K / V move.
@@ -985,12 +1024,13 @@ class Model {
   void close_pages(std::span<const int64_t> pos_before);
   bool pf_committed_ = false;
   uint32_t pf_seq_ = 0;   // pair_split_rows sequence numbers
+  std::array<uint32_t, 3> pf_seq_lane_{};  // the other prefill lanes' (their own flag lines: Card::pf_split_lane)
   uint32_t pend_seq_ = 0; // a split sum whose peer rows the consumer has not waited for yet (0: none)
   double load_s_ = 0;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<trained_qsa::Device> trained_qsa3_;  // optional trained index bank
   int trained_qsa_prefill_min_ = 0;
-  std::array<uint64_t,2> trained_prefill_reported_{};
+  std::array<uint64_t, 4> trained_prefill_reported_{};  // [card] (up to four: muse_glimmer TP4)
   std::vector<int> trained_qsa_layer_;  // model layer -> bank index; -1 is stock dispatch
   static constexpr int kTrainedQsaShort=8192;
   std::vector<int64_t> qsa_covered_;  // contiguous logical token count; -1 means disabled/incomplete
@@ -1101,6 +1141,9 @@ class Model {
   void lend_apply(int target);         // lend exactly the regions usable at `target`; the pool's limit follows
   bool lend_raise(int short_pages);    // pages past the limit back to the KV
   // the snapshot store (host buffers allocated on first use, kept for reuse)
+  // arch muse_glimmer, [slot]: its last prefill call ended a page-selected prompt, whose last page's rows read every page
+  std::vector<char> dense_tail_;
+  kernels::GqaRowsSelect prefill_select_of(const kernels::GqaShape &s, int slot, int64_t pos, int rows, bool ends_prompt);
   struct SnapRec {
     int64_t pos = 0;
     int qsa_owner=-1;  // exact complete groups still resident in this logical slot
@@ -1120,6 +1163,7 @@ class Model {
   // set_vision: the image store, the M-RoPE sections, the 1-D rope table on the host (the rope rows of a call are
   // composed from it), a chunk's rope rows and its device ids
   VisionStore *vis_ = nullptr;
+  muse_glimmer::MuseVisionStore *muse_vis_ = nullptr;
   model::Mrope mrope_;
   std::vector<uint16_t> rope_host_;
   std::vector<uint16_t> pf_rope_host_;

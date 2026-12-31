@@ -1552,11 +1552,11 @@ struct App::Impl {
       const Item &it = q.items[q.sel];
       q.close = true;
       if (it.value == "\x01custom") {
-        open_input("Model directory", "a checkpoint directory with config.json", tilde(val("XEN_MODEL")), true, [this](const std::string &v, std::string &err) {
+        open_input("Model directory", "a checkpoint directory with config.json or params.json", tilde(val("XEN_MODEL")), true, [this](const std::string &v, std::string &err) {
           const std::string path = expand_home(v);
           const ModelInfo m = probe_model(path);
           if (!m.has_config) {
-            err = m.error.empty() ? "no config.json" : m.error;
+            err = m.error.empty() ? "no config.json or params.json" : m.error;
             return false;
           }
           change("XEN_MODEL", m.path);

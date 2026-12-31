@@ -25,11 +25,12 @@ Source Serif 4 reserves the name "Source", so it must stay Adobe's unmodified fi
 
 The build (`npm run build`) bundles these npm packages into `dist/assets/`. They are not in this folder: npm fetches them.
 
-| Package                 | Licence |
-| ----------------------- | ------- |
-| `svelte`                | MIT     |
-| `clsx` (used by Svelte) | MIT     |
-| `uplot`                 | MIT     |
+| Package                                         | Licence                                                              |
+| ----------------------------------------------- | -------------------------------------------------------------------- |
+| `svelte`                                        | MIT                                                                  |
+| `clsx` (used by Svelte)                         | MIT                                                                  |
+| `uplot`                                         | MIT                                                                  |
+| `katex` (and its math fonts, in `dist/assets/`) | MIT, the fonts under the SIL OFL (their notices ride in its package) |
 
 Every build writes `dist/THIRD-PARTY-NOTICES.txt`, which holds each bundled package's licence text with its copyright notice, and every font's licence. The list comes from the modules actually bundled, so a new dependency adds itself (see `thirdPartyNotices()` in `vite.config.ts`). The build fails if a bundled package has no licence file. Wherever `dist/` goes, that file has to go with it, including in the launcher binary and the Docker image.
 

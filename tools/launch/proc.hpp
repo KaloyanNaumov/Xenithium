@@ -32,9 +32,17 @@ struct ProcInfo {
   std::string cmdline;  // arguments joined by spaces
   int port = 0;  // --port from the command line (8000 when absent)
 };
-// Running xenithium-server processes (by /proc/PID/comm, which the kernel cuts to 15 chars) that serve: not one run
-// to print and exit (serving_command).
+// Running xenithium-server processes: named by their argv[0] (named_server) and serving (serving_command).
 std::vector<ProcInfo> find_servers();
+// Whether argv's first word is the server program by name (a path's last component, `xenithium-server`). The name
+// and not the comm: a server that re-started itself for the settings files' environment
+// (tools/server/options.cpp, exec through /proc/self/exe) is named "exe" in comm, and an adoption that looked at
+// the comm would lose it. The started command line survives that re-start, and it is also what a container or an
+// absolute start carries. The name is exact: a `xenithium-server-x` or a `bash` running start-server.sh is not it.
+[[nodiscard]] bool named_server(const std::vector<std::string> &args);
+// Whether the process with this pid is the engine's server (named_server over its /proc/PID/cmdline, without the
+// print-and-exit filter: a plan preview is still the server program). False for a dead or unreadable pid.
+[[nodiscard]] bool proc_is_server(pid_t pid);
 // Whether a xenithium-server command line (its argv words) serves. --plan / --check, --print-command, --explain and
 // --help (xenithium-server's modes) print and exit: a launcher's plan preview runs one beside a server or while none
 // runs, and a console that took it for a server would follow it, refuse launches while it lives and report its exit as

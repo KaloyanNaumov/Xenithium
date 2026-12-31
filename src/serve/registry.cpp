@@ -6,6 +6,7 @@
 #include "xenithium/arch/deepseek41/serve.hpp"
 #include "xenithium/arch/glm53/serve.hpp"
 #include "xenithium/arch/inkling2/serve.hpp"
+#include "xenithium/arch/nemochonk/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #include "xenithium/arch/qwen38/serve.hpp"
 #include "xenithium/model/arch.hpp"
@@ -21,6 +22,7 @@ const std::vector<BackendEntry> &backend_registry() {
       arch::glm53::serve_entry(),
       arch::deepseek41::serve_entry(),
       arch::inkling2::serve_entry(),
+      arch::nemochonk::serve_entry(),
   };
   return entries;
 }

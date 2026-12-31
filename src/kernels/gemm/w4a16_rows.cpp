@@ -769,20 +769,41 @@ sycl::event launch_a8n(sycl::queue &q, const Args &A, const int8_t *aq, const fl
 }
 
 
+// The larger of the two items' (lid ^ 1) amax per row, through SLM (16 items x 64 bytes; every item of the group calls it)
+inline esimd::simd<float, 16> pair_amax(esimd::simd<float, 16> am, int lid) SYCL_ESIMD_FUNCTION {
+  esimd::slm_block_store<float, 16>(static_cast<uint32_t>(lid * 64), am);
+  esimd::barrier();
+  const esimd::simd<float, 16> o = esimd::slm_block_load<float, 16>(static_cast<uint32_t>((lid ^ 1) * 64));
+  return esimd::max(am, o);
+}
 // The activation quantiser for W4A8 by 2D blocks (row_quant_rows' expressions, row_quant.hpp): item = 16 rows x one 128-k group, read as four 16 x 32 bf16
 // 2D loads and written as four 8 x 64-byte 2D stores (rows past m: read as zero, stores clipped; their scales are written
 // into the padded scale rows). The arithmetic is row_quant_rows' (s = amax / 127, rne, +-127), so the same bits.
-inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, float *scl, int lds, size_t id, float r127) SYCL_ESIMD_FUNCTION {
+inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, float *scl, int lds, size_t id, float r127, int lid = 0, bool pairs = false) SYCL_ESIMD_FUNCTION {
   const int gpr = k / kG;
   const int rb = static_cast<int>(id / gpr), g = static_cast<int>(id % gpr), r0 = rb * 16;
-  if (r0 >= m) return;
+  if (r0 >= m) {
+    if (pairs) pair_amax(esimd::simd<float, 16>(0.f), lid);
+    return;
+  }
   const uint32_t *s32 = reinterpret_cast<const uint32_t *>(src);
   const unsigned sw = static_cast<unsigned>(lda * 2 - 1), sh = static_cast<unsigned>(m - 1);
   esimd::simd<uint32_t, 256> blk[4];
 #pragma unroll
   for (int c = 0; c < 4; ++c) blk[c] = esimd::load_2d<uint32_t, 16, 16>(s32, sw, sh, sw, g * 64 + c * 16, r0);
   esimd::simd<uint32_t, 128> out[4];  // [half of the 128 bytes][8-row group]: 2D stores take <= 8 rows x 64 bytes
-  esimd::simd<float, 16> sv(0.f);
+  esimd::simd<float, 16> sv(0.f), am(0.f);
+  if (pairs) {  // w4_a8_pairs: items 2 j and 2 j + 1 hold a pair's groups
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        esimd::simd<uint32_t, 16> w = blk[c].template select<16, 1>(i * 16);
+        const esimd::simd<float, 32> f = w.template bit_cast_view<bf16>().read();
+        am[i] = sycl::ext::intel::esimd::max(static_cast<float>(am[i]), esimd::hmax<float>(esimd::abs(f)));
+      }
+    am = pair_amax(am, lid);
+  }
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
     esimd::simd<float, kG> v;
@@ -792,7 +813,7 @@ inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, floa
       esimd::simd<bf16, 32> b = w.template bit_cast_view<bf16>();
       v.template select<32, 1>(c * 32) = b;
     }
-    const float amax = esimd::hmax<float>(esimd::abs(v));
+    const float amax = pairs ? static_cast<float>(am[i]) : esimd::hmax<float>(esimd::abs(v));
     esimd::simd<int8_t, kG> qv(0);
     if (amax > 0.f) {
       const float inv = esimd::div_ieee(127.f, amax);
@@ -824,11 +845,18 @@ sycl::event glu_q8(sycl::queue &q, int m, int nh, const bf16 *gu, const float *t
   const int gpr = nh / kG;
   const size_t items = static_cast<size_t>((m + 15) / 16) * gpr;
   const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
+  const bool pairs = w4_a8_pairs() && nh % 256 == 0;
   return q.parallel_for<W4A8GluQ8>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<16 * 64>();
     const size_t id = it.get_global_id(0);
-    if (id >= items) return;
+    const int lid = static_cast<int>(it.get_local_id(0));
+    if (id >= items) {
+      if (pairs) pair_amax(esimd::simd<float, 16>(0.f), lid);
+      return;
+    }
     const int rb = static_cast<int>(id / gpr), g = static_cast<int>(id % gpr), r0 = rb * 16;
-    esimd::simd<float, 16> sv(0.f);
+    esimd::simd<float, 16> sv(0.f), am(0.f);
+    esimd::simd<bf16, 16 * kG> hall;
     for (int i = 0; i < 16; ++i) {
       const int r = r0 + i;
       if (r >= m) break;
@@ -845,8 +873,16 @@ sycl::event glu_q8(sycl::queue &q, int m, int nh, const bf16 *gu, const float *t
         hb.template select<32, 1>(c * 32) = esimd::simd<bf16, 32>(hv);
       }
       if (store_h) esimd::block_store<bf16, kG>(h + static_cast<size_t>(r) * ldh + static_cast<size_t>(g) * kG, hb);
-      const esimd::simd<float, kG> v = hb;
-      const float amax = esimd::hmax<float>(esimd::abs(v));
+      const esimd::simd<float, kG> ha = hb;
+      am[i] = esimd::hmax<float>(esimd::abs(ha));
+      hall.template select<kG, 1>(i * kG) = hb;
+    }
+    if (pairs) am = pair_amax(am, lid);
+    for (int i = 0; i < 16; ++i) {
+      const int r = r0 + i;
+      if (r >= m) break;
+      const esimd::simd<float, kG> v = esimd::simd<bf16, kG>(hall.template select<kG, 1>(i * kG).read());
+      const float amax = am[i];
       esimd::simd<int8_t, kG> qv(0);
       if (amax > 0.f) {
         const float inv = esimd::div_ieee(127.f, amax);
@@ -1040,7 +1076,7 @@ sycl::event w4a8_pf(sycl::queue &q, const Args &A, bool glu) {
     int shape = g_a8_shape;
     if (shape < 0) shape = A.m <= 96 ? 1 : a8_half_pays(A.m) ? 5 : 0;
     const int8_t *pq = pre.q + static_cast<size_t>(r0) * pre.k;
-    if (onednn_pf_takes(A.m, A.n)) {  // the wide matrices on oneDNN
+    if (onednn_pf_takes(A.m, A.n) || w4_offsets(A.w)) {  // the wide matrices on oneDNN
       const float *sr = pre.s_rows ? pre.s_rows + static_cast<size_t>(r0) * (pre.k / kG) : nullptr;  // no transpose
       if (glu) return onednn_glu_q8(q, A, pq, pre.s + r0, pre.lds, sr);
       return onednn_w4a8_pf(q, A.m, A.n, A.k, pq, pre.s + r0, pre.lds, A.w, A.s, A.c, A.ldc, nullptr, A.ldh, nullptr, nullptr, sr);
@@ -1057,10 +1093,12 @@ sycl::event w4a8_pf(sycl::queue &q, const Args &A, bool glu) {
   int8_t *dq = sc.q;
   float *ds = sc.s;
   const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
+  const bool pairs = w4_offsets(A.w) != nullptr;
   q.parallel_for<W4A8Quant>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0), r127);
+    esimd::slm_init<16 * 64>();
+    quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0), r127, static_cast<int>(it.get_local_id(0)), pairs);
   });
-  if (onednn_pf_takes(A.m, A.n)) {
+  if (onednn_pf_takes(A.m, A.n) || w4_offsets(A.w)) {
     if (glu) return onednn_glu_q8(q, A, dq, ds, lds);
     return onednn_w4a8_pf(q, A.m, A.n, A.k, dq, ds, lds, A.w, A.s, A.c, A.ldc, nullptr, A.ldh);
   }
@@ -1176,7 +1214,7 @@ bool w4a8_rows_of(const uint8_t *w_packed) {
   std::lock_guard<std::mutex> lk(g_a8r.mu);
   return g_a8r.mats.find(w_packed) != g_a8r.mats.end();
 }
-size_t w4a8_rows_scratch_bytes(int max_k) { return a8_scr_size(kA8RowsRows, max_k, kA8RowsRows).total(); }
+size_t w4a8_rows_scratch_bytes(int max_k) { return a8_scr_size(kA8RowsRows, max_k, 2 * kA8RowsRows).total(); }
 
 void w4a8_rows_reserve(sycl::queue &q, int max_k) {
   std::lock_guard<std::mutex> lk(g_a8r.mu);
@@ -1192,7 +1230,7 @@ void w4a8_rows_reserve(sycl::queue &q, int max_k) {
     sc.scales = nullptr;
   }
   sc.max_k = 0;
-  const A8ScrSize z = a8_scr_size(kA8RowsRows, max_k, kA8RowsRows);
+  const A8ScrSize z = a8_scr_size(kA8RowsRows, max_k, 2 * kA8RowsRows);
   sc.codes = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, z.codes_bytes, q));
   sc.scales = static_cast<float *>(sycl::aligned_alloc_device(4096, z.scales_bytes(), q));
   if (!sc.codes || !sc.scales) {
@@ -1256,6 +1294,30 @@ const uint16_t *w4_affine(const uint8_t *w_packed) {
   if (g_aff.empty()) return nullptr;
   const auto it = g_aff.find(w_packed);
   return it == g_aff.end() ? nullptr : it->second;
+}
+
+// The fractional-offset registry (int4 with a fractional offset per 256-k group, w = (q + o) s): packed-weight pointer -> its fp16 offsets.
+namespace {
+std::mutex g_off_mu;
+std::unordered_map<const uint8_t *, const sycl::half *> g_off;
+}  // namespace
+void w4_set_offsets(const uint8_t *w_packed, const sycl::half *offsets) {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  g_off[w_packed] = offsets;
+}
+void w4_clear_offsets(const uint8_t *w_packed) {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  g_off.erase(w_packed);
+}
+bool w4_a8_pairs() {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  return !g_off.empty();
+}
+const sycl::half *w4_offsets(const uint8_t *w_packed) {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  if (g_off.empty()) return nullptr;
+  const auto it = g_off.find(w_packed);
+  return it == g_off.end() ? nullptr : it->second;
 }
 
 sycl::event w4aff_rowsum(sycl::queue &q, const bf16 *a, int lda, int m, int k, float *asum, int lds) {
@@ -1365,6 +1427,7 @@ sycl::event w4a16_gemm_pf(sycl::queue &q, int m, const bf16 *a, int lda, const u
     return launch_dq<false, true>(q, A, shape >= 12 && shape <= 15 ? shape : -1);
   }
   if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf(q, A, false);
+  if (w4_offsets(w_packed)) throw std::logic_error("w4a16_gemm_pf: a matrix with fractional offsets runs W4A8 prompts only (--prefill-w4 a8)");
   if (g_dequant) return launch_dq<false>(q, A, shape);
   if (shape < 0) shape = pf_shape(m, n);
   switch (shape) {
@@ -1403,6 +1466,7 @@ sycl::event w4a16_gemm_pf_swiglu(sycl::queue &q, int m, const bf16 *a, int lda, 
     return launch_dq<true, true>(q, A, shape >= 12 && shape <= 15 ? shape : -1);
   }
   if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf(q, A, true);
+  if (w4_offsets(w_packed)) throw std::logic_error("w4a16_gemm_pf: a matrix with fractional offsets runs W4A8 prompts only (--prefill-w4 a8)");
   if (g_dequant) return launch_dq<true>(q, A, shape);
   if (shape < 0) shape = pf_shape(m, 2 * n_half);  // by the whole [gate | up] width
   switch (shape) {

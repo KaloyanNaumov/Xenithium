@@ -13,6 +13,10 @@ add_test(NAME settings-check-unknown-key COMMAND xenithium-settings check tests/
 set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 60
                      PASS_REGULAR_EXPRESSION "settings_unknown_key.env:2: XEN_NOT_A_SETTING is not a setting of this build")
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
+xenithium_test(muse_glimmer LIBS xenithium_model)  # muse_glimmer: config parse, layer pattern, arch selection, tensor roles
+xenithium_test(muse-math)  # host contract for the Muse math: norms, weightless q/k scale, NEOX RoPE, gate, softcap
+xenithium_test(muse-vision LIBS xenithium_model)  # Muse vision config + preprocessing tables (resize, grid embed, windows, rope, merge)
+xenithium_test(muse-cpu-kernels LIBS xenithium_pack)  # host CPU kernels: Muse prep / int8-fast attention + packed W4A16 rows / swiglu
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
@@ -74,7 +78,7 @@ xenithium_test(docker-health TIMEOUT 120 LIBS xenithium_launch)  # docker/health
 target_compile_definitions(xenithium-test-docker-health PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" XEN_SERVER_BINARY="$<TARGET_FILE:xenithium-server>")
 add_dependencies(xenithium-test-docker-health xenithium-server)
 xenithium_test(bench LIBS xenithium_bench)  # the benchmark tool: decoders, corpus pin, suites, run file, a local endpoint end to end
-xenithium_test(quant-host LIBS xenithium_quant)
+xenithium_test(quant-host LIBS xenithium_quant xenithium_model)  # + the qwen38 MTP layer's load-time RTN (== the bake's)
 xenithium_test(mhc-host LIBS xenithium_model)  # GLM-5.3 mHC reference vs the golden llama.cpp states (skips without them)
 xenithium_test(gguf-host LIBS xenithium_model)  # GGUF reader, dense decoders vs gguf-py
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
@@ -106,6 +110,12 @@ xenithium_test(card-spans LIBS xenithium_util)  # one span per card from the car
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the console and the server: free tries, growth, cap, memory, client cap
 xenithium_test(workers LIBS xenithium_util)  # host worker threads: every item once, shared callers, a throwing range, start / stop
+# the fatal-error reports' stack traces: own frames to function + file:line from a DWARF 4 and a DWARF 5 unit, damaged
+# line tables and ELF files, the crash and uncaught-exception reports end to end in child processes
+xenithium_test(stack-trace LIBS xenithium_util)
+target_sources(xenithium-test-stack-trace PRIVATE stack_trace_dwarf5.cpp)
+set_source_files_properties(test_stack_trace.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=4)
+set_source_files_properties(stack_trace_dwarf5.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=5)
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
@@ -148,10 +158,15 @@ xenithium_test(inkling2-pack LIBS xenithium_pack)
 xenithium_test(dspark-host TIMEOUT 600)
 target_sources(xenithium-test-dspark-host PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels/drafter/dspark.cpp ${PROJECT_SOURCE_DIR}/src/arch/inkling2/dspark.cpp)
 target_include_directories(xenithium-test-dspark-host PRIVATE ${PROJECT_SOURCE_DIR}/src)  # Inkling 2 device tile layouts: pack then unpack == the native decode, the half split, the host twin of the expert kernels
+xenithium_test(nemochonk-vision-host LIBS xenithium_model)  # NemoChonk's Pixtral config, sizing, OpenCV INTER_AREA pixels, patches, RoPE, markers
+target_compile_definitions(xenithium-test-nemochonk-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
 xenithium_test(kernels GPU LIBS xenithium_kernels)
+xenithium_test(nemochonk-topk GPU LIBS xenithium_arch)
+xenithium_test(nemochonk-prefill GPU LIBS xenithium_arch)  # the prompt kernels vs the ones decode runs
+xenithium_test(nemochonk-vision GPU TIMEOUT 900 LIBS xenithium_arch)
 xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layout decode GEMM vs w4a16_gemm_rows
 xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
@@ -200,6 +215,9 @@ xenithium_sycl(xenithium-bench-kda)
 target_link_libraries(xenithium-bench-kda PRIVATE xenithium_kernels)
 xenithium_test(gqa GPU LIBS xenithium_kernels)
 xenithium_test(tqsa-accept GPU LIBS xenithium_kernels)  # XEN_ACCEPT_BATCH: batched == per-segment accept, byte for byte
+xenithium_test(gqa-muse-select GPU TIMEOUT 600 LIBS xenithium_kernels)  # page-selected prefill at 16 q heads per kv head: bounds, sets, recent window, every page == dense
+xenithium_test(muse-page-select GPU LIBS xenithium_kernels)  # opens no device (SYCL headers only): that prefill's page budget at every depth, its setting's text, the page sets' bytes
+set_tests_properties(muse-page-select PROPERTIES LABELS host)
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)

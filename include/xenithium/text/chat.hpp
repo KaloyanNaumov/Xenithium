@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,6 +32,9 @@ struct ChatOptions {
   // The server has image input: image_url content parts render as the template's image placeholder (one per
   // image, in message order); false = they are refused (400).
   bool images = false;
+  // Muse Glimmer numbers its media wrapper / pad tokens itself; render its own image / video parts instead of
+  // Qwen's <|vision_start|>... literals (the server inserts the wrappers by id when it expands the placeholders).
+  bool muse_media = false;
 };
 
 // A piece of a rendered prompt. special: template scaffolding, tokenized with special / added-token matching
@@ -43,6 +47,11 @@ struct PromptSegment {
 };
 
 class Tokenizer;  // xenithium/text/tokenizer.hpp
+
+// A tool's (an OpenAI tools item) arguments schema for a grammar, from its function.parameters: arguments are a JSON
+// object, so a missing, non-object or empty schema is any object with no named parameters, and one without a top-level
+// type gets "object". The tool-call grammar and tool_choice named / required use it.
+json::Value tool_arguments_schema(const json::Value &tool);
 
 // A rendered prompt's ids: each segment tokenized on its own (special: Tokenizer::encode, else encode_data), the ids
 // concatenated. The server, the bake's calibration and the chat test read render_segments through it.
@@ -133,6 +142,37 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
+  // Whether a system turn may come after other turns (the Messages API's system entries inside messages): false = the
+  // template refuses one there (qwen38, nanbeige) or is not known to take one (a model's own Jinja template).
+  virtual bool system_turns_anywhere() const { return false; }
+  // Whether reasoning_effort sets a reasoning level (qwen4: low, high, xhigh), beyond turning thinking on or off.
+  virtual bool effort_levels() const { return false; }
+  // The xgrammar structural tag that constrains a tool call the model starts (XEN_TOOL_GRAMMAR); text outside a call
+  // stays free. strict: one of `tools` (an OpenAI tools array) with its parameters' names and types; else the call's
+  // markup only (any name, any values). Null: the format has none.
+  virtual json::Value tool_call_grammar(const json::Value &tools, bool parallel_calls, bool strict = true) const {
+    (void)tools, (void)parallel_calls, (void)strict;
+    return {};
+  }
+  // For a request with a format of its own beside its tools: the reply up to the answer's text (which the format then
+  // constrains, answer_or_calls_constraint), or calls and no answer. answer false: calls only (tool_choice required). Null:
+  // this chat format's replies have no such form.
+  virtual json::Value calls_or_answer_grammar(const json::Value &tools, bool parallel_calls, bool strict, bool answer) const {
+    (void)tools, (void)parallel_calls, (void)strict, (void)answer;
+    return {};
+  }
+  // A format whose reasoning and answer are separate messages under headers, with no </think> between them: the headers
+  // as text, special tokens spelled out, for a format's constraint that starts at the answer (text::MessageFrame).
+  struct MessageHeaders {
+    std::string think;          // opens a reasoning message at the reply's start
+    std::string answer;         // opens the answer there, without reasoning
+    std::string end;            // the special token that ends the reasoning message
+    std::string next;           // the answer message's whole header after it
+    std::string prompt_tail;    // what the generation prompt ends with: the headers follow it
+    std::string answer_marker;  // the special token that ends the answer's header (where the answer's text starts)
+  };
+  // nullopt: the format has no such headers (a thinking reply's constraint starts after </think>).
+  [[nodiscard]] virtual std::optional<MessageHeaders> message_headers() const { return std::nullopt; }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when

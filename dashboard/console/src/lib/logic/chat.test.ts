@@ -68,6 +68,57 @@ describe('chat', () => {
       { text: ' d', style: 'plain', start: 13 },
     ]);
   });
+  it('reads LaTeX as math runs and money as text', () => {
+    expect(chat.inline('so $\\alpha+\\beta$ wins')).toEqual([
+      { text: 'so ', style: 'plain', start: 0 },
+      { text: '\\alpha+\\beta', style: 'math', start: 4 },
+      { text: ' wins', style: 'plain', start: 17 },
+    ]);
+    expect(chat.inline('the \\(e^{i\\pi}\\) identity')).toEqual([
+      { text: 'the ', style: 'plain', start: 0 },
+      { text: 'e^{i\\pi}', style: 'math', start: 6 },
+      { text: ' identity', style: 'plain', start: 16 },
+    ]);
+    expect(chat.inline('costs $5 and $6 per run')).toEqual([
+      { text: 'costs $5 and $6 per run', style: 'plain', start: 0 },
+    ]);
+    expect(chat.inline('use `$x$` here')).toEqual([
+      { text: 'use ', style: 'plain', start: 0 },
+      { text: '$x$', style: 'code', start: 5 },
+      { text: ' here', style: 'plain', start: 9 },
+    ]);
+    expect(chat.inline('half \\(x')).toEqual([{ text: 'half \\(x', style: 'plain', start: 0 }]);
+  });
+  it('takes a whole-block display formula as a math block', () => {
+    const latex = '\\frac{a}{b}';
+    expect(chat.displayMath(`$$\n${latex}\n$$`)).toBe(latex);
+    expect(chat.displayMath('  \\[ a=b \\] ')).toBe('a=b');
+    expect(chat.displayMath('$$a$$ and $$b$$')).toBeNull();
+    expect(chat.displayMath('plain')).toBeNull();
+    expect(chat.layout(`$$\n${latex}\n$$`, [])).toEqual([
+      {
+        kind: 'math',
+        latex,
+        runs: [{ text: `$$\n${latex}\n$$`, style: 'math', piece: null }],
+      },
+    ]);
+  });
+  it('keeps a formula whole in the traced view, owned by the piece that began it', () => {
+    const laid = chat.layout('so $x$ wins', [piece('so $', 'draft', 1), piece('x$ wins', 'model', 2)]);
+    expect(laid).toEqual([
+      {
+        kind: 'text',
+        runs: [
+          { text: 'so ', style: 'plain', piece: 0 },
+          { text: 'x', style: 'math', piece: 1 },
+          { text: ' wins', style: 'plain', piece: 1 },
+        ],
+      },
+    ]);
+    expect(chat.layout('$$x$$', [piece('$$x$$', 'draft', 1)])).toEqual([
+      { kind: 'math', latex: 'x', runs: [{ text: '$$x$$', style: 'math', piece: null }] },
+    ]);
+  });
   it('cuts the runs where the pieces change, and the text stays the same', () => {
     const text = 'Use **bold** here';
     const pieces = [piece('Use **bo', 'draft', 1), piece('ld** here', 'model', 2)];

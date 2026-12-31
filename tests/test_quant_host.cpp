@@ -1,16 +1,18 @@
 // Gates for the bake tool's host pieces (src/quant): snappy, the Python-literal converter, fp16
 // rounding, the quantiser, RTN == a zero-step tune, the CPU AutoRound reference beating RTN on
-// held-out rows, the calibration file round trip, and the parquet reader on a real dataset file
-// when ~/ai/datasets is present.
+// held-out rows, the calibration file round trip, the parquet reader on a real dataset file
+// when ~/ai/datasets is present, and the engine's load-time RTN of a BF16 MTP layer == the bake's.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/quant/autoround.hpp"
 #include "xenithium/quant/calib.hpp"
 #include "xenithium/quant/parquet.hpp"
@@ -139,6 +141,52 @@ void test_autoround_cpu() {
   }
 }
 
+// The engine's load-time RTN of a BF16 MTP layer (qwen38 --mtp self) against the bake's RTN experts: the same codes
+// and fp16 scales, so a server started with --mtp self runs the drafter xenithium-bake mtp writes. The synthetic
+// layer's random experts, plus gate|up rows built for the rule's edges: groups whose negative and positive extremes
+// tie (the scale's sign), an all-zero group, groups of tiny values (a subnormal or underflowing fp16 scale) and
+// one-signed groups.
+void test_mtp_rtn_matches_bake() {
+  namespace q38 = xenithium::arch::qwen38;
+  Synth S = make_synth(1, 1, 7);
+  const int H = S.s.hidden, I = S.s.inter;
+  std::mt19937_64 rng(11);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  uint16_t *gu0 = S.gu.data();  // expert 0's gate|up rows [2 I][H]
+  for (int r = 0; r < 2 * I; ++r) {
+    uint16_t *row = gu0 + static_cast<size_t>(r) * H;
+    const int edge = r % 6;
+    for (int c = 0; c < H; ++c) {
+      float v = 0.02f * nd(rng);
+      if (edge == 1) v = 0.f;                   // all zero
+      if (edge == 2) v = 1e-7f * nd(rng);       // scale below fp16's normal range
+      if (edge == 3) v = 1e-9f * nd(rng);       // scale that rounds to 0 in fp16
+      if (edge == 4) v = std::fabs(v);          // positive only: the scale is negative
+      if (edge == 5) v = -std::fabs(v);         // negative only
+      row[c] = q::ar_bf16_bits(v);
+    }
+    if (edge == 0) {  // a tie in every group: the largest magnitude on both sides
+      for (int g = 0; g < H / 128; ++g) row[g * 128 + 3] = q::ar_bf16_bits(0.25f), row[g * 128 + 77] = q::ar_bf16_bits(-0.25f);
+    }
+  }
+  bool same = true;
+  int64_t groups = 0;
+  auto compare = [&](const uint16_t *w, int n, int k, const std::vector<int8_t> &codes, const std::vector<uint16_t> &scales) {
+    const q38::W4Rows m = q38::mtp_rtn_g128(std::span<const uint16_t>(w, static_cast<size_t>(n) * k), n, k);
+    same = same && m.q == codes && m.s.size() == scales.size();
+    for (size_t i = 0; same && i < scales.size(); ++i) same = q38::fp16_bits(m.s[i]) == scales[i];
+    groups += static_cast<int64_t>(scales.size());
+  };
+  for (int e = 0; e < S.s.experts; ++e) {
+    q::ExpertQuant r;
+    q::rtn_expert(S.s, S.src, e, r);
+    compare(S.gu.data() + static_cast<size_t>(e) * 2 * I * H, 2 * I, H, r.gu_q, r.gu_s);
+    compare(S.dn.data() + static_cast<size_t>(e) * H * I, H, I, r.dn_q, r.dn_s);
+  }
+  expect(same, "mtp rtn: qwen38 mtp_rtn_g128 == the bake's rtn_expert, codes and fp16 scales (" + std::to_string(groups) +
+                   " groups incl. ties, zero, subnormal and one-signed groups)");
+}
+
 void test_calib_io() {
   q::CalibSet c;
   c.seqlen = 5;
@@ -179,6 +227,7 @@ int main() {
   test_calib_io();
   test_parquet_real();
   test_autoround_cpu();
+  test_mtp_rtn_matches_bake();
   std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;
 }

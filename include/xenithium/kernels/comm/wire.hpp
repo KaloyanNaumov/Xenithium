@@ -256,7 +256,8 @@ struct PairSplit {
   // bf16 wire (PairWire::bf16). Both cards set it alike; recv then holds bf16.
   bool bf16 = false;
   sycl::ext::oneapi::bfloat16 *stage = nullptr;
-  // cards 4 (TP4): card c owns rows [m c / 4, m (c + 1) / 4); each card copies every other card's rows of
+  // cards 4 (TP4): card c owns the quarter [m c / 4, m (c + 1) / 4), its cuts rounded up to rows.step once m holds 4
+  // steps (pair_split_owner_rows); each card copies every other card's rows of
   // its partial into that card's recv (a slot per source card), the owner writes bf16((p0 + p1) + (p2 + p3)) (+ add), the
   // four-card mailbox's order and bits (bf16 wire: each operand bf16), and copies its rows into every other card's out.
   // Flag lines per source card: recv at kPairSplitRecvWord + 4 s, out at kPairSplitOutWord + 4 s. recv_of / flags_of:
@@ -268,7 +269,7 @@ struct PairSplit {
   uint32_t *flush_scratch = nullptr;
   // Two cards: how a call's rows divide between them (rt/pair_rows.hpp); both cards carry the same value, the fabric's
   // (Fabric::pair_rows) or the halves. It sizes recv and stage and gives every reader its rows (pair_split_owner_rows):
-  // no reader halves m itself. Four cards own equal quarters (anything else is refused).
+  // no reader halves m itself. Four cards own quarters: only the step counts (weights are refused).
   rt::PairRows rows{};
 };
 // Elements of card `card`'s recv (the other cards' partials of its own rows) and of its bf16 wire's stage (its partial
@@ -296,9 +297,18 @@ PairSplitEvents pair_split_rows(sycl::queue *const q[2], int m, int n, const flo
 // the copy with the rest of its work: pair_split_send on each card once its peer-owned rows of part are
 // on q (returns the copy's event), then pair_split_finish for both. Rows: pair_split_owner_rows.
 // The rows of an m-row split sum that card `card` owns: two cards by sp.rows (the halves [m c / 2, m (c + 1) / 2) unless
-// the fabric's cards differ), four the quarters [m c / 4, m (c + 1) / 4). The one place a split's rows come from: the
+// the fabric's cards differ), four the quarters [m c / 4, m (c + 1) / 4) with each cut rounded up to sp.rows.step once
+// m holds 4 steps (Muse: step 4, so every card's rows start on W4A8 codes). The one place a split's rows come from: the
 // sends, the sums, the shares and every producer and consumer that orders its work by owner read it.
 [[nodiscard]] RowRange pair_split_owner_rows(const PairSplit &sp, int card, int m);
+// Every card's first row of an m-row split sum is a multiple of `step`: the two cards' cut, on four the three quarter
+// cuts. A W4A8 GEMM finds its input's codes only from a row that is a multiple of 4, so a producer or consumer that
+// runs a card's rows as their own calls on codes needs it (step 4).
+[[nodiscard]] inline bool pair_split_aligned(const PairSplit &sp, int m, int step) {
+  for (int d = 1; d < sp.cards; ++d)
+    if (pair_split_owner_rows(sp, d, m).lo % step) return false;
+  return true;
+}
 // A producer that sends (gdn_rows, qsa_rows out projection; moe_rows combine): it finishes the peer's
 // rows of its partial first, calls pair_split_send, then its own rows while the copy runs; the caller
 // then calls pair_split_finish.
@@ -308,6 +318,21 @@ struct PairSplitSend {
   uint32_t seq = 0;
 };
 sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq);
+// Two cards: the same send in pieces, one call per piece as soon as its rows of part are on q: rows [r0, r1) of the
+// peer's (pair_split_owner_rows), ascending and without a gap. The piece that ends them raises the flag.
+sycl::event pair_split_send_piece(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq, RowRange r);
+// How a producer cuts the peer's rows for it: at most kPairSplitSendPieces pieces of kPairSplitPieceRows rows or more, each
+// (but the last) a multiple of 64 rows. The first copy then starts while the GEMM of the next piece runs. gemm_rows: the
+// rows from which the piece's GEMM takes another route (w4a16_pf_onednn_rows; 0 = none), which no piece may fall under.
+inline constexpr int kPairSplitSendPieces = 2;
+inline constexpr int kPairSplitPieceRows = 1024;
+constexpr int pair_split_send_pieces(int rows, int gemm_rows) {
+  return rows >= kPairSplitSendPieces * kPairSplitPieceRows && gemm_rows <= kPairSplitPieceRows ? kPairSplitSendPieces : 1;
+}
+constexpr RowRange pair_split_send_piece_rows(RowRange peer, int i, int pieces) {
+  const int step = peer.rows() / pieces / 64 * 64;
+  return {peer.lo + i * step, i + 1 < pieces ? peer.lo + (i + 1) * step : peer.hi};
+}
 // Four cards: the order a card sends its copies (and its rows back) in; the sum's bits do not depend on it.
 inline int pair_split_send_order(int card, int k, int cards) { return (card + k) % cards; }  // k = 1 .. cards - 1
 // What pair_split_finish leaves in `out` on each card.

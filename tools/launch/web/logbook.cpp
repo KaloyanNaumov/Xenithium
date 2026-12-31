@@ -54,7 +54,8 @@ std::string_view name_of(LogSource s) {
   return "console";
 }
 
-LogLevel level_of_server_line(std::string_view text) {
+LogLevel level_of_server_line(std::string_view text, LogLevel previous) {
+  if (is_stack_frame_line(text)) return previous;
   switch (tone_of(text)) {
     case LogTone::error: return LogLevel::error;
     case LogTone::warning: return LogLevel::warn;
@@ -97,18 +98,24 @@ void LogBook::follow_server_log(const std::string &path) {
   std::lock_guard<std::mutex> g(mu_);
   server_log_.reset(path);
   server_seen_ = server_log_.total;
+  server_level_ = LogLevel::info;
 }
 
 std::vector<std::string> LogBook::poll_server_log() {
   std::vector<std::string> fresh;
+  std::vector<LogLevel> levels;
   {
     std::lock_guard<std::mutex> g(mu_);
     server_log_.poll();
     const size_t added = std::min(server_log_.total - server_seen_, server_log_.lines.size());
     server_seen_ = server_log_.total;
     fresh.assign(server_log_.lines.end() - static_cast<std::ptrdiff_t>(added), server_log_.lines.end());
+    for (const std::string &t : fresh) {
+      server_level_ = level_of_server_line(t, server_level_);
+      levels.push_back(server_level_);
+    }
   }
-  for (const std::string &t : fresh) keep(level_of_server_line(t), LogSource::server, t);
+  for (size_t i = 0; i < fresh.size(); ++i) keep(levels[i], LogSource::server, fresh[i]);
   return fresh;
 }
 
