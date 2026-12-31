@@ -909,6 +909,7 @@ class FakeModel final : public core::StepModel {
     return 0;
   }
   void kv_check(int s, size_t positions) {
+    if (in_host(s)) ++errors, ++kv_misses;  // a call or step on a sequence whose KV is in host memory
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
     if (positions > static_cast<size_t>(held_pages_.at(static_cast<size_t>(s))) * kPage) ++errors, ++kv_misses;
@@ -960,6 +961,8 @@ class FakeModel final : public core::StepModel {
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
   LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
+  bool long_parts = false;  // StepModel::prefill_long_parts: a long prompt's calls run in parts too
+  bool prefill_long_parts() const override { return long_parts; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0 || in_pend_) ++errors;
     pend_ = true;
@@ -8104,6 +8107,107 @@ void test_kv_host_pool() {
     }
 }
 
+// Preempted requests in host memory: a pool too small for the running requests moves the youngest one's KV out, and it
+// continues on its slot where it stopped. Every output == the request alone, and with room for all of them no prompt or
+// output token is computed twice; a small host pool pauses some and recomputes the others.
+void test_kv_preempt_to_host() {
+  constexpr int kRequests = 8, kSlots = 4, kSmallPool = 40, kRoomyHost = 256, kTightHost = 20;  // pages of FakeModel::kPage tokens
+  constexpr int kPromptTokens[kRequests] = {5, 40, 17, 90, 3, 61, 120, 33};
+  struct Setup {
+    int slots = kSlots, pool_pages = kSmallPool, host_pages = 0, depth = 0, split_layers = 0;
+    bool sampled = false;
+  };
+  struct Run {
+    std::map<uint64_t, std::vector<int32_t>> replies;
+    core::Stats st;
+    int errors = 0, moves_out = 0, moves_in = 0, aborts = 0;
+    bool ok = false;
+  };
+  auto run = [&](const Setup &u) {
+    FakeModel fm(u.slots, 256, 16, kVocab);
+    fm.pool_pages = u.pool_pages, fm.host_pages = u.host_pages, fm.snap_cap = 64, fm.depth = u.depth, fm.split_layers = u.split_layers;
+    fm.long_parts = u.split_layers > 0;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    if (u.split_layers > 0) bc.prefill_part_ms = 0.001;  // every prompt call beside a decode step runs in parts
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < kRequests; ++i) {
+      core::SamplingParams p;
+      p.temperature = u.sampled ? 0.8f : 0.0f;
+      p.has_seed = u.sampled;
+      p.seed = 7 + static_cast<uint64_t>(i);
+      p.ignore_eos = true;
+      p.max_tokens = 60 + 11 * i;
+      e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, kPromptTokens[i]), p);
+    }
+    Run r;
+    r.ok = c.wait(kRequests, 60);
+    e.stop();
+    r.replies = c.toks, r.st = e.stats();
+    r.errors = fm.errors, r.moves_out = fm.moves_out, r.moves_in = fm.moves_in, r.aborts = fm.split_aborts;
+    return r;
+  };
+  const Setup setups[] = {{}, {.sampled = true}, {.depth = 3}, {.split_layers = 4}, {.depth = 3, .split_layers = 4}};
+  int split_aborts = 0;
+  for (const Setup &u : setups) {
+    const std::string name = "kv preempt to host (depth " + std::to_string(u.depth) + (u.sampled ? ", sampled" : "") + (u.split_layers > 0 ? ", split calls" : "") + "): ";
+    auto with = [&](int slots, int pool_pages, int host_pages) {
+      Setup v = u;
+      v.slots = slots, v.pool_pages = pool_pages, v.host_pages = host_pages;
+      return run(v);
+    };
+    const Run alone = with(1, 0, 0), recomputed = with(kSlots, kSmallPool, 0), paused = with(kSlots, kSmallPool, kRoomyHost), tight = with(kSlots, kSmallPool, kTightHost);
+    expect(alone.ok && recomputed.ok && paused.ok && tight.ok && alone.errors + recomputed.errors + paused.errors + tight.errors == 0,
+           name + "every request ends, no step on a sequence in host memory");
+    expect(recomputed.replies == alone.replies && paused.replies == alone.replies && tight.replies == alone.replies, name + "every output == the request alone");
+    expect(paused.st.preemptions_paused > 0 && recomputed.st.preemptions > 0 && recomputed.st.preemptions_paused == 0,
+           name + std::to_string(paused.st.preemptions_paused) + " of " + std::to_string(paused.st.preemptions) + " preemptions paused; without a host pool none of " +
+               std::to_string(recomputed.st.preemptions));
+    if (u.split_layers > 0) split_aborts += recomputed.aborts;
+    // (a request preempted before its first prompt row has nothing to move: it is admitted again)
+    expect(paused.aborts == 0 && paused.st.prompt_tokens_computed == alone.st.prompt_tokens_computed &&
+               recomputed.st.prompt_tokens_computed > alone.st.prompt_tokens_computed,
+           name + "nothing is computed twice (" + std::to_string(paused.st.prompt_tokens_computed) + " prompt rows; recomputed: " +
+               std::to_string(recomputed.st.prompt_tokens_computed) + "), no prefill call dropped");
+    expect(paused.st.kv_host_moves_out == static_cast<uint64_t>(paused.moves_out) && paused.moves_in > 0 && paused.st.prompt_tokens == alone.st.prompt_tokens &&
+               paused.st.ttft.count == kRequests && paused.st.running == 0 && paused.st.waiting == 0,
+           name + "stats: the moves, one prompt and one TTFT sample per request, nothing left");
+  }
+  expect(split_aborts > 0, "kv preempt to host: the split cases preempt inside a prefill call (without a host pool " + std::to_string(split_aborts) + " calls dropped)");
+}
+
+// Cancels of running and paused requests: each ends once, and a paused one's slot and host pages serve later requests.
+void test_kv_preempt_to_host_cancel() {
+  constexpr int kRequests = 6;
+  FakeModel fm(4, 256, 16, kVocab);
+  fm.pool_pages = 40, fm.host_pages = 256, fm.snap_cap = 64, fm.step_us = 200;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.ignore_eos = true;
+  p.max_tokens = 1000;
+  for (int i = 0; i < kRequests; ++i) e.submit(static_cast<uint64_t>(50 + i), prompt_of(i, 30), p);
+  for (int ms = 0; ms < 5000 && e.stats().preemptions_paused == 0; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const uint64_t paused = e.stats().preemptions_paused;
+  for (int i = 0; i < kRequests; ++i) e.cancel(static_cast<uint64_t>(50 + i));
+  const bool ended = c.wait(kRequests, 20);
+  p.max_tokens = 20;
+  for (int i = 0; i < kRequests; ++i) e.submit(static_cast<uint64_t>(80 + i), prompt_of(20 + i, 100), p);
+  const bool served = c.wait(2 * kRequests, 20);
+  e.stop();
+  const core::Stats st = e.stats();
+  expect(paused > 0 && ended && served && fm.errors == 0 && st.running == 0 && st.waiting == 0,
+         "kv preempt to host: cancels end running and paused requests (" + std::to_string(paused) + " paused), the slots serve the next ones");
+}
+
 void test_kv_pool() {
   const int V = kVocab;
   const int N = 8;
@@ -10369,6 +10473,8 @@ int main() {
   test_kv_pool();
   test_kv_lend_park();
   test_kv_host_pool();
+  test_kv_preempt_to_host();
+  test_kv_preempt_to_host_cancel();
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();

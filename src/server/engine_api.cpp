@@ -139,6 +139,7 @@ Value counters(const core::Stats &st) {
     c.set("kv_host_moves_out_total", count(st.kv_host_moves_out));
     c.set("kv_host_moves_in_total", count(st.kv_host_moves_in));
     c.set("kv_host_drops_total", count(st.kv_host_drops));
+    c.set("preemptions_paused_total", count(st.preemptions_paused));
   }
   c.set("prompt_tokens_total", count(st.prompt_tokens));
   c.set("prompt_tokens_computed_total", count(st.prompt_tokens_computed));

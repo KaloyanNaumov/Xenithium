@@ -140,12 +140,14 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_KV_HOST_GIB", .flag = "--kv-host-gib", .label = "Conversations in host memory", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .choices = kKvHostGibChoices}, .bind = bind<&serve::Options::kv_host_gib>(), .unit = "GiB", .value_hint = "F",
      .needs = {Capability::arch_listed}, .moves_memory = true,
-     .brief = "qwen38: host RAM for finished conversations the KV pool has no room for. Without it the least recently used one is dropped and its "
-         "next turn reads the whole prompt again; with it the conversation waits in host RAM and is copied back.\n"
+     .brief = "qwen38: host RAM for conversations the KV pool has no room for. Without it the least recently used finished one is dropped and its "
+         "next turn reads the whole prompt again, and a running request that must give its room up reads its prompt and its reply so far again; "
+         "with it the conversation waits in host RAM and is copied back.\n"
          "\n"
          "`0`  off: conversations are dropped\n"
          "\n"
-         "Gives (more): + time to first token of a conversation that returns after others filled the pool.\n"
+         "Gives (more): + time to first token of a conversation that returns after others filled the pool. + running requests that outgrow the pool "
+         "go on where they stopped.\n"
          "Takes (more): - host RAM, pinned at start and cut to what the experts and the prefix cache leave. - a short pause of the running "
          "replies while a conversation is copied out or back.\n"
          "Output: identical.\n"

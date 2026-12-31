@@ -25,7 +25,9 @@
 // decode step every decoding request reserves the positions the step and its drafts write, oldest admitted first. When
 // the pool is out the youngest other request is preempted: its pages go back at once, and after the step it leaves its
 // slot and waits (ahead of new requests) to be prefilled again over its prompt + every token it emitted, then continues
-// (no output is repeated; its first token after the recompute comes from that prefill).
+// (no output is repeated; its first token after the recompute comes from that prefill). With room in the model's host
+// memory (StepModel::kv_host_tokens) its pages move there instead: it keeps its slot and live state while it waits, and
+// continues where it stopped once the pool has pages for it again (nothing is read twice).
 // The prefix cache (StepModel::snap_capacity() > 0, BatchConfig::prefix_cache). A finished request
 // leaves its sequence on its slot (parked: its KV pages, its live state, and the model's snapshots of its state taken after
 // its prefill calls at multiples of snap_align(), thinned per slot and held in a store of snap_capacity()). Admission looks
@@ -363,12 +365,14 @@ class StepModel {
   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
   virtual int64_t kv_held_tokens(int slot) const { (void)slot; return 0; }
   virtual int kv_page_tokens() const { return 64; }
-  // Parked sequences in host memory. kv_host_tokens() > 0: a pool of that many tokens beside the KV pool; a parked
-  // slot's sequence may leave its KV pages for it and keeps everything else it holds (live state, snapshots).
+  // Sequences in host memory. kv_host_tokens() > 0: a pool of that many tokens beside the KV pool; the sequence of a
+  // parked slot or of a running one between its calls may leave its KV pages for it and keeps everything else it holds
+  // (live state, snapshots).
   //   kv_move_out(slot, tokens): positions [0, tokens) go to host memory and the slot's KV pages go back to the pool;
   //     false = the host pool has too few free pages (nothing changed);
   //   kv_move_in(slot, tokens): positions [0, tokens) back into the KV pages the slot reserved, the host pages freed.
-  //     Before the slot's resume / snap_restore; a snap_fork reads a source in host memory from there;
+  //     Before the slot's resume / snap_restore, or a running sequence's next prefill call or step, which then continues
+  //     as if it had never moved; a snap_fork reads a source in host memory from there;
   //   kv_host_held_tokens(slot): the positions it holds there (0: not in host memory). kv_release drops them too.
   virtual int64_t kv_host_tokens() const { return 0; }
   virtual int64_t kv_host_free_tokens() const { return 0; }
@@ -631,6 +635,7 @@ class BatchEngine final : public Engine {
     int64_t snap_armed = -1;  // the cut position its current prefill call captures a snapshot at (snap_arm)
     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
+    bool paused = false;   // preempted with its KV in host memory: it keeps its slot and state (pause_to_host)
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
@@ -751,10 +756,25 @@ class BatchEngine final : public Engine {
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
-  // the pool is out, the youngest other request is preempted (marked; pages released now). A request no preemption can
+  // the pool is out, the youngest other request is preempted (marked; pages released now). While a prefill call of the
+  // youngest is under way and host memory could take it, the request that needs the pages sits the step out instead: the
+  // call ends within a few loops and the prompt read so far is kept. A request no preemption can
   // serve ends with length (appended to done). Returns the requests that decode this step.
   std::vector<size_t> kv_ensure(const std::vector<size_t> &cand, std::vector<std::pair<size_t, Finish>> &done);
   void preempt_now(size_t i);  // mark + release the pages (+ abort its split prefill)
+  // preempt_now, but the pages go to host memory; false (nothing changed): no room there, or a prefill call of its is
+  // under way.
+  [[nodiscard]] bool pause_to_host(size_t i);
+  [[nodiscard]] bool in_prefill_call(const Req &r) const;  // a call of its runs in parts now: its pages cannot move
+  // Host memory has room for r's whole prompt, the parked sequences there given up for it.
+  [[nodiscard]] bool host_could_hold(const Req &r) const;
+  // A paused request's pages back from host memory; false (nothing changed for it): the pool has no room for it yet.
+  [[nodiscard]] bool unpause(Req &r);
+  int64_t kv_step_ahead() const;  // the positions a decode step may write past a request's own
+  // The pool's room past a returning request's own pages, per running request (at most the tokens it may still
+  // generate): a sequence's move out and back takes ~0.2 s at 131,072 tokens, this many tokens take a stream seconds,
+  // so a full pool does not move one back and forth.
+  static constexpr int64_t kUnpauseRunwayTokens = 1024;
   void kv_stats();
   void sample_rows(std::vector<Pick> &picks);   // host picks of a step, rows in parallel
   void parallel(size_t n, const std::function<void(size_t)> &fn);
@@ -844,7 +864,7 @@ class BatchEngine final : public Engine {
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
     int64_t head = -1;  // parked: where its last prompt's shared head ends (pc_head; -1: none)
   };
-  const Req *busy(int slot) const;  // the active request on the slot (null: free)
+  const Req *busy(int slot) const;  // the active or paused request on the slot (null: free)
   bool is_free(int slot) const;
   int64_t pc_tip(int slot) const;   // the furthest position the slot's cache continues from (-1: nothing)
   size_t pc_next_snaps(int slot) const;  // how many of its snapshots, oldest first, its next turn can continue from
@@ -917,7 +937,7 @@ class BatchEngine final : public Engine {
   // engine thread only
   std::deque<Submit> waiting_;
   std::vector<std::unique_ptr<Req>> active_;
-  std::deque<std::unique_ptr<Req>> resume_;  // preempted requests, readmitted before waiting_
+  std::deque<std::unique_ptr<Req>> resume_;  // preempted requests, readmitted before waiting_ (a paused one holds a slot)
   bool kv_shared_ = false;                   // the model's slots share a KV pool
   std::vector<int> free_slots_;
   bool pc_on_ = false;                       // the prefix cache
