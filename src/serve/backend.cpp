@@ -207,6 +207,7 @@ void log_ranking(const model::RouteRecord *rec, const std::string &file) {
     return;
   }
   if (!rec) return;  // the model said why (another model's file)
+  if (!rec->damage().empty()) std::fprintf(stderr, "server: WARNING hot-expert ranking: %s; recorded anew\n", rec->damage().c_str());
   std::fprintf(stderr, "server: hot-expert ranking %s: %s; recorded while serving, saved every 60 s of decoding and at exit\n", file.c_str(),
                rec->loaded() ? "the hot set placed from it" : "none yet (the default placement this run)");
 }
