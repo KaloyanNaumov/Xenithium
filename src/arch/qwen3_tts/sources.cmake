@@ -7,7 +7,7 @@
 # (speech_hook.cpp: the prompt and the decoder's thread) and the backend (serve.cpp).
 xenithium_arch_sources(
   HOST   config.cpp arch.cpp settings.cpp prompt.cpp sampling.cpp speech_ref.cpp codec_ref.cpp
-  DEVICE model.cpp device_ops.cpp code_pick.cpp codec_ops.cpp codec.cpp
+  DEVICE model.cpp device_ops.cpp code_pick.cpp codec_ops.cpp codec_conv_bf16.cpp codec.cpp
   SERVE  step_model.cpp speech_hook.cpp serve.cpp)
 # device_ops.cpp, code_pick.cpp and codec_ops.cpp match host references bit for bit: IEEE fp32 on both sides (no
 # contraction, no reassociation), so an op's bits are its reference's. Each also turns contraction off in its source

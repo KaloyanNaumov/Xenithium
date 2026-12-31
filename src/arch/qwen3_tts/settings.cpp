@@ -11,7 +11,7 @@ namespace xenithium::arch::qwen3_tts {
 settings::Profile settings_profile(const model::ModelConfig *cfg) {
   settings::Profile p;
   p.arch = "qwen3_tts";
-  p.reads = {"XEN_CARD"};
+  p.reads = {"XEN_CARD", "XEN_CODEC_CONV"};
   p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = kMaxSlots}};
   if (cfg) {
     const int64_t positions = Config::parse(*cfg).talker.max_positions;

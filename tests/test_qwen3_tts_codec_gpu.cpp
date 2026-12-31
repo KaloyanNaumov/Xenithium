@@ -13,8 +13,12 @@
 //        same checkpoint (the fp32 sums' own drift); and the same codes in short passes and sub-chunks giving bit for
 //        bit the samples of the whole decode - left context, not tolerance.
 //   bound: ms per frame and per audio second, with the FLOPs the ops walk for one frame.
+//   bf16 (CodecOptions::conv): the bf16 conv against its double reference on the same bf16 operands (bounded, and
+//        repeating bit for bit), the rounding of its inputs; the decode's waveform against the fp32 one by signal to
+//        noise; its chunked and streamed decodes bit for bit; its bound. [TIME] lines: one sub-chunk's convs, fp32 vs bf16.
 // Skipped without the checkpoint (XEN_TEST_MODEL_QWEN3_TTS overrides the folder).
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +36,7 @@
 
 #include "xenithium/arch/qwen3_tts/arch.hpp"
 #include "xenithium/arch/qwen3_tts/codec.hpp"
+#include "xenithium/arch/qwen3_tts/codec_conv_bf16.hpp"
 #include "xenithium/arch/qwen3_tts/codec_ops.hpp"
 #include "xenithium/arch/qwen3_tts/codec_ref.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -221,6 +226,143 @@ void test_conv(sycl::queue &q) {
   std::vector<float> want(8 * c.ld_out, 0.f);
   tts::codec_conv_ref(c, w.data(), nullptr, in.data(), want.data());
   expect(equal_bits(dout.read(want.size()), want, 8, 64, c.ld_out), "conv: no bias == the reference's zeros");
+}
+
+// The bf16 conv (codec_conv_bf16.hpp) against its double reference on the same bf16 operands: every output within
+// kBf16SumShare of its magnitude (|bias| + sum |w x|), the fp32 sums' rounding; an identity weight gives the input's
+// bf16 rounding exactly (the card rounds to nearest even, as the reference); a second run repeats the bits.
+constexpr double kBf16SumShare = 1.0 / (1 << 18);
+
+[[nodiscard]] tts::CodecConv conv_shape(const ConvCase &k) {
+  return tts::CodecConv{.time = k.time,
+                        .out_channels = k.out,
+                        .in_channels = k.in,
+                        .phases = k.phases,
+                        .taps = k.taps,
+                        .tap_step = k.tap_step,
+                        .dilation = k.dilation,
+                        .taps_oldest_first = k.oldest_first,
+                        .ld_in = tts::codec_pitch(k.in),
+                        .ld_out = tts::codec_pitch(k.out)};
+}
+
+// A device block of bf16 weights, 512-byte aligned (the bf16 form's rule).
+class DevBf16 {
+ public:
+  DevBf16(sycl::queue &q, const std::vector<uint16_t> &v) : q_(q) {
+    p_ = static_cast<uint16_t *>(sycl::aligned_alloc_device(kAlign, std::max<size_t>(v.size(), 1) * sizeof(uint16_t), q_));
+    q_.memcpy(p_, v.data(), v.size() * sizeof(uint16_t)).wait();
+  }
+  ~DevBf16() { sycl::free(p_, q_); }
+  DevBf16(const DevBf16 &) = delete;
+  DevBf16 &operator=(const DevBf16 &) = delete;
+  [[nodiscard]] const uint16_t *ptr() const { return p_; }
+
+ private:
+  static constexpr size_t kAlign = 4096;
+  sycl::queue &q_;
+  uint16_t *p_ = nullptr;
+};
+
+void test_conv_bf16(sycl::queue &q) {
+  std::mt19937 rng(13);
+  const ConvCase cases[] = {
+      {.time = 40, .out = 512, .in = 256, .what = "a 1x1 projection"},
+      {.time = 32, .out = 1536, .in = 1024, .taps = 7, .what = "causal conv, kernel 7 (the first decoder conv)"},
+      {.time = 96, .out = 768, .in = 1536, .phases = 8, .taps = 2, .tap_step = 8, .oldest_first = false,
+       .what = "transposed conv, kernel 16 stride 8 (a block's)"},
+      {.time = 45, .out = 96, .in = 192, .phases = 3, .taps = 2, .tap_step = 3, .oldest_first = false,
+       .what = "transposed conv, kernel 6 stride 3 (the last block's, 96 channels)"},
+      {.time = 37, .out = 768, .in = 768, .taps = 7, .dilation = 9, .what = "causal conv, kernel 7 dilation 9 (edge and interior tiles)"},
+      {.time = 70, .out = 96, .in = 96, .taps = 7, .dilation = 3, .what = "causal conv, 96 channels (the last block's units)"},
+  };
+  int within = 0;
+  double worst_share = 0;
+  for (const ConvCase &k : cases) {
+    const tts::CodecConv c = conv_shape(k);
+    const int slices = (k.phases - 1) + (k.taps - 1) * k.tap_step + 1;
+    const std::vector<float> ckpt = randoms(static_cast<size_t>(slices) * k.in * k.out, rng, 0.2f);
+    const std::vector<uint16_t> w = tts::codec_repack_conv_bf16(ckpt, k.in, k.out, slices, false);
+    const std::vector<float> bias = randoms(tts::codec_channel_block_floats(k.out), rng, 0.5f);
+    const std::vector<float> in = randoms(static_cast<size_t>(c.input_time()) * c.ld_in, rng);
+    DevBf16 dw(q, w);
+    Dev db(q, bias.size()), din(q, in.size()), dout(q, tts::codec_block_floats(k.time, k.out));
+    db.write(bias);
+    din.write(in);
+    tts::codec_conv_bf16(q, c, dw.ptr(), db.ptr(), din.ptr(), dout.ptr()).wait();
+    const std::vector<float> got = dout.read(static_cast<size_t>(k.time) * c.ld_out);
+    std::vector<float> want(got.size(), 0.f), mag(got.size(), 0.f);
+    tts::codec_conv_bf16_ref(c, w.data(), bias.data(), in.data(), want.data(), mag.data());
+    double share = 0;
+    for (int t = 0; t < k.time; ++t)
+      for (int o = 0; o < k.out; ++o) {
+        const size_t at = static_cast<size_t>(t) * c.ld_out + o;
+        share = std::max(share, std::fabs(static_cast<double>(got[at]) - want[at]) / std::max(static_cast<double>(mag[at]), 1e-30));
+      }
+    worst_share = std::max(worst_share, share);
+    dout.poison();
+    tts::codec_conv_bf16(q, c, dw.ptr(), db.ptr(), din.ptr(), dout.ptr()).wait();
+    const bool repeats = equal_bits(dout.read(got.size()), got, k.time, k.out, c.ld_out);
+    if (share > kBf16SumShare || !repeats) std::printf("       bf16 conv %s: share %.3g, repeats %d\n", k.what, share, repeats ? 1 : 0);
+    share <= kBf16SumShare && repeats ? ++within : ++g_fail;
+  }
+  char worst[32];
+  std::snprintf(worst, sizeof worst, "%.2g", worst_share);
+  expect(within == static_cast<int>(std::size(cases)),
+         "conv bf16: " + std::to_string(std::size(cases)) + " shapes within 2^-18 of the magnitude of the double sums of the same bf16 operands, " +
+             "and bit for bit run to run (worst " + worst + ")");
+  {  // identity: out[t][o] = bf16(in[t][o]), so the card's rounding is the reference's nearest-even
+    constexpr int kCh = 64, kTime = 24;
+    const tts::CodecConv c = conv_shape({.time = kTime, .out = kCh, .in = kCh});
+    std::vector<float> eye(static_cast<size_t>(kCh) * kCh, 0.f);
+    for (int i = 0; i < kCh; ++i) eye[static_cast<size_t>(i) * kCh + i] = 1.f;
+    std::vector<float> in = randoms(static_cast<size_t>(kTime) * c.ld_in, rng);
+    in[0] = std::bit_cast<float>(0x3f808000u);  // exactly halfway between two bf16 values: the even one is 0x3f80
+    in[1] = std::bit_cast<float>(0x3f818000u);  // halfway again: the even one is 0x3f82
+    DevBf16 dw(q, tts::codec_repack_conv_bf16(eye, kCh, kCh, 1, false));
+    Dev din(q, in.size()), dout(q, tts::codec_block_floats(kTime, kCh));
+    din.write(in);
+    tts::codec_conv_bf16(q, c, dw.ptr(), nullptr, din.ptr(), dout.ptr()).wait();
+    const std::vector<float> got = dout.read(static_cast<size_t>(kTime) * c.ld_out);
+    std::vector<float> want(got.size(), 0.f);
+    for (int t = 0; t < kTime; ++t)
+      for (int o = 0; o < kCh; ++o) {
+        const size_t at = static_cast<size_t>(t) * c.ld_out + o;
+        want[at] = tts::codec_bf16_value(tts::codec_bf16_bits(in[at]));
+      }
+    expect(equal_bits(got, want, kTime, kCh, c.ld_out), "conv bf16: an identity weight gives the input rounded to bf16, ties to even");
+  }
+}
+
+// One sub-chunk's dilated convs, fp32 tiled vs bf16 (best of five, ms): prints only, the forms' price beside the gate.
+void time_conv_bf16(sycl::queue &q) {
+  std::mt19937 rng(14);
+  struct Shape {
+    int time, ch;
+  };
+  for (const Shape s : {Shape{64 * 32, 768}, Shape{64 * 160, 384}, Shape{64 * 640, 192}, Shape{64 * 1920, 96}, Shape{16 * 160, 384}}) {
+    const tts::CodecConv c = conv_shape({.time = s.time, .out = s.ch, .in = s.ch, .taps = 7, .dilation = 3});
+    const std::vector<float> ckpt = randoms(static_cast<size_t>(7) * s.ch * s.ch, rng, 0.2f);
+    const std::vector<float> wf = tts::codec_repack_conv(ckpt, s.ch, s.ch, 7, false);
+    DevBf16 dwb(q, tts::codec_repack_conv_bf16(ckpt, s.ch, s.ch, 7, false));
+    Dev dw(q, wf.size()), din(q, static_cast<size_t>(s.time) * c.ld_in), dout(q, tts::codec_block_floats(s.time, s.ch));
+    dw.write(wf);
+    din.write(randoms(static_cast<size_t>(s.time) * c.ld_in, rng));
+    const auto best = [&](auto run) {
+      double ms = 1e30;
+      for (int r = 0; r < 6; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        run().wait();
+        if (r) ms = std::min(ms, 1e3 * seconds_since(t0));
+      }
+      return ms;
+    };
+    const double f32 = best([&] { return tts::codec_conv(q, c, dw.ptr(), nullptr, din.ptr(), dout.ptr()); });
+    const double b16 = best([&] { return tts::codec_conv_bf16(q, c, dwb.ptr(), nullptr, din.ptr(), dout.ptr()); });
+    const double gflop = 2.0 * 7 * s.ch * s.ch * s.time / 1e9;
+    std::printf("[TIME] k7 conv %6d x %4d: fp32 %.3f ms (%.1f TFLOP/s), bf16 %.3f ms (%.1f TFLOP/s)\n", s.time, s.ch, f32, gflop / f32, b16,
+                gflop / b16);
+  }
 }
 
 void test_elementwise(sycl::queue &q) {
@@ -442,6 +584,10 @@ void check_stages(const Golden &gold, const std::vector<StageRow> &got, const ch
   }
 }
 
+void print_bound(tts::CodecDecoder &codec, const tts::CodecDecoderConfig &c, const char *numerics);
+void test_runtime_bf16(xenithium::Fabric &fab, const tts::Config &cfg, const Golden &gold, const std::vector<float> &gold_wav,
+                       const std::vector<int32_t> &long_codes, const std::vector<float> &long_wav);
+
 void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &gold) {
   const tts::Config cfg = tts::Config::parse(xenithium::model::ModelConfig::load(dir));
   const tts::CodecDecoderConfig &c = cfg.codec_decoder;
@@ -572,9 +718,16 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
   std::printf("card: samples hash %016llx (the golden's %d frames), %016llx (%d random frames); %.2f MiB of tails a stream\n",
               static_cast<unsigned long long>(samples_hash(wav)), gold.frames, static_cast<unsigned long long>(samples_hash(whole)), long_frames,
               static_cast<double>(codec.stream_state_bytes()) / (1 << 20));
+  print_bound(codec, c, "fp32");
+  test_runtime_bf16(fab, cfg, gold, wav, long_codes, whole);
+}
 
-  // The bound, three ways: one pass (the pure per-frame cost), passes of 300, and streams in runs of fixed lengths and
-  // in the server's growing runs (each run pays its launches and tail copies). The FLOPs are the ops' own walk.
+// The bound, three ways: one pass (the pure per-frame cost), passes of 300, and streams in runs of fixed lengths and
+// in the server's growing runs (each run pays its launches and tail copies). The FLOPs are the ops' own walk.
+void print_bound(tts::CodecDecoder &codec, const tts::CodecDecoderConfig &c, const char *numerics) {
+  const auto codes_of = [&](const std::vector<int32_t> &all, int from, int count) {
+    return std::span<const int32_t>(all).subspan(static_cast<size_t>(from) * c.quantizers, static_cast<size_t>(count) * c.quantizers);
+  };
   std::mt19937 rng(4);
   constexpr int kFrames = 400;
   std::vector<int32_t> codes(static_cast<size_t>(kFrames) * c.quantizers);
@@ -589,9 +742,9 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
     const std::vector<float> timed = codec.decode(codes, kFrames, chunk, 0);
     const double ms = seconds_since(t1) * 1e3;
     const double audio_s = static_cast<double>(kFrames) * c.samples_per_frame / c.sample_rate;
-    std::printf("codec bound, %d frames in passes of %d: %.2f ms per frame, %.1f ms per audio second (%.1fx real time), %.2f GFLOP a frame -> "
-                "%.2f TFLOP/s\n",
-                kFrames, chunk, ms / kFrames, ms / audio_s, audio_s * 1e3 / ms, flops * 1e-9, flops / (ms / kFrames * 1e-3) / 1e12);
+    std::printf("codec bound (%s), %d frames in passes of %d: %.2f ms per frame, %.1f ms per audio second (%.1fx real time), %.2f GFLOP a "
+                "frame -> %.2f TFLOP/s\n",
+                numerics, kFrames, chunk, ms / kFrames, ms / audio_s, audio_s * 1e3 / ms, flops * 1e-9, flops / (ms / kFrames * 1e-3) / 1e12);
     expect(timed.size() == static_cast<size_t>(kFrames) * c.samples_per_frame, "bound: " + std::to_string(kFrames) + " frames decoded in passes of " + std::to_string(chunk));
   }
   constexpr int kGrowingRuns = 0;  // the server's runs: kStreamFirstRun doubling to kStreamLastRun
@@ -609,10 +762,61 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
     const double ms = seconds_since(t1) * 1e3;
     const std::string runs =
         fixed ? std::to_string(fixed) : std::to_string(kStreamFirstRun) + " doubling to " + std::to_string(kStreamLastRun);
-    std::printf("codec streamed, %d frames in runs of %s: %.2f ms per frame, longest run %.1f ms\n", kFrames, runs.c_str(), ms / kFrames,
-                longest_run_ms);
+    std::printf("codec streamed (%s), %d frames in runs of %s: %.2f ms per frame, longest run %.1f ms\n", numerics, kFrames, runs.c_str(),
+                ms / kFrames, longest_run_ms);
     expect(samples == static_cast<size_t>(kFrames) * c.samples_per_frame, "bound: " + std::to_string(kFrames) + " frames streamed in runs of " + runs);
   }
+}
+
+// Signal to noise of `got` against `want`, in dB (the waveform's energy over the gap's).
+[[nodiscard]] double snr_db(const std::vector<float> &want, const std::vector<float> &got) {
+  double signal = 0, noise = 0;
+  for (size_t i = 0; i < want.size() && i < got.size(); ++i) {
+    signal += static_cast<double>(want[i]) * want[i];
+    noise += (static_cast<double>(want[i]) - got[i]) * (static_cast<double>(want[i]) - got[i]);
+  }
+  return 10.0 * std::log10(signal / std::max(noise, 1e-30));
+}
+
+// The bf16 convolutional blocks (CodecOptions::conv): the same codes against the fp32 decode, bounded by signal to noise
+// (a numerics change, so the speech recognition round trip of served speech is its listening gate; this one catches a
+// broken kernel or layout, which gives noise near 0 dB). Chunked and streamed decodes equal the whole one bit for bit,
+// as in fp32: the bf16 op's rows are independent of their tile.
+constexpr double kBf16MinSnrDb = 30.0;
+
+void test_runtime_bf16(xenithium::Fabric &fab, const tts::Config &cfg, const Golden &gold, const std::vector<float> &gold_wav,
+                       const std::vector<int32_t> &long_codes, const std::vector<float> &long_wav) {
+  const tts::CodecDecoderConfig &c = cfg.codec_decoder;
+  const tts::CodecOptions opt{.chunk_frames = 800, .sub_chunk_frames = 96, .threads = 8, .max_positions = 8000, .conv = tts::CodecConvNumerics::bf16};
+  tts::CodecDecoder codec(fab, fab.compute(0), cfg.codec_dir, c, opt);
+  const int long_frames = static_cast<int>(long_codes.size() / c.quantizers);
+  const std::vector<float> wav = codec.decode(gold.codes, gold.frames, gold.frames, gold.frames);
+  const std::vector<float> whole = codec.decode(long_codes, long_frames, long_frames);
+  double gap = 0;
+  for (size_t i = 0; i < wav.size() && i < gold_wav.size(); ++i) gap = std::max(gap, static_cast<double>(std::fabs(wav[i] - gold_wav[i])));
+  const double gold_snr = snr_db(gold_wav, wav), long_snr = snr_db(long_wav, whole);
+  std::printf("       bf16 vs fp32: the golden's %d frames %.1f dB (largest gap %.0f 16-bit steps), %d random frames %.1f dB\n", gold.frames,
+              gold_snr, gap / (2.0 / 65536.0), long_frames, long_snr);
+  expect(wav.size() == gold_wav.size() && gold_snr >= kBf16MinSnrDb && long_snr >= kBf16MinSnrDb,
+         "bf16: the golden's and the random frames' waveforms within " + std::to_string(static_cast<int>(kBf16MinSnrDb)) +
+             " dB of the fp32 decode's (" + std::to_string(gold_snr) + ", " + std::to_string(long_snr) + ")");
+  const std::vector<float> cut = codec.decode(long_codes, long_frames, 96, 40);
+  std::vector<float> streamed;
+  {
+    tts::CodecStream s = codec.open_stream();
+    for (int run = kStreamFirstRun; s.frames() < long_frames; run = std::min(2 * run, kStreamLastRun)) {
+      const int count = std::min(run, long_frames - s.frames());
+      const auto part = codec.decode_next(
+          s, std::span<const int32_t>(long_codes).subspan(static_cast<size_t>(s.frames()) * c.quantizers, static_cast<size_t>(count) * c.quantizers),
+          count);
+      streamed.insert(streamed.end(), part.begin(), part.end());
+    }
+  }
+  expect(cut == whole && streamed == whole, "bf16: " + std::to_string(long_frames) +
+                                                " frames in passes of 96 and streamed in the server's runs == the whole decode, bit for bit");
+  std::printf("bf16: samples hash %016llx (the golden's %d frames), %016llx (%d random frames)\n", static_cast<unsigned long long>(samples_hash(wav)),
+              gold.frames, static_cast<unsigned long long>(samples_hash(whole)), long_frames);
+  print_bound(codec, c, "bf16");
 }
 
 }  // namespace
@@ -625,6 +829,8 @@ int main() {
     const auto loader = xenithium::l0::Loader::open();
     xenithium::Fabric fab(loader, std::vector<size_t>{0});
     test_conv(fab.compute(0));
+    test_conv_bf16(fab.compute(0));
+    time_conv_bf16(fab.compute(0));
     test_elementwise(fab.compute(0));
     test_quantizer_and_attention(fab.compute(0));
     if (!fs::exists(dir + "/config.json")) {

@@ -37,11 +37,17 @@
 
 namespace xenithium::arch::qwen3_tts {
 
+// The convolutional blocks' convs (decoder.0 and every block's transposed conv and residual units): fp32 as the
+// checkpoint, or bf16 operands with fp32 sums on the XMX engine (codec_conv_bf16.hpp), about a third of the time and
+// half the weight bytes, a numerics change. The latent-rate part and the last conv to one channel stay fp32.
+enum class CodecConvNumerics { fp32, bf16 };
+
 struct CodecOptions {
   int chunk_frames = 300;       // frames a decode passes through the latent-rate part at once (the reference's 300)
   int sub_chunk_frames = 64;    // frames a pass gives to the convolutional blocks at once
   int threads = 16;             // host threads reading the checkpoint
   int max_positions = 8000;     // the rope table's length: the frames one utterance may span
+  CodecConvNumerics conv = CodecConvNumerics::fp32;
 };
 
 class CodecDecoder;

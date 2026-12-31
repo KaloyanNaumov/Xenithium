@@ -36,6 +36,11 @@ constexpr bool kQueueProfiling = false;
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// XEN_CODEC_CONV (the catalog takes only its two values) as the decoder's option.
+[[nodiscard]] CodecOptions codec_options(const serve::Options &o) {
+  return CodecOptions{.threads = o.threads, .conv = o.codec_conv == "bf16" ? CodecConvNumerics::bf16 : CodecConvNumerics::fp32};
+}
+
 class SpeechBackend final : public serve::Backend {
  public:
   SpeechBackend(const serve::Options &o, const model::ModelConfig &cfg)
@@ -49,9 +54,9 @@ class SpeechBackend final : public serve::Backend {
     adapter_ = std::make_unique<SpeechStepModel>(*model_);
     const double model_s = seconds_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
-    codec_ = std::make_unique<CodecDecoder>(fab_, codec_queue_, config_.codec_dir, config_.codec_decoder, CodecOptions{.threads = o.threads});
-    std::fprintf(stderr, "server: qwen3_tts loaded in %.1fs (talker + code predictor %.1fs, codec decoder %.1fs), card %zu, slots=%d, ctx=%lld\n",
-                 seconds_since(t0), model_s, seconds_since(t1), ranks_.front(), model_->options().slots,
+    codec_ = std::make_unique<CodecDecoder>(fab_, codec_queue_, config_.codec_dir, config_.codec_decoder, codec_options(o));
+    std::fprintf(stderr, "server: qwen3_tts loaded in %.1fs (talker + code predictor %.1fs, codec decoder %.1fs, %s convs), card %zu, slots=%d, ctx=%lld\n",
+                 seconds_since(t0), model_s, seconds_since(t1), o.codec_conv.c_str(), ranks_.front(), model_->options().slots,
                  static_cast<long long>(model_->options().context));
   }
 

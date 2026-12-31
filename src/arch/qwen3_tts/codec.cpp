@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/arch/qwen3_tts/codec_conv_bf16.hpp"
 #include "xenithium/arch/qwen3_tts/codec_ops.hpp"
 #include "xenithium/model/checkpoint.hpp"
 
@@ -56,13 +57,20 @@ struct CodecDecoder::Impl {
   struct Snake {  // e^alpha and 1 / (e^beta + 1e-9), one element per channel
     const float *exp_alpha, *inv_exp_beta;
   };
+  // A convolutional block's conv weight: one of the two layouts, by CodecOptions::conv.
+  struct DeepConv {
+    const float *fp32 = nullptr;     // codec_repack_conv's layout
+    const uint16_t *bf16 = nullptr;  // codec_repack_conv_bf16's layout
+  };
   struct Unit {
     Snake act1, act2;
-    const float *conv1, *conv1_bias, *conv2, *conv2_bias;
+    DeepConv conv1, conv2;
+    const float *conv1_bias, *conv2_bias;
   };
   struct Block {
     Snake snake;  // before the transposed conv, on the block's input channels
-    const float *conv_t, *conv_t_bias;
+    DeepConv conv_t;
+    const float *conv_t_bias;
     Unit units[kResidualDilations.size()];
   };
   const float *book_first = nullptr, *book_rest = nullptr;  // the codebook groups' entries, one after another
@@ -71,7 +79,8 @@ struct CodecDecoder::Impl {
   std::vector<TrLayer> tr_layers;
   std::vector<UpStage> ups;
   std::vector<Block> blocks;
-  const float *dec0 = nullptr, *dec0_bias = nullptr;
+  DeepConv dec0;
+  const float *dec0_bias = nullptr;
   Snake final_snake;
   const float *last_conv = nullptr, *last_conv_bias = nullptr;
   float *rope = nullptr;  // [positions][2][head_dim / 2]
@@ -235,6 +244,18 @@ struct CodecDecoder::Impl {
   [[nodiscard]] float *conv_weight(const std::string &name, int in_ch, int out_ch, int kernel, bool transposed) {
     return upload(codec_repack_conv(tensor(name), in_ch, out_ch, kernel, transposed));
   }
+  // A convolutional block's conv, in the layout CodecOptions::conv runs (only that one is kept on the card).
+  [[nodiscard]] DeepConv deep_conv_weight(const std::string &name, int in_ch, int out_ch, int kernel, bool transposed) {
+    if (opt.conv == CodecConvNumerics::bf16) return DeepConv{.bf16 = upload(codec_repack_conv_bf16(tensor(name), in_ch, out_ch, kernel, transposed))};
+    return DeepConv{.fp32 = conv_weight(name, in_ch, out_ch, kernel, transposed)};
+  }
+  // A convolutional block's conv over shape `s`, in its weight's form.
+  void deep_conv(const CodecConv &s, const DeepConv &w, const float *bias, const float *in, float *out) {
+    if (w.bf16)
+      codec_conv_bf16(q, s, w.bf16, bias, in, out);
+    else
+      codec_conv(q, s, w.fp32, bias, in, out);
+  }
   [[nodiscard]] float *table(const std::string &name) { return upload(channel_table(tensor(name))); }
   // SnakeBeta's two per-channel constants, in the ops' pitch-wide form.
   [[nodiscard]] Snake snake_params(std::span<const float> alpha, std::span<const float> beta) {
@@ -306,22 +327,22 @@ struct CodecDecoder::Impl {
                      .pw2 = upload(std::move(pw2)),
                      .pw2_bias = upload(channel_table(pw2_bias))});
     }
-    dec0 = conv_weight("decoder.decoder.0.conv.weight", c.latent_dim, c.decoder_dim, kWaveConvKernel, false);
+    dec0 = deep_conv_weight("decoder.decoder.0.conv.weight", c.latent_dim, c.decoder_dim, kWaveConvKernel, false);
     dec0_bias = table("decoder.decoder.0.conv.bias");
     for (size_t b = 0; b < c.upsample_rates.size(); ++b) {
       const std::string B = "decoder.decoder." + std::to_string(b + 1) + ".block.";
       const int in_ch = c.decoder_dim >> b, out_ch = c.block_out(static_cast<int>(b)), stride = c.upsample_rates[b];
       Block blk;
       blk.snake = snake_params(tensor(B + "0.alpha"), tensor(B + "0.beta"));
-      blk.conv_t = conv_weight(B + "1.conv.weight", in_ch, out_ch, kBlockKernelPerStride * stride, true);
+      blk.conv_t = deep_conv_weight(B + "1.conv.weight", in_ch, out_ch, kBlockKernelPerStride * stride, true);
       blk.conv_t_bias = table(B + "1.conv.bias");
       for (size_t u = 0; u < kResidualDilations.size(); ++u) {
         const std::string R = B + std::to_string(u + 2) + ".";
         blk.units[u] = Unit{.act1 = snake_params(tensor(R + "act1.alpha"), tensor(R + "act1.beta")),
                             .act2 = snake_params(tensor(R + "act2.alpha"), tensor(R + "act2.beta")),
-                            .conv1 = conv_weight(R + "conv1.conv.weight", out_ch, out_ch, kWaveConvKernel, false),
+                            .conv1 = deep_conv_weight(R + "conv1.conv.weight", out_ch, out_ch, kWaveConvKernel, false),
+                            .conv2 = deep_conv_weight(R + "conv2.conv.weight", out_ch, out_ch, 1, false),
                             .conv1_bias = table(R + "conv1.conv.bias"),
-                            .conv2 = conv_weight(R + "conv2.conv.weight", out_ch, out_ch, 1, false),
                             .conv2_bias = table(R + "conv2.conv.bias")};
       }
       blocks.push_back(blk);
@@ -492,18 +513,18 @@ struct CodecDecoder::Impl {
     codec_snake(q, in_time, prev_ch, prev, blk.snake.exp_alpha, blk.snake.inv_exp_beta, ld_in, pin);
     const int taps = taps_of(kBlockKernelPerStride * stride, stride);
     with_tail(state, conv_t_tails[st - 1], pin, before, in_time, [&](int h) {
-      codec_conv(q, shape((h + in_time) * stride, prev_ch, ch, stride, taps, stride, 1, 0, 0, false), blk.conv_t, blk.conv_t_bias,
-                 rows_back(pin, h, ld_in), rows_back(a, h * stride, ld_out));
+      deep_conv(shape((h + in_time) * stride, prev_ch, ch, stride, taps, stride, 1, 0, 0, false), blk.conv_t, blk.conv_t_bias,
+                rows_back(pin, h, ld_in), rows_back(a, h * stride, ld_out));
     });
     for (size_t u = 0; u < kResidualDilations.size(); ++u) {
       const Unit &unit = blk.units[u];
       codec_snake(q, time, ch, a, unit.act1.exp_alpha, unit.act1.inv_exp_beta, ld_out, b);
       with_tail(state, unit_tails[st - 1][u], b, before, time, [&](int h) {
-        codec_conv(q, shape(h + time, ch, ch, 1, kWaveConvKernel, 1, kResidualDilations[u]), unit.conv1, unit.conv1_bias, rows_back(b, h, ld_out),
-                   rows_back(cc, h, ld_out));
+        deep_conv(shape(h + time, ch, ch, 1, kWaveConvKernel, 1, kResidualDilations[u]), unit.conv1, unit.conv1_bias, rows_back(b, h, ld_out),
+                  rows_back(cc, h, ld_out));
       });
       codec_snake(q, time, ch, cc, unit.act2.exp_alpha, unit.act2.inv_exp_beta, ld_out, b);
-      codec_conv(q, shape(time, ch, ch), unit.conv2, unit.conv2_bias, b, cc);
+      deep_conv(shape(time, ch, ch), unit.conv2, unit.conv2_bias, b, cc);
       codec_add(q, time, ch, a, cc, nullptr, ld_out, a);
     }
     report_if("decoder" + std::to_string(st), ch, time, a);
@@ -516,8 +537,8 @@ struct CodecDecoder::Impl {
     float *lat = up_rows(up_blocks.back()[0], c.latent_dim) + static_cast<size_t>(g) * deep_rates.front() * ld_lat;  // the sub-chunk's
     float *a0 = deep_rows(deep_blocks[0][0], ch0);
     with_tail(state, dec0_tail, lat, before, time0, [&](int h) {
-      codec_conv(q, shape(h + time0, c.latent_dim, ch0, 1, kWaveConvKernel), dec0, dec0_bias, rows_back(lat, h, ld_lat),
-                 rows_back(a0, h, codec_pitch(ch0)));
+      deep_conv(shape(h + time0, c.latent_dim, ch0, 1, kWaveConvKernel), dec0, dec0_bias, rows_back(lat, h, ld_lat),
+                rows_back(a0, h, codec_pitch(ch0)));
     });
     report_if("decoder0", ch0, time0, a0);
     for (size_t st = 1; st < deep_rates.size(); ++st)
