@@ -23,4 +23,17 @@ struct KvPageBuf {
 // For each buffer: pages src[i] -> dst[i], i < n (src / dst device ints). Submits only (one launch per buffer).
 sycl::event kv_copy_pages(sycl::queue &q, const std::vector<KvPageBuf> &bufs, const int32_t *src, const int32_t *dst, int n);
 
+// Disk checkpoints: gather/scatter logical pages into/from a dense host image.
+// Each buffer's page has `page_bytes` bytes at `base`; the dense image has one block of `page_stride` bytes per page,
+// with this buffer's bytes at `offset` inside each page block. page_ids (device ints [n]) gives the physical pages.
+struct KvPackBuf {
+  void *base = nullptr;
+  size_t page_bytes = 0;
+  size_t offset = 0;
+};
+sycl::event kv_pack_pages(sycl::queue &q, const std::vector<KvPackBuf> &bufs, const int32_t *page_ids, int n,
+                          uint8_t *dense, size_t page_stride);
+sycl::event kv_unpack_pages(sycl::queue &q, const std::vector<KvPackBuf> &bufs, const int32_t *page_ids, int n,
+                            const uint8_t *dense, size_t page_stride);
+
 }  // namespace xenithium::kernels

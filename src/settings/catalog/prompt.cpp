@@ -139,14 +139,14 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFIX_CACHE_DISK", .flag = "--prefix-cache-disk", .label = "Prefix cache disk directory", .group = Group::prompt, .kind = Kind::path,
      .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::prefix_cache_disk>(), .value_hint = "DIR",
      .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused, .path = PathRole::directory,
-     .brief = "Directory for the prefix cache's second tier on disk (nemochonk): checkpoints survive a server restart. Empty = off.\n"
+     .brief = "Directory for the prefix cache's second tier on disk (nemochonk, qwen38): checkpoints survive a server restart. Empty = off.\n"
          "\n"
          "Gives: a repeated prompt or conversation can resume after a restart without reading its prefix again.\n"
          "Takes: - disk space, capped by `XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so "
          "protect it from other users.\n"
          "Note: one server owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the "
          "engine is idle and expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, a finished response's frontier is written too.",
-     .docs = "Directory for the prefix cache's second tier on disk (nemochonk): checkpoints survive a server restart. Empty = off.<br><br>Gives: a "
+     .docs = "Directory for the prefix cache's second tier on disk (nemochonk, qwen38): checkpoints survive a server restart. Empty = off.<br><br>Gives: a "
         "repeated prompt or conversation can resume after a restart without reading its prefix again.<br>Takes: - disk space, capped by "
         "`XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so protect it from other users.<br>Note: one server "
         "owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the engine is idle and "

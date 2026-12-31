@@ -66,10 +66,24 @@ int main() {
     expect(cache.read(*cache.find({10, 11, 12, 13, 5}), got) && got == payload, "reopen: payload reads back");
   }
   {
+    // A checkpoint with a guard token only matches the prompt whose token at pos equals it, in the same tier.
+    const fs::path guard_dir = dir / "guard";
+    PrefixDiskCache cache;
+    cache.open(guard_dir.string(), 1ull << 20, 0, "k");
+    std::vector<uint8_t> p(8, 3);
+    expect(cache.write(2, {1, 2}, p.data(), p.size(), true, 3, 1), "guard: write with guard and tier");
+    expect(cache.find({1, 2, 3}, true, 1) != nullptr, "guard: matching tier and next token");
+    expect(cache.find({1, 2, 9}, false, 1) == nullptr, "guard: mismatching next token is refused");
+    expect(cache.find({1, 2, 3}, true, 0) == nullptr, "guard: another tier is refused");
+    expect(cache.find({1, 2, 3}, false, 1) != nullptr, "guard: non-strict find still checks the guard token");
+    std::vector<uint8_t> got;
+    expect(cache.read(*cache.find({1, 2, 3}, true, 1), got) && got == p, "guard: payload reads back");
+  }
+  {
     // A tiny cap keeps one of two checkpoints; the most recently written survives.
     const fs::path cap_dir = dir / "cap";
     PrefixDiskCache cache;
-    cache.open(cap_dir.string(), 150, 0, "k");
+    cache.open(cap_dir.string(), 160, 0, "k");
     std::vector<uint8_t> p(80, 7);
     expect(cache.write(1, {1}, p.data(), p.size()), "cap: first checkpoint fits");
     std::this_thread::sleep_for(std::chrono::milliseconds(5));

@@ -2197,13 +2197,21 @@ void BatchEngine::pc_park(Req &r, Finish f) {
       const uint64_t tag = ++snap_tag_;
       c.snaps.push_back({c.live, id, true, tag});
       ++pc_count_;
-      DiskJob j;
-      j.slot = r.slot;
-      j.snap = id;
-      j.pos = c.live;
-      j.tag = tag;
-      j.tokens.assign(c.hist.begin(), c.hist.begin() + static_cast<std::ptrdiff_t>(c.live));
-      disk_jobs_.push_back(std::move(j));
+      const bool strict = m_.prefix_strict();
+      if (!strict || static_cast<size_t>(c.live) < c.hist.size()) {
+        DiskJob j;
+        j.slot = r.slot;
+        j.snap = id;
+        j.pos = c.live;
+        j.tag = tag;
+        j.tier = r.tier;
+        j.tokens.assign(c.hist.begin(), c.hist.begin() + static_cast<std::ptrdiff_t>(c.live));
+        if (strict) {
+          j.has_guard = true;
+          j.guard = c.hist[static_cast<size_t>(c.live)];
+        }
+        disk_jobs_.push_back(std::move(j));
+      }
       while (c.snaps.size() > 8) {
         const size_t k = pc_victim(c);
         m_.snap_free(c.snaps[k].id);
@@ -2360,14 +2368,25 @@ void BatchEngine::pc_snapshot(const Req &r, int64_t pos, bool mark, bool inside)
   c.snaps.push_back({pos, id, mark, tag});
   ++pc_count_;
   if (disk_on_ && mark && pos > 0 && pos <= static_cast<int64_t>(r.prompt.size())) {
-    DiskJob j;
-    j.slot = slot;
-    j.snap = id;
-    j.pos = pos;
-    j.tag = tag;
-    j.tokens.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(pos));
-    if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: queued %lld tokens from slot %d\n", static_cast<long long>(pos), slot);
-    disk_jobs_.push_back(std::move(j));
+    // A strict model's drafter state at pos depends on the token at pos. At a cut inside the prompt that token is
+    // known; at the prompt's end it would be the first generated token, which no snapshot captured.
+    const bool strict = m_.prefix_strict();
+    const bool guard_ok = !strict || pos < static_cast<int64_t>(r.prompt.size());
+    if (guard_ok) {
+      DiskJob j;
+      j.slot = slot;
+      j.snap = id;
+      j.pos = pos;
+      j.tag = tag;
+      j.tier = r.tier;
+      j.tokens.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(pos));
+      if (strict) {
+        j.has_guard = true;
+        j.guard = r.prompt[static_cast<size_t>(pos)];
+      }
+      if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: queued %lld tokens from slot %d\n", static_cast<long long>(pos), slot);
+      disk_jobs_.push_back(std::move(j));
+    }
   }
   while (c.snaps.size() > kSlotSnaps) {
     const size_t k = pc_victim(c);
@@ -2403,7 +2422,7 @@ bool BatchEngine::disk_idle_work() {
     if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: export failed for %lld tokens\n", static_cast<long long>(job.pos));
     return true;
   }
-  const bool wrote = disk_->write(job.pos, job.tokens, payload.data(), payload.size());
+  const bool wrote = disk_->write(job.pos, job.tokens, payload.data(), payload.size(), job.has_guard, job.guard, job.tier);
   if (util::env_flag("XEN_PF_LOG"))
     std::fprintf(stderr, "engine: prefix disk cache: %s %lld tokens (%zu bytes)\n", wrote ? "wrote" : "could not write", static_cast<long long>(job.pos), bytes);
   return true;
@@ -2600,14 +2619,14 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     }
     return pick;
   };
-  // Optional disk tier: a matching disk checkpoint competes with the RAM candidates by prefix length. Only
-  // non-shared KV models (nemochonk) export whole slot KV pages; shared-page models keep the RAM tier alone.
+  // Optional disk tier: a matching disk checkpoint competes with the RAM candidates by prefix length. Models with a
+  // shared KV pool (qwen38) restore their pages through the same reservation/eviction path below.
   const PrefixDiskCache::Entry *disk_e = nullptr;
   std::vector<uint8_t> disk_payload;
-  if (use_cache && disk_on_ && pc_on_ && !kv_shared_ && !m_.prefix_strict() && tiers_ == 1) {
-    if (const PrefixDiskCache::Entry *e = disk_->find(T)) {
+  if (use_cache && disk_on_ && pc_on_) {
+    if (const PrefixDiskCache::Entry *e = disk_->find(T, m_.prefix_strict(), tier)) {
       const int64_t al = pc_tail_rows(), chunk = std::max(1, m_.prefill_chunk());
-      const bool ok = e->pos >= cfg_.prefix_min_tokens && e->pos < TN &&
+      const bool ok = e->pos >= cfg_.prefix_min_tokens && e->pos < TN && e->pos % std::max(1, m_.snap_align()) == 0 &&
                       (TN - e->pos >= al || (m_.prefill_min_rows() <= 0 && e->pos == (TN - 1) / chunk * chunk));
       if (ok && e->pos > best.R) {
         if (disk_->read(*e, disk_payload)) disk_e = e;
@@ -2623,7 +2642,14 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
       pc_evict(d);
       m_.begin(d);
       if (tiers_ > 1) m_.set_rope_tier(d, tier);
-      if (m_.snap_disk_import(d, disk_e->pos, disk_payload.data(), disk_payload.size())) {
+      bool pages_ok = true;
+      if (kv_shared_) {
+        lend_pressure(d, need, d, -1);
+        while (!m_.kv_reserve(d, need)) {
+          if (!pc_evict_lru(d, -1)) { pages_ok = false; break; }
+        }
+      }
+      if (pages_ok && m_.snap_disk_import(d, disk_e->pos, disk_payload.data(), disk_payload.size())) {
         dc.tier = tier;
         dc.tick = ++pc_tick_;
         dc.hist.clear();

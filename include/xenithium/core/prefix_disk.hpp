@@ -16,6 +16,9 @@ class PrefixDiskCache {
     int64_t pos = 0;
     std::vector<int32_t> tokens;
     uint64_t bytes = 0;
+    bool has_guard = false;
+    int32_t guard = 0;
+    int tier = 0;
   };
 
   PrefixDiskCache() = default;
@@ -33,11 +36,14 @@ class PrefixDiskCache {
   [[nodiscard]] bool fits(uint64_t payload_bytes, uint64_t token_count) const;
 
   // Longest checkpoint whose token history is a complete prefix of PROMPT (PROMPT must have a token after it).
-  [[nodiscard]] const Entry *find(const std::vector<int32_t> &prompt) const;
+  // A checkpoint with a guard token only matches when PROMPT's next token equals it; require_guard refuses legacy
+  // checkpoints without one (models whose drafter state depends on that token).
+  [[nodiscard]] const Entry *find(const std::vector<int32_t> &prompt, bool require_guard = false, int tier = 0) const;
   // Reads and verifies a checkpoint payload.
   [[nodiscard]] bool read(const Entry &e, std::vector<uint8_t> &payload) const;
   // Writes an atomically replaced checkpoint. False when it cannot fit or the write fails.
-  bool write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes);
+  bool write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes,
+             bool has_guard = false, int32_t guard = 0, int tier = 0);
   void touch(const Entry &e) const;
   // Removes entries past the age limit and then the least recently used until the byte cap holds.
   void maintain();

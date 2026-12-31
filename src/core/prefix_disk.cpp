@@ -19,11 +19,12 @@ namespace xenithium::core {
 namespace {
 
 constexpr char kMagic[8] = {'X', 'E', 'N', 'P', 'C', 'D', '0', '1'};
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion1 = 1;
+constexpr uint32_t kVersion = 2;
 constexpr char kPrefix[] = "ckpt-";
 constexpr char kSuffix[] = ".bin";
 
-struct Header {
+struct HeaderV1 {
   char magic[8];
   uint32_t version;
   uint32_t key_len;
@@ -32,8 +33,25 @@ struct Header {
   uint64_t payload_len;
   uint64_t checksum;
 };
+static_assert(sizeof(HeaderV1) == 48, "prefix disk v1 header layout");
 
-static_assert(sizeof(Header) == 48, "prefix disk header layout");
+struct Header {
+  HeaderV1 h;
+  uint32_t flags = 0;  // bit 0: guard present
+  int32_t guard = 0;
+  uint32_t tier = 0;   // YaRN tier the snapshot belongs to (0 for single-tier models and v1 files)
+  uint32_t pad = 0;
+};
+static_assert(sizeof(Header) == 64, "prefix disk v2 header layout");
+struct HeaderExtra {
+  uint32_t flags = 0;
+  int32_t guard = 0;
+  uint32_t tier = 0;
+  uint32_t pad = 0;
+};
+static_assert(sizeof(HeaderExtra) == 16, "prefix disk v2 header extra layout");
+
+constexpr uint32_t kFlagGuard = 1;
 
 uint64_t checksum_of(const uint8_t *p, size_t n) {
   uint64_t h = 1469598103934665603ull;
@@ -66,13 +84,25 @@ std::string checkpoint_name(const std::string &key, int64_t pos, const std::vect
 bool read_meta(const std::filesystem::path &p, Header &h, std::string &key, std::vector<int32_t> &tokens) {
   std::ifstream f(p, std::ios::binary);
   if (!f) return false;
-  if (!f.read(reinterpret_cast<char *>(&h), sizeof h)) return false;
-  if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kVersion) return false;
-  if (h.key_len == 0 || h.key_len > 4096 || h.token_count != static_cast<uint64_t>(h.pos) || h.pos <= 0) return false;
-  key.resize(h.key_len);
+  if (!f.read(reinterpret_cast<char *>(&h.h), sizeof h.h)) return false;
+  if (std::memcmp(h.h.magic, kMagic, sizeof kMagic) != 0) return false;
+  if (h.h.version == kVersion) {
+    HeaderExtra ex{};
+    if (!f.read(reinterpret_cast<char *>(&ex), sizeof ex)) return false;
+    if (ex.flags & ~kFlagGuard) return false;
+    h.flags = ex.flags;
+    h.guard = ex.guard;
+    h.tier = ex.tier;
+  } else if (h.h.version == kVersion1) {
+    h.flags = 0;
+    h.guard = 0;
+    h.tier = 0;
+  } else return false;
+  if (h.h.key_len == 0 || h.h.key_len > 4096 || h.h.token_count != static_cast<uint64_t>(h.h.pos) || h.h.pos <= 0) return false;
+  key.resize(h.h.key_len);
   if (!f.read(key.data(), static_cast<std::streamsize>(key.size()))) return false;
-  tokens.resize(static_cast<size_t>(h.token_count));
-  if (h.token_count > 0 && !f.read(reinterpret_cast<char *>(tokens.data()), static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)))) return false;
+  tokens.resize(static_cast<size_t>(h.h.token_count));
+  if (h.h.token_count > 0 && !f.read(reinterpret_cast<char *>(tokens.data()), static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)))) return false;
   return true;
 }
 
@@ -125,8 +155,11 @@ void PrefixDiskCache::open(const std::string &dir, uint64_t cap_bytes, int64_t m
     if (k != key_) continue;
     Entry e;
     e.path = de.path();
-    e.pos = static_cast<int64_t>(h.pos);
+    e.pos = static_cast<int64_t>(h.h.pos);
     e.tokens = std::move(toks);
+    e.has_guard = (h.flags & kFlagGuard) != 0;
+    e.guard = h.guard;
+    e.tier = static_cast<int>(h.tier);
     e.bytes = de.file_size(ec);
     if (ec) continue;
     entries_.push_back(std::move(e));
@@ -147,10 +180,13 @@ bool PrefixDiskCache::fits(uint64_t payload_bytes, uint64_t token_count) const {
   return payload_bytes <= cap_bytes_ && overhead <= cap_bytes_ - payload_bytes;
 }
 
-const PrefixDiskCache::Entry *PrefixDiskCache::find(const std::vector<int32_t> &prompt) const {
+const PrefixDiskCache::Entry *PrefixDiskCache::find(const std::vector<int32_t> &prompt, bool require_guard, int tier) const {
   const Entry *best = nullptr;
   for (const Entry &e : entries_) {
     if (e.pos <= 0 || e.tokens.size() != static_cast<size_t>(e.pos) || static_cast<size_t>(e.pos) >= prompt.size()) continue;
+    if (e.tier != tier) continue;
+    if (require_guard && !e.has_guard) continue;
+    if (e.has_guard && prompt[static_cast<size_t>(e.pos)] != e.guard) continue;
     if (std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin()) && (!best || e.pos > best->pos)) best = &e;
   }
   return best;
@@ -162,30 +198,47 @@ bool PrefixDiskCache::read(const Entry &e, std::vector<uint8_t> &payload) const 
   Header h{};
   std::string k;
   std::vector<int32_t> toks;
-  if (!f.read(reinterpret_cast<char *>(&h), sizeof h)) return false;
-  if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kVersion) return false;
-  if (h.key_len == 0 || h.key_len > 4096 || h.payload_len > cap_bytes_ || h.pos != static_cast<uint64_t>(e.pos)) return false;
-  k.resize(h.key_len);
-  toks.resize(static_cast<size_t>(h.token_count));
+  if (!f.read(reinterpret_cast<char *>(&h.h), sizeof h.h)) return false;
+  if (std::memcmp(h.h.magic, kMagic, sizeof kMagic) != 0) return false;
+  if (h.h.version == kVersion) {
+    HeaderExtra ex{};
+    if (!f.read(reinterpret_cast<char *>(&ex), sizeof ex)) return false;
+    if (ex.flags & ~kFlagGuard) return false;
+    h.flags = ex.flags;
+    h.guard = ex.guard;
+    h.tier = ex.tier;
+  } else if (h.h.version == kVersion1) {
+    h.flags = 0;
+    h.guard = 0;
+    h.tier = 0;
+  } else return false;
+  if (h.h.key_len == 0 || h.h.key_len > 4096 || h.h.payload_len > cap_bytes_ || h.h.pos != static_cast<uint64_t>(e.pos) ||
+      h.h.token_count != static_cast<uint64_t>(e.pos) || h.h.token_count != e.tokens.size() || static_cast<int>(h.tier) != e.tier) return false;
+  k.resize(h.h.key_len);
+  toks.resize(static_cast<size_t>(h.h.token_count));
   if (!f.read(k.data(), static_cast<std::streamsize>(k.size()))) return false;
-  if (h.token_count > 0 && !f.read(reinterpret_cast<char *>(toks.data()), static_cast<std::streamsize>(toks.size() * sizeof(int32_t)))) return false;
-  if (k != key_ || toks != e.tokens) return false;
-  payload.resize(static_cast<size_t>(h.payload_len));
-  if (h.payload_len > 0 && !f.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size()))) return false;
-  return checksum_of(payload.data(), payload.size()) == h.checksum;
+  if (h.h.token_count > 0 && !f.read(reinterpret_cast<char *>(toks.data()), static_cast<std::streamsize>(toks.size() * sizeof(int32_t)))) return false;
+  if (k != key_ || toks != e.tokens || ((h.flags & kFlagGuard) != 0) != e.has_guard || (e.has_guard && h.guard != e.guard)) return false;
+  payload.resize(static_cast<size_t>(h.h.payload_len));
+  if (h.h.payload_len > 0 && !f.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size()))) return false;
+  return checksum_of(payload.data(), payload.size()) == h.h.checksum;
 }
 
-bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes) {
+bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes,
+                            bool has_guard, int32_t guard, int tier) {
   if (!enabled() || pos <= 0 || tokens.size() != static_cast<size_t>(pos)) return false;
   if (!fits(bytes, tokens.size())) return false;
   Header h{};
-  std::memcpy(h.magic, kMagic, sizeof kMagic);
-  h.version = kVersion;
-  h.key_len = static_cast<uint32_t>(key_.size());
-  h.pos = static_cast<uint64_t>(pos);
-  h.token_count = static_cast<uint64_t>(tokens.size());
-  h.payload_len = static_cast<uint64_t>(bytes);
-  h.checksum = checksum_of(payload, bytes);
+  std::memcpy(h.h.magic, kMagic, sizeof kMagic);
+  h.h.version = kVersion;
+  h.h.key_len = static_cast<uint32_t>(key_.size());
+  h.h.pos = static_cast<uint64_t>(pos);
+  h.h.token_count = static_cast<uint64_t>(tokens.size());
+  h.h.payload_len = static_cast<uint64_t>(bytes);
+  h.h.checksum = checksum_of(payload, bytes);
+  h.flags = has_guard ? kFlagGuard : 0;
+  h.guard = guard;
+  h.tier = static_cast<uint32_t>(std::max(0, tier));
   const uint64_t total = sizeof h + key_.size() + tokens.size() * sizeof(int32_t) + bytes;
   const std::filesystem::path final = dir_ / checkpoint_name(key_, pos, tokens);
   const std::filesystem::path tmp = final.string() + ".tmp";
@@ -217,6 +270,9 @@ bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, con
   e.pos = pos;
   e.tokens = tokens;
   e.bytes = total;
+  e.has_guard = has_guard;
+  e.guard = guard;
+  e.tier = std::max(0, tier);
   entries_.push_back(std::move(e));
   maintain();
   return true;

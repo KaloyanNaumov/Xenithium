@@ -919,6 +919,9 @@ class BatchEngine final : public Engine {
     int64_t pos = 0;
     uint64_t tag = 0;
     std::vector<int32_t> tokens;
+    bool has_guard = false;
+    int32_t guard = 0;
+    int tier = 0;
   };
   uint64_t snap_tag_ = 0;
   std::deque<DiskJob> disk_jobs_;            // marks waiting for an idle write
