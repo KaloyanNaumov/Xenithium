@@ -41,6 +41,7 @@ struct Options {
   // another KV has nothing to centre and ignores it
   bool kv_v4_centre = true;
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
+  std::string index_split = "replicated";  // qwen38 on 2 or 4 cards: replicated | blocks (each index key on one card)
   double reserve_gib = 0.25;
   int tp = 2;
   // XEN_CARD: the cards this setup runs on, tp of them in rank order (the forms: util::card_plan). Empty = the first

@@ -50,6 +50,7 @@ extern double g_dflash_cut;  // --dflash-cut X: DFlashOptions:conf_cut (0 = ever
 extern bool g_kv_v4;  // --kv-v4 0|1: --kv-bytes 1 runs int8 K + int4 V (qwen38 / qsa / model35)
 extern bool g_kv_v4_centre;  // --kv-v4-centre 0|1: qwen38 model: int8-v4 V centred (ModelOptions::kv_v_mean)
 extern bool g_kv_tokens;  // --kv-split heads|tokens: qwen38 TP4 ModelOptions::kv_split (true = tokens)
+extern bool g_index_blocks;  // --index-split replicated|blocks: qwen38 ModelOptions::index_split (true = blocks)
 extern int g_mtp_defer;  // --mtp-defer N: ModelOptions:mtp_kv_defer (0 = every KV-only pass runs; -1 = the default)
 extern bool g_pf_checks;  // --pf-checks 0|1: model35 --rows pf timing + continuation check
 extern int g_pf_merge_at;  // --pf-merge-at P (model35)

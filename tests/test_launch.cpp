@@ -274,6 +274,15 @@ void test_catalog(const std::string &root) {
                !unused_reason(*ks, "qwen35", t4).empty() && moves_memory("XEN_KV_SPLIT"),
            "XEN_KV_SPLIT: qwen38 at TP4 only, heads by default, moves the memory plan");
   }
+  {  // The index keys split by blocks: qwen38 on two or four cards
+    const Spec *is = cat.find("XEN_INDEX_SPLIT");
+    Values t4 = dv, t2 = dv, t1 = dv;
+    t4["XEN_Q38_TP"] = "4", t2["XEN_Q38_TP"] = "2", t1["XEN_Q38_TP"] = "1";
+    expect(is && is->kind == Kind::Choice && dv.at("XEN_INDEX_SPLIT") == "replicated" && unused_reason(*is, "qwen38", t4).empty() &&
+               unused_reason(*is, "qwen38", t2).empty() && !unused_reason(*is, "qwen38", t1).empty() && !unused_reason(*is, "qwen35", t2).empty() &&
+               moves_memory("XEN_INDEX_SPLIT"),
+           "XEN_INDEX_SPLIT: qwen38 on two or four cards, replicated by default, moves the memory plan");
+  }
   {  // Unequal segments on the dense 27B with its drafter (not llama / flint)
     const Spec *uq = cat.find("XEN_UNEQUAL_SEGMENTS");
     Values nd = dv;

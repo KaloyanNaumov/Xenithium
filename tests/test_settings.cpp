@@ -341,6 +341,17 @@ void test_unsupported() {
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");
 }
 
+// XEN_INDEX_SPLIT: qwen38 on two or four cards; one card and the other archs refuse a value other than the default.
+void test_index_split() {
+  for (const char *cards : {"2", "4"})
+    expect(!finding_on(check_on("qwen38", {{"XEN_INDEX_SPLIT", "blocks"}, {"XEN_Q38_TP", cards}}), "XEN_INDEX_SPLIT"),
+           std::string("qwen38 takes XEN_INDEX_SPLIT blocks on cards: ") + cards);
+  expect(finding_on(check_on("qwen38", {{"XEN_INDEX_SPLIT", "blocks"}, {"XEN_Q38_TP", "1"}}), "XEN_INDEX_SPLIT") &&
+             finding_on(check_on("qwen35", {{"XEN_INDEX_SPLIT", "blocks"}}), "XEN_INDEX_SPLIT"),
+         "XEN_INDEX_SPLIT blocks: refused on one card and by an arch without the index");
+  expect(!finding_on(check_on("qwen38", {}), "XEN_INDEX_SPLIT"), "XEN_INDEX_SPLIT: quiet at the defaults");
+}
+
 // XEN_TP_SPLIT: the value's forms (one parser, serve/tp_split.hpp), the default, and who refuses what.
 void test_tp_split() {
   using xenithium::serve::TpSplit;
@@ -724,6 +735,7 @@ int main() {
   test_needs();
   test_refuses_and_warns();
   test_unsupported();
+  test_index_split();
   test_tp_split();
   test_mtp_expert_set_rule();
   test_unread_flags();

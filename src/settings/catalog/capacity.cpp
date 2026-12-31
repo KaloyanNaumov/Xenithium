@@ -21,6 +21,7 @@ constexpr RefusedValue kKvPoolTokensRefused[] = {{"0", "auto or a token count (0
 constexpr Choice kKvChoices[] = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}};
 constexpr Choice kKvSplitChoices[] = {{"heads", "by head (both cards of a head hold all its tokens)"},
     {"tokens", "by token (a quarter of the KV per card)"}};
+constexpr Choice kIndexSplitChoices[] = {{"replicated", "on every card"}, {"blocks", "split over the cards by blocks"}};
 constexpr Choice kHotNames[] = {{"", "auto (as many as fit)"}, {"0", "auto (as many as fit)"}};
 constexpr Choice kReserveChoices[] = {{"0.25"}, {"0.5"}, {"1"}, {"2"}};
 constexpr std::string_view kHotRankWords[] = {"auto"};
@@ -211,6 +212,19 @@ constexpr Setting kEntries[] = {
         "quarter)<br><br>Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.<br>Takes (tokens): - a "
         "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Needs: four cards; "
         "other card counts and models refuse `tokens`."},
+    {.key = "XEN_INDEX_SPLIT", .flag = "--index-split", .label = "Attention index split", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kIndexSplitChoices}, .bind = bind<&serve::Options::index_split>(), .value_hint = "replicated|blocks",
+     .needs = {Capability::moe_runtime_cards}, .unsupported = Unsupported::refused, .moves_memory = true,
+     .brief = "qwen38 on two or four cards: where the keys are stored that sparse attention searches to pick the blocks it reads.\n"
+         "\n"
+         "`replicated`  every card holds all of them and searches alone\n"
+         "`blocks`  each card holds and searches its share, then the cards exchange their best blocks\n"
+         "\n"
+         "Gives (blocks): + KV pool: more tokens per GiB, + a shorter search in very long conversations.\n"
+         "Takes (blocks): - one more exchange between the cards per attention layer: slower prompt reading, and slower decode in shorter "
+         "conversations or with many at once.\n"
+         "Output: identical.\n"
+         "Needs: two or four cards (XEN_Q38_TP)."},
     {.key = "XEN_HOT", .flag = "--hot", .label = "Hot experts in VRAM", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .names = kHotNames, .bind = bind<&serve::Options::hot>(), .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true, .default_text = "",

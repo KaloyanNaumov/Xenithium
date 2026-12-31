@@ -17,6 +17,7 @@
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/kernels/attention/vrot.hpp"
+#include "attention/qsa_index_split.hpp"
 #include "attention/qsa_pf_xmx.hpp"
 #include "attention/topk_wg.hpp"
 #include "comm/mailbox_esimd.hpp"
@@ -109,6 +110,8 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
   float *ksp = c.ks, *vsp = c.vs;
   int32_t *nblk = sc.nblk;
   const int32_t *pages0 = c.pages, *rec = sw.rec;
+  int32_t *own_nblk = sc.index.nblk;  // the index split: the blocks of nblk this card stores (null: no split)
+  const int iways = s.idx_ways(), iside = s.idx_side(), page_keys = s.page_keys();
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const bf16 *qnw = w.q_norm, *knw = w.k_norm, *iqw = w.iq_norm, *ikw = w.ik_norm;
   const bf16 *rrows = rope_rows;  // M-RoPE: the rows' own rope rows (QsaRowsScratch::rope_rows); null = the table
@@ -232,7 +235,10 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           if (d < kID) iqo[(static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID + d] = bf16(o);
         }
         if (d < kID && r >= ring_from) ring[(p % kQsaRing) * kID + d] = bf16(bfr(yir[kQsaIdxHeads * kID + d]));
-        if (d == 0) nblk[r] = (vpos + 1) / kQsaCompress;
+        if (d == 0) {
+          nblk[r] = (vpos + 1) / kQsaCompress;
+          if (own_nblk) own_nblk[r] = qsa_side_blocks((vpos + 1) / kQsaCompress, iways, iside);
+        }
         if ((vpos + 1) % kQsaCompress == 0) {
           const int b = vpos / kQsaCompress;
           float sum = 0.f;
@@ -250,7 +256,9 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           const float o = norm_rope(bfr(sum / static_cast<float>(kQsaCompress)), kID, ikw, rope_at(b * kQsaCompress, rbase + b * kQsaCompress - pos0));
           // the pool's key where a chain puts it: every chain row and a tree's main-chain rows (one per block: their
           // virtual positions differ); a tree row's own key in tkc (its descendants' scores, qsa_kv_move)
-          if (d < kID && tr.depth == sr.j) kc[(static_cast<size_t>(pages[b / kQsaPageBlocks]) * kQsaPageBlocks + (b % kQsaPageBlocks)) * kID + d] = bf16(o);
+          // (the index split: on the block's card)
+          if (d < kID && tr.depth == sr.j && b % iways == iside)
+            kc[(static_cast<size_t>(pages[b / kQsaPageBlocks]) * page_keys + (b % kQsaPageBlocks) / iways) * kID + d] = bf16(o);
           if constexpr (TREE)
             if (d < kID && tr.tree) tkc[static_cast<size_t>(r) * kID + d] = bf16(o);
         }
@@ -267,7 +275,9 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
 // branch) are rescored per row: the same DPAS body on the pool keys with those blocks' rows of A taken from the row's
 // closing ancestor's tkc, the row's own columns kept. A chain step of the row's path computes the same products in the
 // same order on the same key values, so the scores are its bits; the pool's in-step keys are never used for a tree row.
-template <bool TREE>
+// WAYS (the index split, qsa.hpp): the blocks are this card's, place g holding block g WAYS + side; blk_bound, the grid
+// and the score columns count places. A place's key meets the same DPAS body, so its score is the block's bits.
+template <bool TREE, int WAYS>
 class QsaScoreK;
 // The score launch of `rows` rows in layout `sw` over blocks [0, blk_bound): segments, 4-row groups a segment, work-groups
 // along the blocks. Both score forms launch from it, and qsa_score_form picks between them by it.
@@ -277,12 +287,34 @@ QsaScoreCall score_call(int rows, const SegW &sw, int blk_bound) {
           .row_groups = (seg_size(rows, sw.seg_rows) + kM - 1) / kM,
           .block_groups = std::max(1, (blk_bound + kScoreItems * bpi - 1) / (kScoreItems * bpi))};
 }
+// The 8 compressed keys at places [bg, bg + 8) of a sequence, one DPAS A operand (WAYS: the index split's page of
+// 16 / WAYS keys). nmax: the places the caller's rows hold.
+template <int WAYS>
+inline esimd::simd<bf16, 1024> load_keys8(const bf16 *kc, const int32_t *pages, int bg, int nmax) SYCL_ESIMD_FUNCTION {
+  constexpr int kPageKeys = kQsaPageBlocks / WAYS;
+  esimd::simd<bf16, 1024> A;
+  if constexpr (kPageKeys >= 8) {
+    const size_t row = static_cast<size_t>(pages[bg / kPageKeys]) * kPageKeys + (bg % kPageKeys);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) A.template select<256, 1>(j * 256) = esimd::block_load<bf16, 256>(kc + row * kID + j * 256);
+  } else {  // the 8 keys sit in two pages; the second may lie past the rows' last block, in a page never mapped
+    static_assert(kPageKeys == 4, "a page holds 16, 8 or 4 keys per card");
+    const bf16 *lo = kc + static_cast<size_t>(pages[bg / 4]) * 4 * kID;
+    const bf16 *hi = bg + 4 < nmax ? kc + static_cast<size_t>(pages[bg / 4 + 1]) * 4 * kID : lo;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      A.template select<256, 1>(j * 256) = esimd::block_load<bf16, 256>(lo + j * 256);
+      A.template select<256, 1>(512 + j * 256) = esimd::block_load<bf16, 256>(hi + j * 256);
+    }
+  }
+  return A;
+}
 // [r_lo, r_hi) = the rows whose keys are wanted (the groups of 4 rows outside it return; a group across a bound
 // computes all its rows: the same bits). The default is every row (a prefill batch may have more rows than a decode
 // step).
-template <bool TREE>
+template <bool TREE, int WAYS = 1>
 sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride, int r_lo = 0,
-                  int r_hi = std::numeric_limits<int>::max()) {
+                  int r_hi = std::numeric_limits<int>::max(), int side = 0) {
   const int bpi = score_blocks_per_item(blk_bound);
   const QsaScoreCall call = score_call(rows, sw, blk_bound);
   const int wgs = call.block_groups, nseg = call.segments, gps = call.row_groups;
@@ -290,7 +322,7 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
   const int32_t *pages0 = c.pages, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   uint32_t *out0 = sc.score;
-  return q.parallel_for<QsaScoreK<TREE>>(
+  return q.parallel_for<QsaScoreK<TREE, WAYS>>(
       sycl::nd_range<3>({static_cast<size_t>(nseg), static_cast<size_t>(gps), static_cast<size_t>(wgs) * kScoreItems}, {1, 1, kScoreItems}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         // a (segment, group, work-group) grid: the ids come from the launch, not from divisions by run-time counts in every item
@@ -303,7 +335,7 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
         if (rows_g <= 0 || r0 + rows_g <= r_lo || r0 >= r_hi) return;
         const SegRow srw = seg_row(rec, rstride, seg_rows, r0);
         const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
-        const int nmax = (srw.pos + rows_g) / kQsaCompress;
+        const int nmax = qsa_side_blocks((srw.pos + rows_g) / kQsaCompress, WAYS, side);
         if (b0 >= nmax) return;
         const bf16 *iq = iq0 + static_cast<size_t>(r0) * kQsaIdxHeads * kID;
         uint32_t *out = out0 + static_cast<size_t>(r0) * stride;
@@ -357,14 +389,11 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
         for (int g = 0; g < bpi / 8; ++g) {
           const int bg = b0 + g * 8;
           if (bg >= nmax) break;
-          const size_t row = static_cast<size_t>(pages[bg / kQsaPageBlocks]) * kQsaPageBlocks + (bg % kQsaPageBlocks);
-          esimd::simd<bf16, 1024> A;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) A.template select<256, 1>(j * 256) = esimd::block_load<bf16, 256>(kc + row * kID + j * 256);
+          esimd::simd<bf16, 1024> A = load_keys8<WAYS>(kc, pages, bg, nmax);
           esimd::simd<float, 128> acc = dpas8(A);
           for (int r = 0; r < rows_g; ++r) store_keys(acc, r, bg);
           if constexpr (TREE) {
-            if ((tw & kTreeFlag) && bg + 8 > p0 / kQsaCompress) {  // the group holds blocks closed inside the step
+            if ((tw & kTreeFlag) && (bg + 7) * WAYS + side >= p0 / kQsaCompress) {  // the group holds blocks closed inside the step
               for (int r = 0; r < rows_g; ++r) {
                 int dep = 0;
                 const uint64_t anc = tree_anc_word(tw, srw.j + r, &dep);
@@ -372,7 +401,7 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
                 esimd::simd<bf16, 1024> At = A;
 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
-                  const int b = bg + m, t = b * kQsaCompress + kQsaCompress - 1 - p0;  // the depth that closes block b
+                  const int b = (bg + m) * WAYS + side, t = b * kQsaCompress + kQsaCompress - 1 - p0;  // the depth that closes block b
                   if (t >= 0 && b < nb)
                     At.template select<kID, 1>(m * kID) = esimd::block_load<bf16, kID>(tkc + static_cast<size_t>(sg0 + anc_row(anc, t)) * kID);
                 }
@@ -388,10 +417,12 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
 // The prefill's score in quads (QsaScoreForm::quad, qsa_score_form.hpp; chains only): a work-group takes 4 consecutive 4-row groups
 // of a segment, their packed queries in SLM (16 KB), and each item scores its blocks against all four from one load of
 // the 8 keys: the key reads drop 4x (they were ~1 TB/s from L2 at 57K). Each (group, 8 blocks) runs score's DPAS
-// sequence on the same operands: the same bits.
+// sequence on the same operands: the same bits. WAYS, side: as score's.
+template <int WAYS>
 class QsaScoreQK;
 constexpr int kScoreQuad = kQsaScoreQuadGroups;
-sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride) {
+template <int WAYS = 1>
+sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride, int side = 0) {
   const int bpi = score_blocks_per_item(blk_bound);
   const QsaScoreCall call = score_call(rows, sw, blk_bound);
   const int wgs = call.block_groups, nseg = call.segments, gps = call.row_groups;
@@ -400,7 +431,7 @@ sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &
   const int32_t *pages0 = c.pages, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   uint32_t *out0 = sc.score;
-  return q.parallel_for<QsaScoreQK>(
+  return q.parallel_for<QsaScoreQK<WAYS>>(
       sycl::nd_range<3>({static_cast<size_t>(nseg), static_cast<size_t>(quads), static_cast<size_t>(wgs) * kScoreItems}, {1, 1, kScoreItems}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kQsaScoreQuadSlmBytes>();
@@ -419,7 +450,7 @@ sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &
           if (rg > 0) {
             const SegRow srw = seg_row(rec, rstride, seg_rows, r0);
             if (!pages) pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
-            nmax[k] = (srw.pos + rg) / kQsaCompress;
+            nmax[k] = qsa_side_blocks((srw.pos + rg) / kQsaCompress, WAYS, side);
             nmax_all = nmax[k] > nmax_all ? nmax[k] : nmax_all;
           }
         }
@@ -445,10 +476,7 @@ sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &
         for (int g = 0; g < bpi / 8; ++g) {
           const int bg = b0 + g * 8;
           if (bg >= nmax_all) break;
-          const size_t row = static_cast<size_t>(pages[bg / kQsaPageBlocks]) * kQsaPageBlocks + (bg % kQsaPageBlocks);
-          esimd::simd<bf16, 1024> A;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) A.template select<256, 1>(j * 256) = esimd::block_load<bf16, 256>(kc + row * kID + j * 256);
+          esimd::simd<bf16, 1024> A = load_keys8<WAYS>(kc, pages, bg, nmax_all);
 #pragma unroll
           for (int k = 0; k < kScoreQuad; ++k) {
             if (rows_g[k] == 0 || bg >= nmax[k]) continue;
@@ -481,23 +509,8 @@ sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &
       });
 }
 
-using topk::SelCand;
-using topk::SelSlm;
+using topk::SelLocal;
 using topk::topk_long_wg;
-
-// the select's candidates per row (or chunk) in SLM (topk_long_wg): the keys at or above the floor; recorded prefill
-// and decode rows hold ~500-1,700 of them a work-group, more (heavy ties) take the slower exact fallback
-constexpr int kSelCand = 4096;
-
-// The select kernels' SLM: topk_wg's histograms and the floor's candidates (topk_long_wg).
-struct SelLocal {
-  sycl::local_accessor<uint32_t, 1> hist, ckey;
-  sycl::local_accessor<int32_t, 1> sh, cidx;
-  explicit SelLocal(sycl::handler &h)
-      : hist(sycl::range<1>(512), h), ckey(sycl::range<1>(kSelCand), h), sh(sycl::range<1>(8), h), cidx(sycl::range<1>(kSelCand), h) {}
-  SelSlm slm() const { return {&hist[0], &sh[0]}; }
-  SelCand cand() const { return {&ckey[0], &cidx[0], kSelCand}; }
-};
 
 // The chunked select's candidate lists (QsaScratch::cand_*): row r's chunk c keeps its top-512 at [r][c][0 .. count).
 constexpr int kSelLists = kQsaMaxChunks;
@@ -1433,6 +1446,36 @@ sycl::event sel_n_of_blocks(sycl::queue &q, int rows, const int32_t *nblk, int32
 void stamp_stage(sycl::queue &q, const QsaScratch &sc, QsaStage stage) {
   if (sc.stamps) stamp(q, sc.stamps + static_cast<int>(stage));
 }
+// fn<WAYS>() for the shape's index split (check_index: two or four cards).
+template <class Fn>
+auto with_index_ways(const QsaShape &s, Fn fn) {
+  return s.idx_ways() == 2 ? fn.template operator()<2>() : fn.template operator()<4>();
+}
+// The score grid of the index split for rows of up to blk_bound complete blocks: the places of side 0, which holds the most.
+int index_places(const QsaShape &s, int blk_bound) { return std::max(1, qsa_side_blocks(blk_bound, s.idx_ways(), 0)); }
+// The decode score + select on index keys split by blocks (qsa.hpp): this card's blocks for every row, its lists to the
+// cards that merge them (every card, or with sc.sel_share the row's owner, which then shares the selection).
+template <bool TREE>
+void select_split(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int blk_bound, QsaEvents &e) {
+  const int ways = s.idx_ways(), bound = index_places(s, blk_bound);
+  const int stride = static_cast<int>(qsa_score_words(c.max_tokens, 1, ways));
+  e.score = with_index_ways(s, [&]<int WAYS>() { return score<TREE, WAYS>(q, rows, c, sw, bound, sc, stride, 0, rows, s.idx_side()); });
+  stamp_stage(q, sc, QsaStage::score);
+  QsaScratch own = sc;
+  own.sel = sc.index.sel, own.sel_n = sc.index.sel_n;
+  e.select = qsa_select(q, rows, sc.score, stride, sc.index.nblk, bound, own);
+  const bool by_owner = sc.sel_share && sc.sel_hi > sc.sel_lo;
+  const RowRange merged = by_owner ? RowRange{sc.sel_lo, sc.sel_hi} : RowRange{0, rows};
+  index_lists_exchange(q, s, rows, {.sel = sc.index.sel, .score = sc.score, .stride = stride}, sc.index, by_owner);
+  std::array<const uint32_t *, kWireCardsMax> lists{};
+  for (int w = 0; w < ways; ++w) lists[static_cast<size_t>(w)] = sc.index.lists + (static_cast<size_t>(w) * rows + merged.lo) * kQsaListWords;
+  e.merge_sel = index_lists_merge(q, ways, merged.rows(), lists, sc.nblk + merged.lo, sc.sel + static_cast<size_t>(merged.lo) * kQsaTopBlocks, sc.sel_n + merged.lo);
+  if (by_owner) {
+    sel_n_of_blocks(q, rows, sc.nblk, sc.sel_n);
+    owner_share(q, rows, 2 * kQsaTopBlocks, reinterpret_cast<bf16 *>(sc.sel), *sc.sel_share, sc.sel_parity);
+  }
+  stamp_stage(q, sc, QsaStage::select);
+}
 // qsa_decode's middle: prep, score, select, attention, merge (TREE: the step holds tree segments)
 // every (QsaStep::every): no row selects (each has at most kQsaTopBlocks complete blocks), so the score
 // and the select are not launched.
@@ -1445,6 +1488,8 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
     e.score = e.select = e.merge_sel = e.prep;
     stamp_stage(q, sc, QsaStage::score);
     stamp_stage(q, sc, QsaStage::select);
+  } else if (s.idx_ways() > 1) {
+    select_split<TREE>(q, s, rows, c, sw, sc, blk_bound, e);
   } else if (sc.sel_share && sc.sel_hi > sc.sel_lo) {
     // this card's rows of the step (owner_rows) scored and selected, their sel rows
     // shared, sel_n of every row from its complete blocks (a top-512 over n blocks keeps min(n, 512))
@@ -1490,6 +1535,17 @@ void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int
     throw std::invalid_argument(std::string(who) + ": the KV split by tokens needs one kv head per card, the pending states and the pair's mailbox for " +
                                 std::to_string(rows) + " rows (rows_max " + std::to_string(pm.rows_max) + ")");
 }
+// The index split's decode scratch and mailbox (rows: the call's rows).
+void check_index(const QsaShape &s, const QsaIndexScratch &x, int rows, const char *who) {
+  const int ways = s.idx_ways();
+  if (ways == 1) return;
+  if (ways != 2 && ways != 4) throw std::invalid_argument(std::string(who) + ": the index keys split over 2 or 4 cards (got " + std::to_string(ways) + ")");
+  bool ok = x.nblk && x.sel && x.sel_n && x.lists && x.mail.error && x.mail.rows_max >= rows;
+  for (int w = 0; w < ways; ++w) ok = ok && x.mail.inbox[static_cast<size_t>(w)];
+  if (!ok)
+    throw std::invalid_argument(std::string(who) + ": the index split needs its scratch and every card's mailbox for " + std::to_string(rows) +
+                                " rows (rows_max " + std::to_string(x.mail.rows_max) + ")");
+}
 // V centring (QsaWeights::v_mean) is a form of the int8-v4 KV: no other dtype's writer or finish reads the means.
 void check_v_mean(const QsaShape &s, const QsaWeights &w, const char *who) {
   if (w.v_mean && !qsa_kv_v4(s.kv))
@@ -1514,9 +1570,9 @@ size_t qsa_pair_floats(int rows_max, int hq) { return static_cast<size_t>(rows_m
 sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq) {
   return q.fill(inbox, kPairMailEmpty, qsa_pair_words(rows_max, hq));
 }
-size_t qsa_page_kc_elems() { return static_cast<size_t>(kQsaPageBlocks) * kID; }
-size_t qsa_score_words(int max_tokens, int rows) {
-  const size_t blocks = (static_cast<size_t>(max_tokens) / kQsaCompress + 63) / 64 * 64;
+size_t qsa_page_kc_elems(const QsaShape &s) { return static_cast<size_t>(s.page_keys()) * kID; }
+size_t qsa_score_words(int max_tokens, int rows, int idx_ways) {
+  const size_t blocks = (static_cast<size_t>(qsa_side_blocks(max_tokens / kQsaCompress, idx_ways, 0)) + 63) / 64 * 64;
   return static_cast<size_t>(rows) * blocks;
 }
 size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kT * s.attn_grp() * kPartStride; }
@@ -1551,6 +1607,7 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
   if (step.every && step.pos_bound > kQsaTopBlocks * kQsaCompress)
     throw std::invalid_argument("qsa_decode: a step without a select holds rows of at most kQsaTopBlocks complete blocks (pos_bound <= 2,048)");
   check_pair(s, sc.pend, sc.pair, rows, "qsa_decode");
+  if (!step.every) check_index(s, sc.index, rows, "qsa_decode");
   check_v_mean(s, w, "qsa_decode");
   if (s.kv_ways() > 1 && step.tree && c.tree_row0 < 0)
     throw std::invalid_argument("qsa_decode: a tree step with the KV split by tokens needs the step area (cache.tree_row0)");
@@ -1628,6 +1685,7 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
   if (!moves && s.kv_ways() == 1) return {};
   const int hkv = s.hkv(), krow = kD * s.kv_elem(), vrow = s.v_row_bytes();
   const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens();
+  const int iways = s.idx_ways(), iside = s.idx_side(), page_keys = s.page_keys();
   const bool scaled = qsa_kv_scaled(s.kv), v4 = qsa_kv_v4(s.kv);
   sycl::event e;
   for (int l0 = 0; l0 < n_caches; l0 += kQsaMoveCaches) {
@@ -1669,7 +1727,8 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
           ring[((p0 + x) % kQsaRing) * kRow + c] = ring[((p0 + fx) % kQsaRing) * kRow + c];
           if ((p0 + x + 1) % kQsaCompress == 0) {
             const int blk = (p0 + x) / kQsaCompress;
-            const size_t kr = static_cast<size_t>(b.pages[l][blk / kQsaPageBlocks]) * kQsaPageBlocks + blk % kQsaPageBlocks;
+            if (blk % iways != iside) continue;  // the index split: another card's block
+            const size_t kr = static_cast<size_t>(b.pages[l][blk / kQsaPageBlocks]) * page_keys + blk % kQsaPageBlocks / iways;
             reinterpret_cast<chunk *>(b.kc[l])[kr * kRow + c] = reinterpret_cast<const chunk *>(b.tkc[l])[static_cast<size_t>(r0 + fx) * kRow + c];
           }
         }
@@ -1679,12 +1738,34 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
   return e;
 }
 
+namespace {
+// The index split's per-row buffers of a prompt call, laid over its partial [m][hidden] (dead from the previous sum to
+// this call's o GEMM: every card has read what the last call left there before it sends what this one waits for).
+struct IndexRows {
+  static constexpr int kRowWords = kQsaListWords + kQsaTopBlocks + 2;
+  uint32_t *lists = nullptr;  // [m][kQsaListWords] this card's lists
+  int32_t *sel = nullptr;     // [m][512] its selection, as places
+  int32_t *sel_n = nullptr;   // [m]
+  int32_t *nblk = nullptr;    // [m] the row's complete blocks it stores
+  IndexRows() = default;
+  IndexRows(float *partial, int m)
+      : lists(reinterpret_cast<uint32_t *>(partial)), sel(reinterpret_cast<int32_t *>(lists + static_cast<size_t>(m) * kQsaListWords)),
+        sel_n(sel + static_cast<size_t>(m) * kQsaTopBlocks), nblk(sel_n + m) {}
+};
+}  // namespace
+
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
                    int wire_parity, bf16 *out, std::optional<int64_t> bound) {
   if (m < 1 || pos0 + m > c.max_tokens) throw std::invalid_argument("qsa_rows: rows / capacity");
   if (bound && (*bound < pos0 + m || *bound > c.max_tokens)) throw std::invalid_argument("qsa_rows: the bound must hold the call's rows and fit the cache");
   check_heads(s, "qsa_rows");
+  const bool split_index = s.idx_ways() > 1, to_owner = split_index && rs.index_send;
+  if (!to_owner) check_index(s, sc.index, std::min(m, kQsaRowsBatch), "qsa_rows");
+  if (to_owner && !rs.between) throw std::invalid_argument("qsa_rows: index lists sent to the rows' owners need `between` to share the selections");
+  if (split_index && s.hidden < IndexRows::kRowWords)
+    throw std::invalid_argument("qsa_rows: the index split keeps " + std::to_string(IndexRows::kRowWords) + " words a row in the partial (hidden " +
+                                std::to_string(s.hidden) + ")");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("qsa_rows: a wire is needed exactly with more than one card");
   if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("qsa_rows: the split sum is two- or four-card");
   if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards)
@@ -1696,7 +1777,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   check_v_mean(s, w, "qsa_rows");
   check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
   // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
-  const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m)) / kM);
+  const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m), 1, s.idx_ways()));
   QsaEvents e;
   // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
   e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
@@ -1716,6 +1797,8 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   v.q = rs.q;
   v.iq = rs.iq;
   v.nblk = rs.nblk;
+  const IndexRows index = split_index ? IndexRows(rs.partial, m) : IndexRows{};
+  v.index.nblk = index.nblk;
   // the chunk is one segment: slice 0's word (a record with word_stride >= kSegRec) names the slot
   const int rec_stride = word_stride >= kSegRec ? word_stride : 0;
   const SegW all{words, rec_stride, 0};
@@ -1750,9 +1833,49 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     e.merge_sel = e.select;
     return true;
   };
+  // The index split's score + select of rows [b, b + rows): this card's blocks of every row, its selection into `index`.
+  auto select_places = [&](int b, int rows) -> std::optional<IndexListSource> {
+    const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};
+    const int blk_bound = static_cast<int>((bound ? *bound : pos0 + b + rows) / kQsaCompress);
+    if (!to_owner && blk_bound <= kQsaTopBlocks) return std::nullopt;  // (a lane sends every row's list or none)
+    const int places = index_places(s, blk_bound), side = s.idx_side();
+    QsaScratch u = batch_of(b);
+    u.sel = index.sel + static_cast<size_t>(b) * kQsaTopBlocks, u.sel_n = index.sel_n + b;
+    const bool quads = qsa_score_form(profile, score_call(rows, pos, places)) == QsaScoreForm::quad;
+    e.score = traced(QsaStage::score, with_index_ways(s, [&]<int WAYS>() {
+      return quads ? score_quad<WAYS>(q, rows, c, pos, places, u, stride, side) : score<false, WAYS>(q, rows, c, pos, places, u, stride, 0, rows, side);
+    }));
+    e.select = traced(QsaStage::select, qsa_select_rows(q, rows, u.score, stride, index.nblk + b, places, u));
+    return IndexListSource{.sel = u.sel, .score = u.score, .stride = stride};
+  };
+  // ... then every card's lists of those rows to every card, and the merge. A call's batches alternate the mailbox's parity.
+  auto select_split_rows = [&](int b, int rows) {
+    const std::optional<IndexListSource> own = select_places(b, rows);
+    if (!own) return;
+    QsaIndexScratch x = sc.index;
+    x.parity = b / kQsaRowsBatch & 1;
+    traced(QsaStage::select, index_lists_exchange(q, s, rows, *own, x, false));
+    std::array<const uint32_t *, kWireCardsMax> lists{};
+    for (int w = 0; w < s.idx_ways(); ++w) lists[static_cast<size_t>(w)] = x.lists + static_cast<size_t>(w) * rows * kQsaListWords;
+    e.merge_sel = traced(QsaStage::select, index_lists_merge(q, s.idx_ways(), rows, lists, rs.nblk + b, rs.sel + static_cast<size_t>(b) * kQsaTopBlocks, rs.sel_n + b));
+  };
+  // rows per score / select launch: as many 64-row batches as the score buffer holds at this call's stride, up to `most`
+  auto select_batch = [&](int most) {
+    if (rs.score_words == 0 || stride == 0) return kQsaRowsBatch;
+    const size_t rows_fit = std::min<size_t>(rs.score_words / static_cast<size_t>(stride), static_cast<size_t>(most));
+    return static_cast<int>(std::max<size_t>(kQsaRowsBatch, rows_fit / kQsaRowsBatch * kQsaRowsBatch));
+  };
   // the selects of this card's rows first, then the caller's share, then every row's attention
-  const bool owner = rs.between && rs.sel_hi > rs.sel_lo;
-  if (owner) {
+  const bool owner = rs.between && (to_owner || rs.sel_hi > rs.sel_lo);
+  if (to_owner) {
+    const int batch = select_batch(rs.part_rows);
+    for (int b = 0; b < m; b += batch) {
+      const int rows = std::min(batch, m - b);
+      if (const auto own = select_places(b, rows)) traced(QsaStage::select, index_lists_write(q, s, rows, *own, index.lists + static_cast<size_t>(b) * kQsaListWords));
+    }
+    e.merge_sel = traced(QsaStage::select, index_lists_to_owner(q, s, m, index.lists, *rs.index_send, rs.nblk, rs.sel, rs.sel_n));
+    (*rs.between)(&e.merge_sel);
+  } else if (owner) {
     if (rs.sel_lo % kM || rs.sel_lo < 0 || rs.sel_hi > m) throw std::invalid_argument("qsa_rows: the owner rows [sel_lo, sel_hi) of the call (sel_lo on a 4-row slice)");
     bool any = false;
     for (int b = rs.sel_lo; b < rs.sel_hi; b += kQsaRowsBatch) any |= select_rows(b, std::min(kQsaRowsBatch, rs.sel_hi - b));
@@ -1774,19 +1897,18 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the SIMD split's whole launch, the selects of its
   // 64-row batches first)
   const int ba = tpw != 1 && !whole && (!split || xmx) && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
-  // score / select rows per launch: as many 64-row batches as the score buffer holds at this call's stride (words per
-  // row). Measured on a B70 (Qwen4-35B-A3B on one card, a 32K prompt, kernels summed over its chunks): score 91.1 and
-  // select 82.8 ms against 99.8 and 87.1 at one 64-row batch a launch.
-  int sel_batch = kQsaRowsBatch;
-  if (rs.score_words > 0 && stride > 0) {
-    const size_t rows_fit = std::min<size_t>(rs.score_words / static_cast<size_t>(stride), static_cast<size_t>(ba));
-    sel_batch = static_cast<int>(std::max<size_t>(kQsaRowsBatch, rows_fit / kQsaRowsBatch * kQsaRowsBatch));
-  }
+  // Measured on a B70 (Qwen4-35B-A3B on one card, a 32K prompt, kernels summed over its chunks): score 91.1 and select
+  // 82.8 ms against 99.8 and 87.1 at one 64-row batch a launch. (The index split's mailbox holds one batch.)
+  const int sel_batch = split_index ? kQsaRowsBatch : select_batch(ba);
   for (int b = 0; b < m; b += ba) {
     const int rows = std::min(ba, m - b);
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b
     if (!owner)
-      for (int sb = b; sb < b + rows; sb += sel_batch) select_rows(sb, std::min(sel_batch, b + rows - sb));
+      for (int sb = b; sb < b + rows; sb += sel_batch) {
+        const int batch_rows = std::min(sel_batch, b + rows - sb);
+        if (split_index) select_split_rows(sb, batch_rows);
+        else select_rows(sb, batch_rows);
+      }
     if (whole) continue;
     const QsaScratch u = batch_of(b);
     if (xmx) {

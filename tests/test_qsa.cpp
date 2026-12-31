@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -301,9 +302,9 @@ constexpr int kCap = 4096;  // tokens of the test cache
 
 // pool_mul: physical pages = pool_mul x logical; perm: random page table (else identity); cap: tokens per slot.
 // split: the KV split by tokens (four cards; qsa.hpp): the partner's q rows, half pages, the tree step area, the pair's
-// mailbox (link_cards wires the peers).
+// mailbox (link_cards wires the peers). index: the index keys on every card or split by blocks.
 Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv kv, int pool_mul, bool perm, uint32_t seed, int cap = kCap,
-               bool split = false) {
+               bool split = false, k::QsaIndexSplit index = k::QsaIndexSplit::replicated) {
   Card d;
   d.q = &f.compute(c);
   d.s = m.s;
@@ -311,6 +312,7 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   d.s.card = c;
   d.s.kv = kv;
   d.s.split = split ? k::QsaKvSplit::tokens : k::QsaKvSplit::heads;
+  d.s.index = index;
   const auto &s = d.s;
   const int H = s.hidden, D = 256, hq = s.hq(), hkv = s.hkv();
   std::vector<float> qkv;
@@ -354,7 +356,7 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   d.c.ks = static_cast<float *>(d.dev(f, c, (P * k::qsa_page_scale_floats(s) + area) * 4));
   d.c.vs = static_cast<float *>(d.dev(f, c, (P * k::qsa_page_vscale_floats(s) + area * s.v_scale_bytes() / 4) * 4));
   if (area) d.c.tree_row0 = static_cast<int>(P * prow);
-  d.c.kc = static_cast<bf16 *>(d.dev(f, c, P * k::qsa_page_kc_elems() * 2));
+  d.c.kc = static_cast<bf16 *>(d.dev(f, c, P * k::qsa_page_kc_elems(d.s) * 2));
   d.c.ring = static_cast<bf16 *>(d.dev(f, c, k::kQsaRing * 128 * 2));
   d.c.pages = up(f, c, d.pages, d.mem);
   d.c.max_tokens = cap;
@@ -362,10 +364,11 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   d.q->memset(d.c.v, 0xA5, P * k::qsa_page_v_bytes(s));
   d.q->memset(d.c.ks, 0xA5, P * k::qsa_page_scale_floats(s) * 4);
   d.q->memset(d.c.vs, 0xA5, P * k::qsa_page_vscale_floats(s) * 4);
-  d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+  d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems(d.s) * 2);
   d.q->memset(d.c.ring, 0xA5, k::kQsaRing * 128 * 2).wait();
   auto &sc = d.sc;
   constexpr size_t kR = k::kStepRows32;  // the 32-row shape's rows
+  constexpr size_t kIndexRows = k::kQsaRowsBatch;  // the index split's lists: a decode step's or a prompt batch's rows
   sc.y = static_cast<float *>(d.dev(f, c, kR * d.w.qkv.n * 4));
   sc.yi = static_cast<float *>(d.dev(f, c, kR * d.w.idx.n * 4));
   sc.q = static_cast<bf16 *>(d.dev(f, c, kR * s.attn_hq() * D * 2));
@@ -402,9 +405,22 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
     sc.pair.rows_max = static_cast<int>(kR);
     k::qsa_pair_init(*d.q, sc.pair.inbox, static_cast<int>(kR), hq).wait();
   }
+  if (const int ways = s.idx_ways(); ways > 1) {
+    k::QsaIndexScratch &x = sc.index;
+    x.nblk = static_cast<int32_t *>(d.dev(f, c, kR * 4));
+    x.sel = static_cast<int32_t *>(d.dev(f, c, kR * k::kQsaTopBlocks * 4));
+    x.sel_n = static_cast<int32_t *>(d.dev(f, c, kR * 4));
+    x.lists = static_cast<uint32_t *>(d.dev(f, c, ways * kIndexRows * k::kQsaListWords * 4));
+    x.mail.rows_max = static_cast<int>(kIndexRows);
+    x.mail.error = d.wire.error;
+    x.mail.inbox[static_cast<size_t>(c)] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::qsa_index_mail_words(ways, x.mail.rows_max) * 4));
+    d.mem.push_back(x.mail.inbox[static_cast<size_t>(c)]);
+    k::qsa_index_mail_init(*d.q, x.mail.inbox[static_cast<size_t>(c)], ways, x.mail.rows_max).wait();
+  }
   return d;
 }
-// The cards' wires: the two-card peer or the four-card quad, and the split's pair mailboxes (card ^ 1).
+// The cards' wires: the two-card peer or the four-card quad, the KV split's pair mailboxes (card ^ 1) and the index
+// split's inboxes.
 void link_cards(std::vector<Card> &d) {
   const int C = static_cast<int>(d.size());
   for (int c = 0; c < C && C > 1; ++c) {
@@ -415,6 +431,7 @@ void link_cards(std::vector<Card> &d) {
       for (int o = 0; o < C; ++o) d[c].wire.quad.inbox[o] = d[o].wire.inbox;
     }
     if (d[c].s.kv_ways() > 1) d[c].sc.pair.peer_inbox = d[c ^ 1].sc.pair.inbox;
+    for (int o = 0; o < C && d[c].s.idx_ways() > 1; ++o) d[c].sc.index.mail.inbox[static_cast<size_t>(o)] = d[o].sc.index.mail.inbox[static_cast<size_t>(o)];
   }
 }
 void free_card(xenithium::Fabric &f, Card &d) {
@@ -502,7 +519,7 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
     const size_t P = d.pool_pages;
     const auto kpool = rd(*d.q, d.c.k, P * k::qsa_page_kv_bytes(s)), vpool = rd(*d.q, d.c.v, P * k::qsa_page_v_bytes(s));
     const auto kspool = rd(*d.q, d.c.ks, P * k::qsa_page_scale_floats(s)), vspool = rd(*d.q, d.c.vs, P * k::qsa_page_vscale_floats(s));
-    const auto kcpool = rd16(*d.q, d.c.kc, P * k::qsa_page_kc_elems());
+    const auto kcpool = rd16(*d.q, d.c.kc, P * k::qsa_page_kc_elems(d.s));
     auto slot_of = [&](int tok, int kh) { return (static_cast<size_t>(d.pages[tok / 64]) * hkv + kh) * 64 + tok % 64; };
     auto kv_val = [&](const std::vector<uint8_t> &pool, const std::vector<float> &sp, size_t slot, int dd) {
       if (i8) return static_cast<float>(static_cast<int8_t>(pool[slot * D + dd])) * sp[slot];
@@ -700,21 +717,14 @@ void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *
 
 // Two cards (heads split, o_proj k split, pair_reduce) vs one card, steps back to back. Every card of
 // the fabric: with four, a kv head on two cards, 6 of its q heads each (the four-card wire).
-void test_cards(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *tag) {
+void test_cards(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *tag, k::QsaIndexSplit index = k::QsaIndexSplit::replicated) {
   const int C = static_cast<int>(f.size());
   const std::string who = std::string(tag) + (C == 2 ? " two cards" : " four cards");
   const auto plan = make_plan(2300, 91);
   Card one = make_card(f, 0, m, 1, kv, 1, false, 0);
   std::vector<Card> d;
-  for (int c = 0; c < C; ++c) d.push_back(make_card(f, c, m, C, kv, 1, false, 0));
-  for (int c = 0; c < C; ++c) {
-    if (C == 2) {
-      d[c].wire.peer_inbox = d[1 - c].wire.inbox;
-    } else {
-      d[c].wire.quad.card = c;
-      for (int o = 0; o < C; ++o) d[c].wire.quad.inbox[o] = d[o].wire.inbox;
-    }
-  }
+  for (int c = 0; c < C; ++c) d.push_back(make_card(f, c, m, C, kv, 1, false, 0, kCap, false, index));
+  link_cards(d);
   const int H = m.s.hidden, qks = k::dense_auto_ksplit(d[0].w.qkv.n, H);
   const Trace t1 = run_plan(one, m, plan, 3000, qks, {}, nullptr, nullptr, nullptr, nullptr);
   const size_t S = plan.size();
@@ -738,6 +748,7 @@ void test_cards(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
       sc.attn = attns[c][i];
       sc.sel = sels[c][i];
       sc.sel_n = seln[c][i];
+      sc.index.parity = static_cast<int>(i & 1);
       k::QsaStep step{poss[c][i], plan[i].bound ? kCap : plan[i].pos + plan[i].rows};
       k::qsa_decode(f.compute(c), d[c].s, plan[i].rows, xs[c][i], d[c].w, d[c].c, d[c].rope, step, sc, &d[c].wire, static_cast<int>(i & 1),
                     outs[c][i], qks);
@@ -901,18 +912,15 @@ void test_cards_split(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
 // Four cards, the 4-row steps by owner rows (each card scores and selects its row,
 // owner_share sends its sel row to the other cards) against every card selecting every row (test_cards' run): every
 // card's selection, attn and out bit for bit, on the same plan past 2,048 tokens (selects from step ~512 blocks).
-void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *tag) {
+void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *tag, k::QsaIndexSplit owner_index = k::QsaIndexSplit::replicated) {
   const int C = static_cast<int>(f.size());
   const auto plan = make_plan(2300, 91);
   const size_t S = plan.size();
   const int H = m.s.hidden;
   std::vector<std::vector<Card>> runs(2);
-  for (auto &d : runs) {
-    for (int c = 0; c < C; ++c) d.push_back(make_card(f, c, m, C, kv, 1, false, 0));
-    for (int c = 0; c < C; ++c) {
-      d[c].wire.quad.card = c;
-      for (int o = 0; o < C; ++o) d[c].wire.quad.inbox[o] = d[o].wire.inbox;
-    }
+  for (int run = 0; run < 2; ++run) {
+    for (int c = 0; c < C; ++c) runs[run].push_back(make_card(f, c, m, C, kv, 1, false, 0, kCap, false, run ? owner_index : k::QsaIndexSplit::replicated));
+    link_cards(runs[run]);
   }
   const int qks = k::dense_auto_ksplit(runs[0][0].w.qkv.n, H);
   const size_t mw = k::owner_share_words(2 * k::kQsaTopBlocks);
@@ -949,6 +957,7 @@ void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
           const k::RowRange r = k::owner_rows(c, 4);
           sc.sel_lo = r.lo, sc.sel_hi = r.hi, sc.sel_share = &share[c], sc.sel_parity = static_cast<int>(i & 1);
         }
+        sc.index.parity = static_cast<int>(i & 1);
         k::QsaStep step{d.pos, plan[i].bound ? kCap : plan[i].pos + plan[i].rows};
         k::qsa_decode(*d.q, d.s, plan[i].rows, d.x, d.w, d.c, d.rope, step, sc, &d.wire, static_cast<int>(i & 1), d.out, qks);
       }
@@ -1058,7 +1067,7 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
     d.q->memset(d.c.v, 0xA5, P * k::qsa_page_v_bytes(s));
     d.q->memset(d.c.ks, 0xA5, P * k::qsa_page_scale_floats(s) * 4);
     d.q->memset(d.c.vs, 0xA5, P * k::qsa_page_vscale_floats(s) * 4);
-    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems(d.s) * 2);
     d.q->memset(d.c.ring, 0xA5, k::kQsaRing * 128 * 2).wait();
   };
   auto rows_of = [&](int p, int n) { return std::vector<uint16_t>(X.begin() + static_cast<size_t>(p) * H, X.begin() + static_cast<size_t>(p + n) * H); };
@@ -1100,7 +1109,7 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
     g.v = rd(*d.q, d.c.v, P * k::qsa_page_v_bytes(s));
     g.ks = rd(*d.q, d.c.ks, P * k::qsa_page_scale_floats(s));
     g.vs = rd(*d.q, d.c.vs, P * k::qsa_page_vscale_floats(s));
-    g.kc = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems() * 2);
+    g.kc = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems(d.s) * 2);
     g.ring = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.ring), k::kQsaRing * 128 * 2);
     step(p0 + M, 4);  // the next decode step reads what the chunk left
     d.q->wait_and_throw();
@@ -1620,7 +1629,7 @@ void test_segments(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char
       g.push_back(rd(*d.q, d.c.v, P * k::qsa_page_v_bytes(d.s)));
       if (d.c.ks) g.push_back(rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.ks), P * k::qsa_page_scale_floats(d.s) * 4));
       if (d.c.vs) g.push_back(rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.vs), P * k::qsa_page_vscale_floats(d.s) * 4));
-      g.push_back(rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems() * 2));
+      g.push_back(rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems(d.s) * 2));
       g.push_back(rd(*d.q, reinterpret_cast<const uint8_t *>(ring), static_cast<size_t>(NS) * k::kQsaRing * 128 * 2));
       return g;
     };
@@ -1655,7 +1664,8 @@ using XRows = std::vector<std::vector<uint16_t>>;  // per step row: x [hidden] (
 struct TreeOut {
   std::vector<std::vector<uint16_t>> out, attn;  // per card: [rows][hidden], [rows][o_k]
   std::vector<std::vector<uint32_t>> keys;  // per card: [rows][key_stride] block score keys
-  std::vector<std::vector<int32_t>> nblk;  // per card: [rows] complete blocks
+  std::vector<std::vector<int32_t>> nblk;  // per card: [rows] complete blocks (the index split: the card's own)
+  std::vector<std::vector<std::vector<int32_t>>> sel;  // per card and row: the selected blocks
   size_t key_stride = 0;
 };
 
@@ -1682,7 +1692,7 @@ std::vector<uint16_t> row_x(int H, uint32_t seed) {
   return x;
 }
 
-// Random pools of every physical page and the slots' rings: codes, positive scales, bf16 values (one seed per kv head,
+// Random K / V pools of every physical page: codes, positive scales, bf16 values (one seed per kv head,
 // so a kv head's cards hold the same history).
 void fill_random(Card &d, const k::QsaCache &c, size_t pages, uint32_t seed) {
   const auto &s = d.s;
@@ -1710,19 +1720,32 @@ void fill_random(Card &d, const k::QsaCache &c, size_t pages, uint32_t seed) {
   }
   put(c.k, kb.data(), kb.size());
   put(c.v, vb.data(), vb.size());
-  std::vector<uint16_t> kc(pages * k::qsa_page_kc_elems()), ring(static_cast<size_t>(kTreeSlots) * k::kQsaRing * 128);
-  for (auto &v : kc) v = k::bf16_bits(uv(rng));
+}
+// Random compressed keys of every page and raw-key rings, alike on every card (one seed for all of them); a third of the
+// keys repeat an earlier one, so rows select among ties. The index split stores the card's own blocks of a page.
+void fill_index_keys(Card &d, const k::QsaCache &c, size_t pages, uint32_t seed) {
+  constexpr size_t kKey = 128;
+  const size_t ways = static_cast<size_t>(d.s.idx_ways()), side = static_cast<size_t>(d.s.idx_side()), blocks = pages * k::kQsaPageBlocks;
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> uv(-2.f, 2.f);
+  std::vector<uint16_t> all(blocks * kKey), own, ring(static_cast<size_t>(kTreeSlots) * k::kQsaRing * kKey);
+  for (size_t b = 0; b < blocks; ++b) {
+    if (b > 0 && rng() % 3 == 0) std::copy_n(&all[rng() % b * kKey], kKey, &all[b * kKey]);
+    else std::generate_n(&all[b * kKey], kKey, [&] { return k::bf16_bits(uv(rng)); });
+    if (b % ways == side) own.insert(own.end(), &all[b * kKey], &all[b * kKey] + kKey);
+  }
   for (auto &v : ring) v = k::bf16_bits(uv(rng));
-  put(c.kc, kc.data(), kc.size() * 2);
-  put(c.ring, ring.data(), ring.size() * 2);
+  d.q->memcpy(c.kc, own.data(), own.size() * 2).wait();
+  d.q->memcpy(c.ring, ring.data(), ring.size() * 2).wait();
 }
 
 // the fabric's first `C` cards
-TreeRig make_tree_rig(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, bool split = false) {
+TreeRig make_tree_rig(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, bool split = false,
+                      k::QsaIndexSplit index = k::QsaIndexSplit::replicated) {
   TreeRig g;
   g.f = &f;
   g.lp = kTreeCap / k::kQsaPage;
-  for (int c = 0; c < C; ++c) g.d.push_back(make_card(f, c, m, C, kv, kTreeSlots, false, 0, kTreeCap, split));
+  for (int c = 0; c < C; ++c) g.d.push_back(make_card(f, c, m, C, kv, kTreeSlots, false, 0, kTreeCap, split, index));
   link_cards(g.d);
   const size_t P = static_cast<size_t>(kTreeSlots) * g.lp;  // the pool: every slot's pages, shuffled
   g.table.resize(P);
@@ -1739,6 +1762,7 @@ TreeRig make_tree_rig(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, 
     g.rec.push_back(static_cast<int32_t *>(d.dev(f, c, k::kMaxSegs * k::kSegRec * 4)));
     // (a kv head's two cards: the same history; with the split each stores its own half of it)
     fill_random(d, cc, P, 500u + static_cast<uint32_t>(d.s.kv0()) + 17u * static_cast<uint32_t>(kv) + 1000u * static_cast<uint32_t>(d.s.kv_side()));
+    fill_index_keys(d, cc, P, 900u);
     auto keep = [&](void *live, size_t bytes) {
       void *copy = d.dev(f, c, bytes);
       d.q->memcpy(copy, live, bytes).wait();
@@ -1746,7 +1770,7 @@ TreeRig make_tree_rig(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, 
     };
     keep(cc.k, P * k::qsa_page_kv_bytes(d.s));
     keep(cc.v, P * k::qsa_page_v_bytes(d.s));
-    keep(cc.kc, P * k::qsa_page_kc_elems() * 2);
+    keep(cc.kc, P * k::qsa_page_kc_elems(d.s) * 2);
     keep(cc.ring, static_cast<size_t>(kTreeSlots) * k::kQsaRing * 128 * 2);
     if (k::qsa_kv_scaled(kv)) {
       keep(cc.ks, P * k::qsa_page_scale_floats(d.s) * 4);
@@ -1780,29 +1804,42 @@ TreeOut tree_step(TreeRig &g, const std::vector<TreeSeg> &segs, int code, const 
     d.q->memcpy(d.x, xb.data(), xb.size() * 2);
     k::QsaScratch sc = d.sc;
     sc.pair_parity = g.parity;
+    sc.index.parity = g.parity;
     k::qsa_decode(*d.q, d.s, rows, d.x, d.w, g.c[c], d.rope, k::QsaStep{g.rec[c], bound, k::kSegRec, code, tree}, sc, C > 1 ? &d.wire : nullptr,
                   g.parity, d.out);
   }
   g.parity ^= 1;
   TreeOut o;
-  o.key_stride = k::qsa_score_words(kTreeCap) / 4;
+  o.key_stride = k::qsa_score_words(kTreeCap, 1, g.d[0].s.idx_ways());
   for (int c = 0; c < C; ++c) {
     Card &d = g.d[c];
     d.q->wait_and_throw();
     o.out.push_back(rd(*d.q, reinterpret_cast<const uint16_t *>(d.out), static_cast<size_t>(rows) * H));
     o.attn.push_back(rd(*d.q, reinterpret_cast<const uint16_t *>(d.sc.attn), static_cast<size_t>(rows) * d.s.o_k()));
     o.keys.push_back(rd(*d.q, d.sc.score, static_cast<size_t>(rows) * o.key_stride));
-    o.nblk.push_back(rd(*d.q, d.sc.nblk, static_cast<size_t>(rows)));
+    o.nblk.push_back(rd(*d.q, d.s.idx_ways() > 1 ? d.sc.index.nblk : d.sc.nblk, static_cast<size_t>(rows)));
+    const auto sel = rd(*d.q, d.sc.sel, static_cast<size_t>(rows) * k::kQsaTopBlocks), sel_n = rd(*d.q, d.sc.sel_n, static_cast<size_t>(rows));
+    auto &rows_sel = o.sel.emplace_back();
+    for (int r = 0; r < rows; ++r) rows_sel.emplace_back(sel.begin() + r * k::kQsaTopBlocks, sel.begin() + r * k::kQsaTopBlocks + sel_n[static_cast<size_t>(r)]);
   }
   return o;
 }
-// row ra of a == row rb of b, every card: out, attn, the complete blocks and their score keys
-bool same_row(const TreeRig &g, const TreeOut &a, int ra, const TreeOut &b, int rb) {
+// row ra of a == row rb of b, every card: the selection, attn and out
+bool same_result(const TreeRig &g, const TreeOut &a, int ra, const TreeOut &b, int rb) {
   bool ok = true;
   for (size_t c = 0; c < g.d.size(); ++c) {
-    const size_t H = static_cast<size_t>(g.d[c].s.hidden), K = static_cast<size_t>(g.d[c].s.o_k()), S = a.key_stride;
+    const size_t H = static_cast<size_t>(g.d[c].s.hidden), K = static_cast<size_t>(g.d[c].s.o_k());
     ok &= std::equal(a.out[c].begin() + ra * H, a.out[c].begin() + (ra + 1) * H, b.out[c].begin() + rb * H);
     ok &= std::equal(a.attn[c].begin() + ra * K, a.attn[c].begin() + (ra + 1) * K, b.attn[c].begin() + rb * K);
+    ok &= a.sel[c][static_cast<size_t>(ra)] == b.sel[c][static_cast<size_t>(rb)];
+  }
+  return ok;
+}
+// same_result, and the complete blocks and their score keys (one rig's steps)
+bool same_row(const TreeRig &g, const TreeOut &a, int ra, const TreeOut &b, int rb) {
+  bool ok = same_result(g, a, ra, b, rb);
+  for (size_t c = 0; c < g.d.size(); ++c) {
+    const size_t S = a.key_stride;
     const int nb = a.nblk[c][ra];
     ok &= nb == b.nblk[c][rb] && std::equal(a.keys[c].begin() + ra * S, a.keys[c].begin() + ra * S + nb, b.keys[c].begin() + rb * S);
   }
@@ -1836,7 +1873,8 @@ std::vector<uint8_t> path_state(TreeRig &g, int card, int slot, int p0, int n) {
     }
   const size_t ring0 = static_cast<size_t>(slot) * k::kQsaRing * 128 * 2;
   for (int t = t0; t < t1; ++t) take(c.ring, ring0 + static_cast<size_t>(t % k::kQsaRing) * 256, 256);
-  for (int b = std::max(0, p0 / 4 - 1); b < t1 / 4; ++b) take(c.kc, (page_of(b * 4) * 16 + b % 16) * 256, 256);
+  for (int b = std::max(0, p0 / 4 - 1); b < t1 / 4; ++b)
+    if (b % s.idx_ways() == s.idx_side()) take(c.kc, (page_of(b * 4) * s.page_keys() + b % 16 / s.idx_ways()) * 256, 256);
   return st;
 }
 
@@ -1971,8 +2009,9 @@ void tree_report(const TreeTally &t, const std::string &who) {
 
 // Single tree segments at each context x p0 % 4 x shape, then mixed layouts, on the fabric's first C cards. contexts:
 // the first positions' bases.
-void test_trees(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, const std::vector<int> &contexts, const char *tag, bool split = false) {
-  TreeRig g = make_tree_rig(f, C, m, kv, split);
+void test_trees(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, const std::vector<int> &contexts, const char *tag, bool split = false,
+                k::QsaIndexSplit index = k::QsaIndexSplit::replicated) {
+  TreeRig g = make_tree_rig(f, C, m, kv, split, index);
   const std::string who = std::string(tag) + ", " + kv_name(kv) + " KV, " + std::to_string(C) + (C == 1 ? " card" : " cards");
   TreeTally t;
   uint32_t seed = 66000;
@@ -2002,6 +2041,242 @@ void test_trees(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, const 
 }
 
 // The refusals: qsa_store and over-long / tkc-less tree steps, malformed moves (one card).
+// The index keys split by blocks == replicated on `C` cards, bit for bit: the block scores, the selection, attn and out of
+// chain, multi-segment and tree steps from the same random caches (a third of the keys tied), and of the step after each
+// (it reads the keys the step stored). Positions: rows with fewer blocks than cards, rows that take every block, and
+// rows of which a card holds more than 512 blocks, so its own list is cut.
+void test_index_split(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, bool kv_by_tokens = false) {
+  TreeRig whole = make_tree_rig(f, C, m, kv, kv_by_tokens), split = make_tree_rig(f, C, m, kv, kv_by_tokens, k::QsaIndexSplit::blocks);
+  const int H = m.s.hidden, ways = split.d[0].s.idx_ways();
+  struct Case {
+    std::vector<TreeSeg> segs;
+    int code = 0;
+  };
+  std::vector<Case> cases;
+  for (const int pos : {0, 2, 7, 13, 2040, 3001, 9002, 16400, 16403})
+    for (const int rows : {1, 4}) cases.push_back({{{0, pos, rows}}});
+  cases.push_back({{{0, 16401, 4}, {1, 1, 4}, {2, 9000, 4}, {3, 2047, 4}}, 4});
+  for (const int pos : {5, 9001, 16402})
+    for (const auto &shape : tree_shapes()) cases.push_back({{{1, pos, static_cast<int>(shape.size()), shape}}});
+  size_t rows_seen = 0, rows_ok = 0, keys_ok = 0, cut = 0;
+  uint32_t seed = 88000;
+  for (const Case &cs : cases) {
+    XRows x, next;
+    std::vector<TreeSeg> after;
+    bool tree = false;
+    for (const TreeSeg &sg : cs.segs) {
+      for (int j = 0; j < sg.n; ++j) x.push_back(row_x(H, ++seed));
+      tree |= !sg.par.empty();
+      after.push_back({sg.slot, sg.pos + sg.n, 1});
+      next.push_back(row_x(H, ++seed));
+    }
+    restore(whole);
+    restore(split);
+    const TreeOut a = tree_step(whole, cs.segs, cs.code, x, tree), b = tree_step(split, cs.segs, cs.code, x, tree);
+    for (int r = 0; r < static_cast<int>(x.size()); ++r) {
+      ++rows_seen;
+      rows_ok += same_result(whole, a, r, b, r);
+      bool keys = true;
+      for (size_t c = 0; c < split.d.size(); ++c) {
+        const int own = b.nblk[c][static_cast<size_t>(r)];
+        keys &= own == k::qsa_side_blocks(a.nblk[c][static_cast<size_t>(r)], ways, static_cast<int>(c));
+        for (int g = 0; g < own && keys; ++g)
+          keys &= b.keys[c][static_cast<size_t>(r) * b.key_stride + g] == a.keys[c][static_cast<size_t>(r) * a.key_stride + g * ways + c];
+        cut += c == 0 && own > k::kQsaTopBlocks;
+      }
+      keys_ok += keys;
+    }
+    if (tree) continue;  // the accepted path's move and the steps after it: test_trees
+    const TreeOut na = tree_step(whole, after, 1, next, false), nb = tree_step(split, after, 1, next, false);
+    for (int r = 0; r < static_cast<int>(next.size()); ++r) ++rows_seen, ++keys_ok, rows_ok += same_result(whole, na, r, nb, r);
+  }
+  uint32_t err = 0;
+  for (const Card &d : split.d) err |= rd(*d.q, d.wire.error, 1)[0];
+  char what[400];
+  std::snprintf(what, sizeof what,
+                "index split, %s KV%s, %d cards: selection, attn and out == the replicated keys' (%zu / %zu rows), block scores (%zu); %zu rows with a "
+                "card's list cut at 512; no mailbox timeout",
+                kv_name(kv), kv_by_tokens ? " split by tokens" : "", C, rows_ok, rows_seen, keys_ok, cut);
+  expect(rows_ok == rows_seen && keys_ok == rows_seen && cut > 0 && !err, what);
+  for (TreeRig *g : {&whole, &split})
+    for (auto &d : g->d) free_card(f, d);
+}
+// How a prompt call of the index split takes its selections (qsa_rows).
+enum class IndexRowsForm { replicated, mailbox, owners };
+struct PromptOut {
+  std::vector<std::vector<uint16_t>> out, attn;    // per card
+  std::vector<std::vector<int32_t>> sel, sel_n;    // per card: [M][512], [M]
+};
+// One prompt call of M rows at p0 (slot 0) on every card of the rig.
+PromptOut prompt_call(TreeRig &g, IndexRowsForm form, int p0, int M, const std::vector<uint16_t> &x) {
+  xenithium::Fabric &f = *g.f;
+  const int C = static_cast<int>(g.d.size()), H = g.d[0].s.hidden;
+  const size_t R4 = static_cast<size_t>(M) + 4;
+  struct Rows {
+    k::QsaRowsScratch rs;
+    k::PairRowsWire wire;
+    k::PairSplit lists;  // the lists to their owners (recv lines) and the selections back (out lines)
+    k::PairSplitSend send;
+    std::function<void(const sycl::event *)> between;
+    bf16 *x = nullptr, *out = nullptr;
+    int32_t *words = nullptr;
+  };
+  std::vector<Rows> rows(static_cast<size_t>(C));
+  std::vector<void *> mem;
+  std::vector<int32_t> words(static_cast<size_t>((M + 3) / 4) * k::kSegRec, 0);
+  for (int sl = 0; sl < (M + 3) / 4; ++sl) words[static_cast<size_t>(sl) * k::kSegRec + k::kSegPos] = p0 + 4 * sl;
+  for (int c = 0; c < C; ++c) {
+    Card &d = g.d[c];
+    const auto &s = d.s;
+    Rows &r = rows[static_cast<size_t>(c)];
+    auto dev = [&](size_t bytes) {
+      void *p = f.alloc(c, std::max<size_t>(bytes, 64));
+      d.q->memset(p, 0xA5, std::max<size_t>(bytes, 64)).wait();
+      mem.push_back(p);
+      return p;
+    };
+    auto box = [&](size_t bytes) {
+      auto *p = static_cast<uint32_t *>(f.alloc_mailbox(c, bytes));
+      d.q->memset(p, 0, bytes).wait();
+      mem.push_back(p);
+      return p;
+    };
+    k::QsaRowsScratch &rs = r.rs;
+    rs.y = static_cast<float *>(dev(R4 * d.w.qkv.n * 4));
+    rs.yi = static_cast<float *>(dev(R4 * d.w.idx.n * 4));
+    rs.attn = static_cast<bf16 *>(dev(R4 * s.o_k() * 2));
+    rs.partial = static_cast<float *>(dev(static_cast<size_t>(M) * H * 4));
+    rs.q = static_cast<bf16 *>(dev(R4 * s.attn_hq() * 256 * 2));
+    rs.iq = static_cast<bf16 *>(dev(R4 * 4 * 128 * 2));
+    rs.nblk = static_cast<int32_t *>(dev(R4 * 4));
+    rs.sel = static_cast<int32_t *>(dev(R4 * 512 * 4));
+    rs.sel_n = static_cast<int32_t *>(dev(R4 * 4));
+    rs.score_words = k::qsa_score_words(kTreeCap, k::kQsaRowsBatch);
+    rs.score = static_cast<uint32_t *>(dev(rs.score_words * 4));
+    rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * k::kQsaRowsBatch * 4));
+    if (s.kv_ways() > 1) {
+      rs.pend = static_cast<float *>(dev(k::qsa_pair_floats(M, s.hq()) * 4));
+      rs.pair.inbox = box(k::qsa_pair_words(M, s.hq()) * 4);
+      rs.pair.error = d.wire.error, rs.pair.rows_max = M;
+      k::qsa_pair_init(*d.q, rs.pair.inbox, M, s.hq()).wait();
+    }
+    r.x = static_cast<bf16 *>(dev(R4 * H * 2));
+    r.out = static_cast<bf16 *>(dev(R4 * H * 2));
+    d.q->memcpy(r.x, x.data(), static_cast<size_t>(M) * H * 2).wait();
+    r.words = static_cast<int32_t *>(dev(words.size() * 4));
+    d.q->memcpy(r.words, words.data(), words.size() * 4).wait();
+    r.wire.inbox = box(k::pair_rows_wire_words(M, H, C) * 4);
+    k::pair_rows_wire_init(*d.q, M, H, r.wire.inbox, C).wait();
+    r.wire.error = d.wire.error, r.wire.rows_max = M, r.wire.n_max = H;
+    r.lists.rows_max = M, r.lists.n_max = k::kQsaListWords, r.lists.cards = C, r.lists.card = c;
+    r.lists.recv = static_cast<float *>(dev(k::pair_split_recv_elems(M, k::kQsaListWords, C, c) * 4));
+    r.lists.flags = box(k::kPairSplitFlagBytes);
+    r.lists.error = d.wire.error;
+  }
+  for (int c = 0; c < C; ++c) {
+    Rows &r = rows[static_cast<size_t>(c)];
+    if (C == 2) {
+      const Rows &peer = rows[static_cast<size_t>(1 - c)];
+      r.wire.peer_inbox = peer.wire.inbox;
+      r.lists.peer_recv = peer.lists.recv, r.lists.peer_flags = peer.lists.flags;
+    } else {
+      r.wire.quad.card = c;
+      for (int o = 0; o < C; ++o) {
+        const Rows &other = rows[static_cast<size_t>(o)];
+        r.wire.quad.inbox[o] = other.wire.inbox;
+        r.lists.recv_of[o] = other.lists.recv, r.lists.flags_of[o] = other.lists.flags;
+      }
+    }
+    if (r.rs.pair.inbox) r.rs.pair.peer_inbox = rows[static_cast<size_t>(c ^ 1)].rs.pair.inbox;
+  }
+  constexpr uint32_t kSeq = 1;  // (fresh flag lines per call)
+  std::vector<void *> sel_of, sel_n_of;
+  for (const Rows &r : rows) sel_of.push_back(r.rs.sel), sel_n_of.push_back(r.rs.sel_n);
+  const k::SplitShare shares[] = {{sel_of.data(), k::kQsaTopBlocks * sizeof(int32_t)}, {sel_n_of.data(), sizeof(int32_t)}};
+  if (form == IndexRowsForm::owners)  // the other cards copy into these
+    for (int c = 0; c < C; ++c) {
+      const Rows &r = rows[static_cast<size_t>(c)];
+      f.ready_for_peer_copies(c, std::vector<void *>{r.lists.recv, r.rs.sel, r.rs.sel_n});
+    }
+  for (int c = 0; c < C; ++c) {
+    Card &d = g.d[c];
+    Rows &r = rows[static_cast<size_t>(c)];
+    if (form == IndexRowsForm::owners) {
+      r.send = {nullptr, &r.lists, kSeq};
+      r.between = [&, c](const sycl::event *) {
+        k::pair_split_share(*g.d[c].q, nullptr, c, M, shares, rows[static_cast<size_t>(c)].lists, kSeq);
+        k::pair_split_wait(*g.d[c].q, rows[static_cast<size_t>(c)].lists, kSeq);
+      };
+      r.rs.index_send = &r.send, r.rs.between = &r.between;
+    }
+    k::qsa_rows(*d.q, d.s, M, r.x, d.w, g.c[c], d.rope, r.words, k::kSegRec, p0, d.sc, r.rs, &r.wire, 0, r.out);
+  }
+  PromptOut o;
+  for (int c = 0; c < C; ++c) {
+    Card &d = g.d[c];
+    const Rows &r = rows[static_cast<size_t>(c)];
+    d.q->wait_and_throw();
+    o.out.push_back(rd(*d.q, reinterpret_cast<const uint16_t *>(r.out), static_cast<size_t>(M) * H));
+    o.attn.push_back(rd(*d.q, reinterpret_cast<const uint16_t *>(r.rs.attn), static_cast<size_t>(M) * d.s.o_k()));
+    o.sel.push_back(rd(*d.q, r.rs.sel, static_cast<size_t>(M) * k::kQsaTopBlocks));
+    o.sel_n.push_back(rd(*d.q, r.rs.sel_n, static_cast<size_t>(M)));
+  }
+  for (void *p : mem) f.release(p);
+  return o;
+}
+// Prompt calls on index keys split by blocks == replicated, bit for bit: both exchanges (the mailbox by batches, the
+// lists to their rows' owners), the selection of every row past 512 blocks, attn, out, and the decode step after it.
+void test_index_split_rows(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, bool kv_by_tokens = false) {
+  TreeRig whole = make_tree_rig(f, C, m, kv, kv_by_tokens), split = make_tree_rig(f, C, m, kv, kv_by_tokens, k::QsaIndexSplit::blocks);
+  const int H = m.s.hidden;
+  struct Call {
+    int p0, rows;
+  };
+  size_t rows_seen = 0, rows_ok = 0, selected = 0, next_ok = 0, calls = 0;
+  uint32_t seed = 99000;
+  // across 2,048 tokens; past the cut of a card's own list; few rows (fewer than a batch, an uneven tail)
+  for (const Call call : {Call{1900, 300}, Call{9001, 131}, Call{16000, 300}, Call{16300, 7}, Call{16290, 64}}) {
+    std::vector<uint16_t> x;
+    for (int r = 0; r < call.rows; ++r) {
+      const auto row = row_x(H, ++seed);
+      x.insert(x.end(), row.begin(), row.end());
+    }
+    const XRows next = {row_x(H, ++seed), row_x(H, ++seed), row_x(H, ++seed), row_x(H, ++seed)};
+    const std::vector<TreeSeg> after = {{0, call.p0 + call.rows, 4}};
+    restore(whole);
+    const PromptOut want = prompt_call(whole, IndexRowsForm::replicated, call.p0, call.rows, x);
+    const TreeOut want_next = tree_step(whole, after, 0, next, false);
+    for (const IndexRowsForm form : {IndexRowsForm::mailbox, IndexRowsForm::owners}) {
+      if (form == IndexRowsForm::owners && call.rows < C) continue;
+      restore(split);
+      const PromptOut got = prompt_call(split, form, call.p0, call.rows, x);
+      for (int r = 0; r < call.rows; ++r) {
+        bool same = true;
+        const bool selects = (call.p0 + r + 1) / k::kQsaCompress > k::kQsaTopBlocks;
+        for (size_t c = 0; c < whole.d.size(); ++c) {
+          const auto equal = [r](const auto &a, const auto &b, int n) { return std::equal(a.begin() + r * n, a.begin() + (r + 1) * n, b.begin() + r * n); };
+          same &= equal(got.out[c], want.out[c], H) && equal(got.attn[c], want.attn[c], whole.d[c].s.o_k());
+          if (selects) same &= equal(got.sel[c], want.sel[c], k::kQsaTopBlocks) && equal(got.sel_n[c], want.sel_n[c], 1);
+        }
+        ++rows_seen, rows_ok += same, selected += selects;
+      }
+      const TreeOut got_next = tree_step(split, after, 0, next, false);
+      bool same = true;
+      for (int r = 0; r < 4; ++r) same &= same_result(whole, want_next, r, got_next, r);
+      ++calls, next_ok += same;
+    }
+  }
+  uint32_t err = 0;
+  for (const Card &d : split.d) err |= rd(*d.q, d.wire.error, 1)[0];
+  char what[400];
+  std::snprintf(what, sizeof what,
+                "index split, %s KV%s, %d cards, qsa_rows by mailbox and by owners: selection, attn and out == the replicated keys' (%zu / %zu rows, %zu past "
+                "512 blocks); the next 4-row step (%zu / %zu); no mailbox timeout",
+                kv_name(kv), kv_by_tokens ? " split by tokens" : "", C, rows_ok, rows_seen, selected, next_ok, calls);
+  expect(rows_ok == rows_seen && selected > 0 && next_ok == calls && !err, what);
+  for (TreeRig *g : {&whole, &split})
+    for (auto &d : g->d) free_card(f, d);
+}
 void test_tree_refusals(xenithium::Fabric &f, const Model &m) {
   Card d = make_card(f, 0, m, 1, k::QsaKv::i8, 1, false, 0);
   bf16 *tkc = static_cast<bf16 *>(d.dev(f, 0, k::kQsaTreeKcElems * 2));
@@ -2129,7 +2404,7 @@ void test_rows_mrope(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, 
     d.q->memset(d.c.v, 0xA5, P * k::qsa_page_v_bytes(s));
     d.q->memset(d.c.ks, 0xA5, P * k::qsa_page_scale_floats(s) * 4);
     d.q->memset(d.c.vs, 0xA5, P * k::qsa_page_vscale_floats(s) * 4);
-    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems(d.s) * 2);
     d.q->memset(d.c.ring, 0xA5, k::kQsaRing * 128 * 2).wait();
   };
   auto rows_x = [&](int p, int n) { return std::vector<uint16_t>(X.begin() + static_cast<size_t>(p) * H, X.begin() + static_cast<size_t>(p + n) * H); };
@@ -2163,7 +2438,7 @@ void test_rows_mrope(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, 
     g.v = rd(*d.q, d.c.v, P * k::qsa_page_v_bytes(s));
     g.ks = rd(*d.q, d.c.ks, P * k::qsa_page_scale_floats(s));
     g.vs = rd(*d.q, d.c.vs, P * k::qsa_page_vscale_floats(s));
-    g.kc = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems() * 2);
+    g.kc = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems(d.s) * 2);
     g.ring = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.ring), k::kQsaRing * 128 * 2);
     step(p0 + M, 4);  // the next decode step reads what the call left
     d.q->wait_and_throw();
@@ -2232,6 +2507,32 @@ int main() {
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees, KV split by tokens", true);
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
+    }
+    if (f.size() > 1 && section("idx-split")) {  // the index keys split by blocks, two and four cards
+      constexpr auto kBlocks = k::QsaIndexSplit::blocks;
+      const auto on = [&](xenithium::Fabric &cards) {
+        const int C = static_cast<int>(cards.size());
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+          test_index_split(cards, C, model, kv);
+        }
+        test_cards(cards, model, k::QsaKv::i8v4, "index split, int8-v4 KV,", kBlocks);
+        test_trees(cards, C, model, k::QsaKv::i8v4, {3000, 16400}, "index split, trees", false, kBlocks);
+      };
+      on(f);
+      if (loader.size() >= 4) {
+        xenithium::Fabric f4(loader, {0, 1, 2, 3});
+        on(f4);
+        test_index_split(f4, 4, model, k::QsaKv::i8v4, true);
+        test_cards_owner(f4, model, k::QsaKv::i8v4, "index split, int8-v4 KV,", kBlocks);
+      }
+    }
+    if (f.size() > 1 && section("idx-split-rows")) {  // ... their prompt calls
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_index_split_rows(f, static_cast<int>(f.size()), model, kv);
+      if (loader.size() >= 4) {
+        xenithium::Fabric f4(loader, {0, 1, 2, 3});
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_index_split_rows(f4, 4, model, kv);
+        test_index_split_rows(f4, 4, model, k::QsaKv::i8v4, true);
+      }
     }
     if (loader.size() >= 4 && section("xmx-cards")) {  // the xmx prompt attention on four cards: heads split, split by tokens
       xenithium::Fabric f4(loader, {0, 1, 2, 3});

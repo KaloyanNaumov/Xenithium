@@ -179,6 +179,10 @@ struct ModelOptions {
   // its tokens; tokens = each every other token (a quarter of the K / V per card; the partner's q heads replicated, one
   // pair exchange per attention layer, a numerics change). The MTP layer's KV follows. Four cards only.
   kernels::QsaKvSplit kv_split = kernels::QsaKvSplit::heads;
+  // Where the indexer's compressed keys are stored (kernels/attention/qsa.hpp): replicated = on every card; blocks =
+  // each block's key on one card, 1 / cards of them each, for an exchange of the cards' candidate lists per selecting
+  // layer. The same bits. The MTP layer's follow. Two or four cards.
+  kernels::QsaIndexSplit index_split = kernels::QsaIndexSplit::replicated;
   int64_t hot = -1;                   // hot experts per card; -1 = measured from free VRAM
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)

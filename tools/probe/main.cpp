@@ -1995,6 +1995,10 @@ int main(int argc, char **argv) {
       if (std::string(val) != "heads" && std::string(val) != "tokens") throw std::invalid_argument("--kv-split heads|tokens");
       g_kv_tokens = std::string(val) == "tokens";
     }
+    else if (a == "--index-split") {
+      if (std::string(val) != "replicated" && std::string(val) != "blocks") throw std::invalid_argument("--index-split replicated|blocks");
+      g_index_blocks = std::string(val) == "blocks";
+    }
     else if (a == "--draft-conf") g_draft_conf = true, g_draft_conf_path = val;
     else if (a == "--seq-tokens") o.seq_tokens = v;
     else if (a == "--pf-prompt-len") o.pf_prompt_len = v;

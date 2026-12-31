@@ -164,7 +164,7 @@ void Model::snap_fork(int dst, int src, int id) {
         bufs.push_back({cc.ks, k::qsa_page_scale_floats(sh) * 4});
         bufs.push_back({cc.vs, k::qsa_page_vscale_floats(sh) * 4});
       }
-      bufs.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
+      bufs.push_back({cc.kc, k::qsa_page_kc_elems(sh) * 2});
     };
     const Card &K = *cards_[static_cast<size_t>(c)];
     for (int l : qs_.layers) add(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
