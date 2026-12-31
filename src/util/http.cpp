@@ -55,7 +55,8 @@ std::string dechunk(const std::string &b) {
 
 }  // namespace
 
-Response request(const std::string &method, const std::string &url, const std::string &body, double timeout_s) {
+Response request(const std::string &method, const std::string &url, const std::string &body, double timeout_s,
+                 const std::string &content_type) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
   if (url.rfind("http://", 0) != 0) fail("only http:// URLs: " + url);
   const size_t hs = 7, ps = url.find('/', hs);
@@ -82,7 +83,7 @@ Response request(const std::string &method, const std::string &url, const std::s
   if (s.fd < 0) fail("connect " + hostport + ": " + last);
 
   std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + hostport + "\r\nConnection: close\r\nAccept: application/json\r\n";
-  if (!body.empty()) req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  if (!body.empty()) req += "Content-Type: " + content_type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
   req += "\r\n" + body;
   for (size_t off = 0; off < req.size();) {
     wait_ready(s.fd, POLLOUT, deadline);
