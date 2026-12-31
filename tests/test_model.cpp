@@ -1492,6 +1492,32 @@ void kv_block_cache() {
   expect(budget_ok && misses_ok, "kv block cache: fills are this step's missed blocks, once each, within the budget");
 }
 
+// Copies made as pages leave the pool (KvBlockCache::fill_free): the first blocks get the free places, none is taken away.
+void kv_block_cache_fill_free() {
+  constexpr int kPlaces = 8;
+  using Blocks = std::vector<int32_t>;
+  m::KvBlockCache cache(2, 4, kPlaces);
+  auto fill = [&](int layer, const Blocks &blocks) {
+    std::vector<m::KvBlockCache::Fill> fills;
+    cache.fill_free(layer, blocks, fills);
+    cache.end_step();
+    return fills;
+  };
+  auto placed = [&](int layer, const Blocks &blocks) { return std::ranges::count_if(blocks, [&](int32_t b) { return cache.place_of(layer, b) != m::KvBlockCache::kNone; }); };
+
+  const auto first = fill(1, {15, 14, 13, 12, 11, 10, 9, 8, 7, 6});
+  const bool all_free = std::ranges::all_of(first, [](const auto &x) { return x.layer == 1 && x.evicted == m::KvBlockCache::kNone; });
+  expect(first.size() == kPlaces && all_free && placed(1, {15, 14, 13, 12, 11, 10, 9, 8}) == kPlaces && placed(1, {7, 6}) == 0 && placed(0, {15, 8}) == 0,
+         "kv block cache: pages that leave fill the free places of their layer, the first blocks named");
+  expect(fill(1, {40}).empty(), "kv block cache: a full layer keeps its blocks when pages leave");
+  cache.touch(1, 40);
+  const auto missed = cache.take_fills(4);
+  expect(missed.size() == 1 && missed[0].block == 40 && missed[0].evicted == 15, "kv block cache: a missed block takes the place of a filled one no step read, the first filled");
+  const int32_t page = 2;  // blocks 32 .. 47
+  cache.forget(std::span(&page, 1));
+  expect(fill(1, {1, 2}).size() == 1 && placed(1, {1}) == 1, "kv block cache: a forgotten block's place is free again");
+}
+
 // the shared KV pool's host table (model/kv_pages.hpp)
 void kv_pages() {
   {  // fixed layout: the identity table, every page owned from the start, release keeps them
@@ -2002,6 +2028,7 @@ int main() {
     kv_pages();
     kv_index_only_pages();
     kv_block_cache();
+    kv_block_cache_fill_free();
     kv_lend();
     kv_lend_regions();
     seq_reader();

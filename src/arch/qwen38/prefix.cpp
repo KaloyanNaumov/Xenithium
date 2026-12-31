@@ -331,6 +331,7 @@ void Model::kv_move_old_pages(int slot) {
     k::kv_copy_pages(q, keys, fork_pages_[c], fork_pages_[c] + n, n);
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  kv_tier_->pages_leave(host, from);
   kvp_.leave_pool(slot, old, ids);
   kv_upload();
   old += n;

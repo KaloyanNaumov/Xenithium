@@ -10,6 +10,7 @@
 // taken after the last one's entries are written, since a place may be given away again.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -71,14 +72,8 @@ class KvBlockCache {
     for (size_t i = 0; i < layers_.size(); ++i) {
       Layer &l = layers_[(first_layer_ + i) % layers_.size()];
       for (const int32_t block : l.missed) {
-        const int32_t p = l.oldest;
-        if (fills.size() >= most || l.used[static_cast<size_t>(p)].step == step_) break;
-        const int32_t evicted = l.used[static_cast<size_t>(p)].block;
-        if (evicted != kNone) l.place_of[static_cast<size_t>(evicted)] = kNone;
-        l.used[static_cast<size_t>(p)].block = block;
-        l.place_of[static_cast<size_t>(block)] = p;
-        use(l, p);
-        fills.push_back({.layer = static_cast<int>((first_layer_ + i) % layers_.size()), .block = block, .place = p, .evicted = evicted});
+        if (fills.size() >= most || !can_give_place(l)) break;
+        fills.push_back(give_place(static_cast<int>((first_layer_ + i) % layers_.size()), block));
       }
     }
     first_layer_ = (first_layer_ + 1) % layers_.size();  // a round cut short by `most` does not starve the same layers
@@ -86,7 +81,15 @@ class KvBlockCache {
     return fills;
   }
 
-  // Ends the step without copies (a round is under way).
+  // Copies for blocks no step has missed (their pages leave the pool now), as many of the first ones as the layer has free
+  // places; appended to `fills`. None of the blocks has a place yet. The caller ends the step after its last layer: until
+  // then the blocks count as read in it, and none of them would give its place away.
+  void fill_free(int layer, std::span<const int32_t> blocks, std::vector<Fill> &fills) {
+    const auto free = static_cast<size_t>(places_ - layers_[static_cast<size_t>(layer)].held);
+    for (const int32_t block : blocks.first(std::min(free, blocks.size()))) fills.push_back(give_place(layer, block));
+  }
+
+  // Ends the step without copies.
   void end_step() {
     for (Layer &l : layers_) l.missed.clear();
     ++step_;
@@ -103,6 +106,7 @@ class KvBlockCache {
           unlink(l, p);
           append_oldest(l, p);
           p = kNone;
+          --l.held;
         }
   }
 
@@ -122,7 +126,21 @@ class KvBlockCache {
     std::vector<int32_t> missed;      // the current step's, once each
     std::vector<Place> used;          // [place]
     int32_t newest = kNone, oldest = kNone;
+    int held = 0;                     // places with a block
   };
+
+  // The place read longest ago (a free one before any other) may go to another block, unless this step read or gave it.
+  [[nodiscard]] bool can_give_place(const Layer &l) const { return l.used[static_cast<size_t>(l.oldest)].step != step_; }
+  Fill give_place(int layer, int32_t block) {
+    Layer &l = layers_[static_cast<size_t>(layer)];
+    const int32_t p = l.oldest, evicted = l.used[static_cast<size_t>(p)].block;
+    if (evicted != kNone) l.place_of[static_cast<size_t>(evicted)] = kNone;
+    else ++l.held;
+    l.used[static_cast<size_t>(p)].block = block;
+    l.place_of[static_cast<size_t>(block)] = p;
+    use(l, p);
+    return {.layer = layer, .block = block, .place = p, .evicted = evicted};
+  }
 
   static void unlink(Layer &l, int32_t p) {
     const Place &x = l.used[static_cast<size_t>(p)];

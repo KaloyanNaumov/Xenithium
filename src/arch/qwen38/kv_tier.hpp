@@ -2,18 +2,22 @@
 //
 // An index-only page (kernels::QsaTier) keeps its compressed keys in VRAM and its K / V in the host pool; the decode
 // attention reads a selected block there in place. KvTier keeps copies of the blocks the sequences select most in pool
-// pages set aside for it (model::KvBlockCache). Each round takes four step boundaries, and no step waits for it:
-//   1. a step's selections, left in card 0's VRAM by its select stages, go to the host beside the next step;
-//   2. the worker thread looks them up, picks the copies to make and gathers the blocks into pinned staging while the
-//      next step runs;
-//   3. the staging goes to every card on the copy queues, beside the next step;
-//   4. the copies have landed: one launch per card moves the blocks to their places and changes their entries
-//      (kernels::kv_block_fill), ahead of the next step.
+// pages set aside for it (model::KvBlockCache). A round of copies follows each step, and no step waits for it:
+//   1. while the next step runs, the worker thread reads the step's selections, which its select stages left in card 0's
+//      VRAM, looks them up, picks the copies to make, gathers the blocks and sends them to every card's staging;
+//   2. at the boundary after that step, one launch per card moves the blocks to their places and changes their entries
+//      (kernels::kv_block_fill), ahead of the step that follows.
+// So the copies serve the second step after the one that missed. A round that takes longer than a step lands a boundary
+// later, and the steps in between are not looked at.
+// Blocks of pages that leave the pool are copied from pool to pool while places are free, so a sequence does not start
+// with every old block in host memory.
 // A step therefore reads a block whole from one place or the other, and its bits do not depend on which.
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -27,6 +31,7 @@
 #include "xenithium/kernels/attention/qsa.hpp"
 #include "xenithium/model/kv_block_cache.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/l0.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -62,6 +67,10 @@ class KvTier {
   // 0 (empty: all of its pages are in the pool); they must stay as they are until the next boundary or settle().
   void step_done(int parity, std::span<const std::span<const int32_t>> row_pages);
 
+  // Pages about to leave the pool, oldest first: page i is on pool_pages[i] still and on host_pages[i] already. Copies
+  // their blocks to the free places, the newest first. At a step boundary, no round under way.
+  void pages_leave(std::span<const int32_t> host_pages, std::span<const int32_t> pool_pages);
+
   // Ends the round under way (its copies land first). Before any change to the host pages a step's rows were given with.
   void settle();
   // The host pages get another content: their blocks are read from host memory again. At a step boundary.
@@ -70,22 +79,28 @@ class KvTier {
   struct Stats {
     uint64_t hits = 0, misses = 0;    // selected old blocks read from VRAM / from host memory (every row's)
     uint64_t fills = 0, rounds = 0;   // blocks copied, rounds that copied some
-    uint64_t skipped = 0;             // steps whose selections were not looked at (the worker or a copy was busy)
+    uint64_t skipped = 0;             // steps whose selections were not looked at (the worker was busy)
     double worker_ms = 0;
   };
   [[nodiscard]] Stats stats() const { return stats_; }
 
  private:
-  enum class Stage : uint8_t { idle, reading, picking, copying };
-  // Pinned, then copied to the card in one piece: the blocks, then their fills.
+  // Pinned, then copied to the card in one piece: the blocks, then their fills. Two on the card, used in turn: a round
+  // is sent while the launch that reads the last one's may still run.
   struct Staging {
-    uint8_t *pinned = nullptr, *card = nullptr;
+    uint8_t *pinned = nullptr;
+    std::array<uint8_t *, 2> card{};
   };
   void work();
-  void start_worker();  // step 2
-  void pick_fills();    // the worker's part of a round
-  void land();          // step 4
+  // The worker's part of a round, on its own copy queues.
+  void run_round();
+  void read_selections();
+  void pick_fills();
+  void send_fills();
+  [[nodiscard]] bool round_ready();
+  void land();  // the round's end at a step boundary; throws what the worker's part threw
   [[nodiscard]] size_t staged_bytes(int card, size_t fills) const;
+  [[nodiscard]] int32_t pool_place(int32_t cache_place) const;  // KvBlockCache's place -> the block's in the pool
   // A step's selections, packed by its rows: per layer [rows][kQsaTopBlocks] blocks, then the [rows] counts.
   [[nodiscard]] size_t selection_words(int layers, int rows) const;  // of the first `layers` layers
   [[nodiscard]] int32_t *step_selections(int parity) const;          // on card 0
@@ -102,18 +117,22 @@ class KvTier {
   int32_t *forget_pages_ = nullptr;                // pinned: forget's list
   int32_t *card_selected_ = nullptr;               // card 0: [parity] a step's selections (selection_words)
   int32_t *selected_ = nullptr;                    // pinned: the copy of the round's step
+  std::vector<l0::Queue> worker_copy_;             // [card] the worker's: Fabric's copy queues are the engine thread's
   std::vector<void *> mem_;
   Stats stats_;
 
-  // A round. The engine thread owns it but while stage_ is picking and picked_ is false.
-  Stage stage_ = Stage::idle;
+  // A round. The worker owns it while under_way_ and not ready_, the engine thread at any other time.
+  bool under_way_ = false;
+  int parity_ = 0;                                 // of the step it looks at
+  size_t staged_ = 0;                              // the Staging::card it uses
   std::vector<std::span<const int32_t>> row_pages_;
   std::vector<model::KvBlockCache::Fill> fills_;
-  double picking_ms_ = 0;
+  double worker_ms_ = 0;
+  std::exception_ptr failure_;
 
   std::mutex mu_;
   std::condition_variable cv_;
-  bool job_ = false, picked_ = false, stop_ = false;
+  bool job_ = false, ready_ = false, stop_ = false;
   std::thread worker_;
 };
 

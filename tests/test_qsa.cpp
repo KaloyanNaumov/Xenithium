@@ -28,6 +28,7 @@
 
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/kernels/attention/kv_block_copy.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
 #include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/rt/card.hpp"
@@ -2182,6 +2183,74 @@ void test_tier(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, const c
   for (auto &d : g.d) free_card(f, d);
 }
 
+// Block copies into the pool (kernels/attention/kv_block_copy.hpp), from the pool itself and from staging: the named places
+// get their blocks, every other block keeps its bytes, and the entries follow.
+void test_block_copies(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, bool split = false) {
+  constexpr int kCopies = 300, kEntries = 1000;
+  TreeRig g = make_tree_rig(f, C, m, kv, split);
+  const int places = static_cast<int>(g.table.size()) * k::kQsaPageBlocks;
+  std::vector<int32_t> place(static_cast<size_t>(places)), entry(kEntries);
+  std::iota(place.begin(), place.end(), 0);
+  std::iota(entry.begin(), entry.end(), 0);
+  std::mt19937 rng(8128);
+  std::shuffle(place.begin(), place.end(), rng);
+  std::shuffle(entry.begin(), entry.end(), rng);
+  // copy i: the block at place[kCopies + i] to place[i], for entry[i]; every third takes the place from entry[kCopies + i]
+  std::vector<k::KvBlockMove> moves;
+  std::vector<k::KvBlockFill> fills;
+  std::vector<int32_t> source(static_cast<size_t>(places)), entries_before(kEntries), entries_after;
+  std::iota(source.begin(), source.end(), 0);
+  for (int32_t e = 0; e < kEntries; ++e) entries_before[static_cast<size_t>(e)] = ~e;
+  entries_after = entries_before;
+  for (size_t i = 0; i < kCopies; ++i) {
+    const int32_t evicted = i % 3 == 0 ? entry[kCopies + i] : -1;
+    if (evicted >= 0) entries_before[static_cast<size_t>(evicted)] = place[i];
+    fills.push_back({.layer = 0, .entry = entry[i], .place = place[i], .evicted = evicted});
+    moves.push_back({.to = fills.back(), .from = place[kCopies + i]});
+    source[static_cast<size_t>(place[i])] = place[kCopies + i];
+    entries_after[static_cast<size_t>(entry[i])] = place[i];
+  }
+  const std::string who = std::string("block copies, ") + kv_name(kv) + " KV, " + std::to_string(C) + (C == 1 ? " card" : " cards") + (split ? ", split by tokens" : "");
+  for (int c = 0; c < C; ++c) {
+    Card &d = g.d[static_cast<size_t>(c)];
+    const k::QsaCache &cc = g.c[static_cast<size_t>(c)];
+    const k::KvBlockLayout y = k::kv_block_layout(d.s);
+    const k::KvBlockBufs pool = k::kv_block_bufs(cc);
+    // every block of the pool, by place
+    auto blocks_of = [&] {
+      std::array<std::vector<uint8_t>, k::kKvBlockBufs> bytes;
+      k::KvBlockBufs host;
+      for (size_t b = 0; b < bytes.size(); ++b) {
+        if (y.row_bytes[b] == 0) continue;
+        bytes[b] = rd(*d.q, pool.base[b], g.table.size() * k::kQsaPageBlocks * y.buf_bytes(static_cast<int>(b)));
+        host.base[b] = bytes[b].data();
+      }
+      std::vector<uint8_t> out(static_cast<size_t>(places) * y.block_bytes());
+      for (int32_t p = 0; p < places; ++p) k::kv_block_gather(y, host, p, out.data() + static_cast<size_t>(p) * y.block_bytes());
+      return out;
+    };
+    restore(g);
+    const std::vector<uint8_t> was = blocks_of();
+    std::vector<uint8_t> want(was.size()), staged;
+    for (size_t p = 0; p < source.size(); ++p) std::copy_n(was.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(source[p]) * y.block_bytes()), y.block_bytes(), want.begin() + static_cast<std::ptrdiff_t>(p * y.block_bytes()));
+    for (const k::KvBlockMove &mv : moves) {
+      const auto from = was.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(mv.from) * y.block_bytes());
+      staged.insert(staged.end(), from, from + static_cast<std::ptrdiff_t>(y.block_bytes()));
+    }
+    int32_t *blocks = up(f, c, entries_before, d.mem);
+    const k::KvBlockLayer *layer = up(f, c, std::vector<k::KvBlockLayer>{{.pool = pool, .blocks = blocks}}, d.mem);
+    k::kv_block_move(*d.q, y, layer, up(f, c, moves, d.mem), kCopies).wait();
+    const bool moved = blocks_of() == want && rd(*d.q, blocks, kEntries) == entries_after;
+    restore(g);
+    d.q->memcpy(blocks, entries_before.data(), entries_before.size() * sizeof(int32_t)).wait();
+    k::kv_block_fill(*d.q, y, layer, up(f, c, fills, d.mem), kCopies, up(f, c, staged, d.mem)).wait();
+    const bool filled = blocks_of() == want && rd(*d.q, blocks, kEntries) == entries_after;
+    expect(moved && filled, who + ", card " + std::to_string(c) + ": " + std::to_string(kCopies) + " blocks from the pool" + (moved ? "" : " (WRONG)") + " and from staging" + (filled ? "" : " (WRONG)") +
+                                " to their places, the entries with them");
+  }
+  for (auto &d : g.d) free_card(f, d);
+}
+
 // The refusals: qsa_store and over-long / tkc-less tree steps, malformed moves (one card).
 // The index keys split by blocks == replicated on `C` cards, bit for bit: the block scores, the selection, attn and out of
 // chain, multi-segment and tree steps from the same random caches (a third of the keys tied), and of the step after each
@@ -2632,12 +2701,14 @@ int main() {
         test_tier(f, 1, model, kv, "tier");
         test_tier(f, 1, m8, kv, "tier, group 8");
       }
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_block_copies(f, 1, model, kv);
       if (f.size() > 1) test_tier(f, 2, model, k::QsaKv::i8v4, "tier");
       if (loader.size() >= 4) {
         xenithium::Fabric f4(loader, {0, 1, 2, 3});
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) {
           test_tier(f4, 4, model, kv, "tier");
           test_tier(f4, 4, model, kv, "tier, KV split by tokens", true);
+          test_block_copies(f4, 4, model, kv, true);
         }
       }
     }

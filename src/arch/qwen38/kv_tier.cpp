@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -13,7 +12,7 @@ using model::KvBlockCache;
 
 namespace {
 // Blocks a round copies at most. A step of four sequences at 128K misses under 900 blocks over the 12 layers while the
-// cache holds 58 % of the old ones, and a round takes four steps.
+// cache holds 58 % of the old ones.
 constexpr size_t kRoundFills = 4096;
 constexpr int kParities = 2;
 constexpr size_t kLineWords = 16;  // 64 bytes: the kernels block-load a row's selected blocks
@@ -54,7 +53,10 @@ KvTier::KvTier(Fabric &fab, std::vector<CardLayers> cards, const Sizes &sizes, s
     layers_.push_back(static_cast<k::KvBlockLayer *>(keep(fab_.alloc(c, layers * sizeof(k::KvBlockLayer)))));
     q.memcpy(layers_.back(), on_card.data(), layers * sizeof(k::KvBlockLayer)).wait();
     const size_t bytes = staged_bytes(static_cast<int>(c), kRoundFills);
-    staging_.push_back({.pinned = static_cast<uint8_t *>(keep(fab_.alloc_host(bytes))), .card = static_cast<uint8_t *>(keep(fab_.alloc(c, bytes)))});
+    Staging staging{.pinned = static_cast<uint8_t *>(keep(fab_.alloc_host(bytes)))};
+    for (uint8_t *&card_staging : staging.card) card_staging = static_cast<uint8_t *>(keep(fab_.alloc(c, bytes)));
+    staging_.push_back(staging);
+    worker_copy_.emplace_back(fab_.ze_context(), fab_.ze_device(c), fab_.copy(c).ordinal(), "kv tier copy");
   }
   forget_pages_ = static_cast<int32_t *>(keep(fab_.alloc_host(static_cast<size_t>(sizes_.host_pages) * sizeof(int32_t))));
   const size_t step_bytes = selection_words(cache_.layers(), sizes_.step_rows) * sizeof(int32_t);
@@ -70,10 +72,7 @@ KvTier::~KvTier() {
   }
   cv_.notify_all();
   worker_.join();
-  for (size_t c = 0; c < cards_.size(); ++c) {
-    fab_.copy(c).wait();
-    fab_.compute(c).wait();
-  }
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (void *p : mem_) fab_.release(p);
 }
 
@@ -95,88 +94,85 @@ void KvTier::keep_selection(int layer, int parity, int rows, k::QsaScratch &sc) 
   sc.sel_n = sc.sel + static_cast<size_t>(rows) * k::kQsaTopBlocks;
 }
 
+int32_t KvTier::pool_place(int32_t cache_place) const {
+  return cache_pages_[static_cast<size_t>(cache_place / k::kQsaPageBlocks)] * k::kQsaPageBlocks + cache_place % k::kQsaPageBlocks;
+}
+
 void KvTier::step_done(int parity, std::span<const std::span<const int32_t>> row_pages) {
-  if (stage_ == Stage::reading) {
-    fab_.copy(0).wait();  // submitted a step ago, so it has landed; the next step writes its source again
-    start_worker();
-    ++stats_.skipped;
-    return;
-  }
-  if (stage_ == Stage::picking) {
-    {
-      const std::lock_guard lock(mu_);
-      if (!picked_) {
-        ++stats_.skipped;
-        return;
-      }
-    }
-    stats_.worker_ms += std::exchange(picking_ms_, 0);
-    stats_.hits = cache_.hits(), stats_.misses = cache_.misses();
-    if (fills_.empty()) {
-      stage_ = Stage::idle;
-    } else {
-      for (size_t c = 0; c < cards_.size(); ++c)
-        fab_.copy(c).copy(staging_[c].card, staging_[c].pinned, staged_bytes(static_cast<int>(c), fills_.size()), false);
-      stage_ = Stage::copying;
+  if (under_way_) {
+    if (!round_ready()) {
       ++stats_.skipped;
       return;
     }
-  }
-  if (stage_ == Stage::copying) {
-    for (size_t c = 0; c < cards_.size(); ++c)
-      if (!fab_.copy(c).done()) {
-        ++stats_.skipped;
-        return;
-      }
     land();
   }
   if (std::ranges::all_of(row_pages, [](const auto &pages) { return pages.empty(); })) return;
   row_pages_.assign(row_pages.begin(), row_pages.end());
-  const size_t words = selection_words(cache_.layers(), static_cast<int>(row_pages_.size()));
-  fab_.copy(0).copy(selected_, step_selections(parity), words * sizeof(int32_t), false);
-  stage_ = Stage::reading;
-}
-
-void KvTier::start_worker() {
-  stage_ = Stage::picking;
+  parity_ = parity;
+  under_way_ = true;
   {
     const std::lock_guard lock(mu_);
-    picked_ = false;
+    ready_ = false;
     job_ = true;
   }
   cv_.notify_all();
 }
 
+bool KvTier::round_ready() {
+  const std::lock_guard lock(mu_);
+  return ready_;
+}
+
 void KvTier::land() {
+  under_way_ = false;
+  if (failure_) std::rethrow_exception(std::exchange(failure_, nullptr));
+  stats_.worker_ms += worker_ms_;
+  stats_.hits = cache_.hits(), stats_.misses = cache_.misses();
+  if (fills_.empty()) return;
   for (size_t c = 0; c < cards_.size(); ++c) {
-    const uint8_t *staged = staging_[c].card;
+    const uint8_t *staged = staging_[c].card[staged_];
     const auto *fills = reinterpret_cast<const k::KvBlockFill *>(staged + fills_.size() * layout_[c].block_bytes());
     k::kv_block_fill(fab_.compute(c), layout_[c], layers_[c], fills, static_cast<int>(fills_.size()), staged);
   }
+  staged_ ^= 1;
   stats_.fills += fills_.size();
   ++stats_.rounds;
   fills_.clear();
-  stage_ = Stage::idle;
 }
 
 void KvTier::settle() {
-  if (stage_ == Stage::reading) {  // nothing is picked yet: the step's selections are not looked at
-    fab_.copy(0).wait();
-    stage_ = Stage::idle;
-  }
-  if (stage_ == Stage::picking) {
+  if (!under_way_) return;
+  {
     std::unique_lock lock(mu_);
-    cv_.wait(lock, [&] { return picked_; });
-    lock.unlock();
-    // the picked blocks count as cached from here on, so their copies are made
-    for (size_t c = 0; c < cards_.size() && !fills_.empty(); ++c)
-      fab_.copy(c).copy(staging_[c].card, staging_[c].pinned, staged_bytes(static_cast<int>(c), fills_.size()), false);
-    stage_ = fills_.empty() ? Stage::idle : Stage::copying;
+    cv_.wait(lock, [&] { return ready_; });
   }
-  if (stage_ == Stage::copying) {
-    for (size_t c = 0; c < cards_.size(); ++c) fab_.copy(c).wait();
-    land();
-    for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  land();
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+}
+
+void KvTier::pages_leave(std::span<const int32_t> host_pages, std::span<const int32_t> pool_pages) {
+  if (under_way_) throw std::logic_error("KvTier::pages_leave: a round is under way (settle first)");
+  std::vector<int32_t> blocks, pool_page_of(static_cast<size_t>(sizes_.host_pages));
+  for (size_t i = host_pages.size(); i-- > 0;) {
+    pool_page_of[static_cast<size_t>(host_pages[i])] = pool_pages[i];
+    for (int b = k::kQsaPageBlocks; b-- > 0;) blocks.push_back(host_pages[i] * k::kQsaPageBlocks + b);
+  }
+  std::vector<KvBlockCache::Fill> fills;
+  for (int l = 0; l < cache_.layers(); ++l) cache_.fill_free(l, blocks, fills);
+  cache_.end_step();
+
+  auto *moves = reinterpret_cast<k::KvBlockMove *>(staging_[0].pinned);  // the same list for every card
+  const size_t most = staged_bytes(0, kRoundFills) / sizeof(k::KvBlockMove);
+  for (size_t at = 0; at < fills.size(); at += most) {
+    const auto part = std::span(fills).subspan(at, std::min(most, fills.size() - at));
+    for (size_t i = 0; i < part.size(); ++i) {
+      const KvBlockCache::Fill &f = part[i];
+      const int32_t from_page = pool_page_of[static_cast<size_t>(f.block / k::kQsaPageBlocks)];
+      moves[i] = {.to = {.layer = f.layer, .entry = f.block, .place = pool_place(f.place), .evicted = f.evicted},
+                  .from = from_page * k::kQsaPageBlocks + f.block % k::kQsaPageBlocks};
+    }
+    for (size_t c = 0; c < cards_.size(); ++c) k::kv_block_move(fab_.compute(c), layout_[c], layers_[c], moves, static_cast<int>(part.size()));
+    for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();  // the list is written again
   }
 }
 
@@ -202,15 +198,31 @@ void KvTier::work() {
     if (stop_) return;
     job_ = false;
     lock.unlock();
-    pick_fills();
+    try {
+      run_round();
+    } catch (...) {
+      failure_ = std::current_exception();
+    }
     lock.lock();
-    picked_ = true;
+    ready_ = true;
     cv_.notify_all();
   }
 }
 
-void KvTier::pick_fills() {
+void KvTier::run_round() {
   const auto t0 = std::chrono::steady_clock::now();
+  read_selections();
+  pick_fills();
+  send_fills();
+  worker_ms_ = ms_since(t0);
+}
+
+void KvTier::read_selections() {
+  const size_t words = selection_words(cache_.layers(), static_cast<int>(row_pages_.size()));
+  worker_copy_[0].copy(selected_, step_selections(parity_), words * sizeof(int32_t), true);
+}
+
+void KvTier::pick_fills() {
   const int layers = cache_.layers(), rows = static_cast<int>(row_pages_.size());
   for (int l = 0; l < layers; ++l) {
     const int32_t *sel = selected_ + selection_words(l, rows), *sel_n = sel + static_cast<size_t>(rows) * k::kQsaTopBlocks;
@@ -224,6 +236,10 @@ void KvTier::pick_fills() {
     }
   }
   fills_ = cache_.take_fills(kRoundFills);
+}
+
+void KvTier::send_fills() {
+  if (fills_.empty()) return;
   for (size_t c = 0; c < cards_.size(); ++c) {
     const k::KvBlockLayout &y = layout_[c];
     const size_t block_bytes = y.block_bytes();
@@ -234,11 +250,12 @@ void KvTier::pick_fills() {
       k::kv_block_gather(y, cards_[c].host[static_cast<size_t>(f.layer)], f.block, staged + i * block_bytes);
       out[i] = {.layer = f.layer,
                 .entry = f.block,
-                .place = cache_pages_[static_cast<size_t>(f.place / k::kQsaPageBlocks)] * k::kQsaPageBlocks + f.place % k::kQsaPageBlocks,
+                .place = pool_place(f.place),
                 .evicted = f.evicted};
     }
+    worker_copy_[c].copy(staging_[c].card[staged_], staging_[c].pinned, staged_bytes(static_cast<int>(c), fills_.size()), false);
   }
-  picking_ms_ = ms_since(t0);
+  for (l0::Queue &q : worker_copy_) q.wait();
 }
 
 }  // namespace xenithium::arch::qwen38

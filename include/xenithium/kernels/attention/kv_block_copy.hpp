@@ -58,11 +58,19 @@ struct KvBlockFill {
   int32_t evicted = -1;  // the entry that named this place (-1: none)
 };
 
+// A fill whose bytes are still in the pool: its page is about to leave.
+struct KvBlockMove {
+  KvBlockFill to;
+  int32_t from = 0;  // the block's place in the pool now, never a place a move of the same launch writes
+};
+
 // The host side of a round: fill i's rows from the host copy into staging + i x block_bytes().
 void kv_block_gather(const KvBlockLayout &y, const KvBlockBufs &host, int32_t entry, uint8_t *staged);
 
 // The card's side: staged blocks to their places, then the entries. fills / layers: memory the card reads (pinned or its
 // own) that stays unchanged until the launch ended; no place and no entry twice in a round.
 sycl::event kv_block_fill(sycl::queue &q, const KvBlockLayout &y, const KvBlockLayer *layers, const KvBlockFill *fills, int n, const uint8_t *staged);
+// The same from the pool itself, no staging; `moves` under the same rules as `fills`.
+sycl::event kv_block_move(sycl::queue &q, const KvBlockLayout &y, const KvBlockLayer *layers, const KvBlockMove *moves, int n);
 
 }  // namespace xenithium::kernels

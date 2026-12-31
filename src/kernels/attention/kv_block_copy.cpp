@@ -7,6 +7,7 @@
 namespace xenithium::kernels {
 
 class KvBlockFillK;
+class KvBlockMoveK;
 
 KvBlockLayout kv_block_layout(const QsaShape &s) {
   const bool scaled = qsa_kv_scaled(s.kv);
@@ -30,27 +31,57 @@ void kv_block_gather(const KvBlockLayout &y, const KvBlockBufs &host, int32_t en
   }
 }
 
-sycl::event kv_block_fill(sycl::queue &q, const KvBlockLayout &y, const KvBlockLayer *layers, const KvBlockFill *fills, int n, const uint8_t *staged) {
-  if (n <= 0) return {};
-  using word = uint32_t;
+namespace {
+using word = uint32_t;
+
+// where a word of a block (KvBlockLayout's order) lies in a layer's buffers
+struct WordAt {
+  int buf = 0, head = 0;
+  size_t byte = 0;  // of the head's rows
+};
+WordAt word_at(const KvBlockLayout &y, size_t w) {
+  WordAt x{.byte = w * sizeof(word)};
+  while (x.byte >= y.buf_bytes(x.buf)) x.byte -= y.buf_bytes(x.buf++);
+  const size_t head_bytes = static_cast<size_t>(y.block_rows) * y.row_bytes[static_cast<size_t>(x.buf)];
+  x.head = static_cast<int>(x.byte / head_bytes);
+  x.byte %= head_bytes;
+  return x;
+}
+word &pool_word(const KvBlockLayout &y, const KvBlockLayer &layer, int32_t place, const WordAt &x) {
+  return *reinterpret_cast<word *>(layer.pool.base[static_cast<size_t>(x.buf)] + y.offset(x.buf, place, x.head) + x.byte);
+}
+void point_entries(const KvBlockLayer &layer, const KvBlockFill &f) {
+  layer.blocks[f.entry] = f.place;
+  if (f.evicted >= 0) layer.blocks[f.evicted] = ~f.evicted;
+}
+
+size_t block_words(const KvBlockLayout &y, const char *caller) {
   for (const int bytes : y.row_bytes)
     if (bytes % static_cast<int>(sizeof(word)) != 0)
-      throw std::invalid_argument("kv_block_fill: rows are copied by 4-byte words, got a row of " + std::to_string(bytes) + " bytes");
-  const size_t block_words = y.block_bytes() / sizeof(word);
-  return q.parallel_for<KvBlockFillK>(sycl::range<2>(static_cast<size_t>(n), block_words), [=](sycl::item<2> it) {
+      throw std::invalid_argument(std::string(caller) + ": rows are copied by 4-byte words, got a row of " + std::to_string(bytes) + " bytes");
+  return y.block_bytes() / sizeof(word);
+}
+}  // namespace
+
+sycl::event kv_block_fill(sycl::queue &q, const KvBlockLayout &y, const KvBlockLayer *layers, const KvBlockFill *fills, int n, const uint8_t *staged) {
+  if (n <= 0) return {};
+  const size_t words = block_words(y, "kv_block_fill");
+  return q.parallel_for<KvBlockFillK>(sycl::range<2>(static_cast<size_t>(n), words), [=](sycl::item<2> it) {
     const KvBlockFill &f = fills[it[0]];
-    const KvBlockLayer &layer = layers[f.layer];
-    const word value = reinterpret_cast<const word *>(staged)[it[0] * block_words + it[1]];
-    size_t at = it[1] * sizeof(word);  // the word's byte in the block, then in its buffer's part of it
-    int buf = 0;
-    while (at >= y.buf_bytes(buf)) at -= y.buf_bytes(buf++);
-    const size_t head_bytes = static_cast<size_t>(y.block_rows) * y.row_bytes[static_cast<size_t>(buf)];
-    const int h = static_cast<int>(at / head_bytes);
-    *reinterpret_cast<word *>(layer.pool.base[static_cast<size_t>(buf)] + y.offset(buf, f.place, h) + at % head_bytes) = value;
-    if (it[1] == 0) {
-      layer.blocks[f.entry] = f.place;
-      if (f.evicted >= 0) layer.blocks[f.evicted] = ~f.evicted;
-    }
+    pool_word(y, layers[f.layer], f.place, word_at(y, it[1])) = reinterpret_cast<const word *>(staged)[it[0] * words + it[1]];
+    if (it[1] == 0) point_entries(layers[f.layer], f);
+  });
+}
+
+sycl::event kv_block_move(sycl::queue &q, const KvBlockLayout &y, const KvBlockLayer *layers, const KvBlockMove *moves, int n) {
+  if (n <= 0) return {};
+  const size_t words = block_words(y, "kv_block_move");
+  return q.parallel_for<KvBlockMoveK>(sycl::range<2>(static_cast<size_t>(n), words), [=](sycl::item<2> it) {
+    const KvBlockMove &m = moves[it[0]];
+    const KvBlockLayer &layer = layers[m.to.layer];
+    const WordAt at = word_at(y, it[1]);
+    pool_word(y, layer, m.to.place, at) = pool_word(y, layer, m.from, at);
+    if (it[1] == 0) point_entries(layer, m.to);
   });
 }
 
