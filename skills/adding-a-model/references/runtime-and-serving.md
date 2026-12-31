@@ -83,3 +83,22 @@ An arch on a reused runtime starts from that runtime's profile (`src/arch/llama/
 `qwen35::runtime_profile`). The profile is the `settings` field of the arch's `ArchEntry`. After any change, run
 `build/xenithium-settings snapshot --write` and `build/xenithium-settings docs --write` and read both diffs: the
 snapshot lists the keys every arch reads. A new setting is `skills/adding-a-setting/SKILL.md`.
+
+## The three serving features
+
+A new arch implements all three, or refuses each it cannot have by name (settings profile rule + docs line with the
+reason). Build them after the KL gate and in this order; each is checked against the same model without it.
+
+| feature | what the arch provides | where | gate |
+| --- | --- | --- | --- |
+| prefix cache | `snap_capacity` > 0 and the `snap_*` methods that save, restore and fork a slot's state at a position, `resume`, `kv_trim`; `prefix_strict()` when a drafter's state depends on the token at the position; the snapshot's host bytes | the `StepModel` adapter, contract in the comments of `batch_engine.hpp` ("The prefix cache"); knobs `XEN_PREFIX_CACHE*` | a reply continued from a snapshot equals the cold reply (or the difference is measured and written in the brief); two requests on one document read it once; the second turn of a chat reports `cached_tokens`; off = byte-equal to a build without the cache |
+| step graphs | the decode step recorded once per shape (rows, context bound) and replayed; the graph's VRAM counted in the memory plan and capped (`XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`); `Capability::step_graphs` in the profile's `has` | the runtime's model class (qwen35 `step_graphs_wanted`, `graphs_recorded`) | replayed step equals the launched step bit for bit on every card count claimed; the first-use record time and per-graph MiB are measured and in the brief; a recording that cannot fit falls back to plain launches, never fails |
+| tool-call grammar | `ChatFormat::tool_call_grammar(tools, parallel_calls, strict)` returning an xgrammar structural tag of the format's call markup (text and reasoning outside a call stay free), plus `calls_or_answer_grammar` when the format has an answer of its own | `src/text/chat/formats.cpp` (`qwen_xml_tool_grammar`, `muse_tool_grammar` are the patterns); setting `XEN_TOOL_GRAMMAR` | with the xgrammar build: every constrained call parses in the known-answer tool test, `syntax` and `strict` both; tool_choice named / required / none; a grammar dead end is a bug (an empty mask is ignored by the sampler) |
+
+- Order inside one arch: prefix cache first (it changes what prefill does), step graphs second (they record the steps
+  the cache's resumes produce), grammar last (host only, no VRAM).
+- Each feature is opt-out, default on where the model supports it, and off must give the output of a build without it.
+- A drafter keeps its own state: its snapshots, its pass graphs and its row layout are part of each feature, gated with
+  the drafter on.
+- Memory: snapshots cost host RAM, graphs cost VRAM per card. Both go into the arch's `demand` (`--plan`) through the
+  same functions the load calls (`skills/sizing-memory/SKILL.md`), not into a constant.
