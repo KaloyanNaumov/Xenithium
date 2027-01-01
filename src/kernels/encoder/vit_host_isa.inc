@@ -18,7 +18,8 @@ XEN_VIT_TARGET inline V16 load16(const float *p) {
 }
 XEN_VIT_TARGET inline void store16(float *p, const V16 &x) { XEN_EACH store(p + i * kLanes, x.r[i]); }
 
-// e^x of each lane: x = n ln 2 + r, a degree 6 polynomial in r, times 2^n (relative error 2e-7). 0 below -87.
+// e^x of each lane: x = n ln 2 + r, a degree 6 polynomial in r, times 2^n (relative error 2e-7). 0 below -87;
+// for x up to 88 only.
 XEN_VIT_TARGET inline V exp_of(V x) {
   const V n = round_of(mul(x, set1(1.44269504088896341f)));
   V r = fmadd(n, set1(-0.693359375f), x);
@@ -58,12 +59,13 @@ XEN_VIT_TARGET void product(int rows, int kc, const float *a, size_t lda, const 
   strip_tail<kStripRows - 1>(rows - r, kc, a + static_cast<size_t>(r) * lda, lda, w, c + static_cast<size_t>(r) * ldc, ldc, first);
 }
 
-// x / (1 + e^(-2u)), u = sqrt(2 / pi) (x + 0.044715 x^3): gelu with tanh, without its cancellation at negative x
+// x / (1 + e^(-2u)), u = sqrt(2 / pi) (x + 0.044715 x^3): gelu with tanh, without its cancellation at negative x.
+// u is held at -43: the quotient is 0 to any sum by then, and exp_of ends at 88.
 XEN_VIT_TARGET void gelu_tanh(float *x) {
   V16 v = load16(x);
   XEN_EACH {
     const V c = v.r[i], u = mul(set1(0.7978845608028654f), fmadd(mul(mul(c, c), c), set1(0.044715f), c));
-    v.r[i] = div(c, add(set1(1.f), exp_of(mul(u, set1(-2.f)))));
+    v.r[i] = div(c, add(set1(1.f), exp_of(mul(max_of(u, set1(-43.f)), set1(-2.f)))));
   }
   store16(x, v);
 }
