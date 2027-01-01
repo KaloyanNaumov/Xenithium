@@ -55,7 +55,7 @@ struct Plan {
   [[nodiscard]] double set_aside_gib_on(int card) const;
   [[nodiscard]] double runtime_gib_on(int card) const;
   [[nodiscard]] double vram_used_gib_on(int card) const;
-  [[nodiscard]] double pinned_gib() const;     // host RAM pinned for the process's life: cold experts, embedding, prefix cache
+  [[nodiscard]] double pinned_gib() const;     // host RAM pinned for the process's life: cold experts, embedding, prefix cache, KV offload
   // Host RAM the pinned set may use: free now less the process's other RAM, the system's share and the load's peak.
   [[nodiscard]] double host_room_gib() const;
   [[nodiscard]] const settings::Finding *first_error() const;
@@ -119,7 +119,8 @@ struct CardParts {
 // false when the text is not a plan.
 [[nodiscard]] bool from_json(std::string_view text, Plan &p);
 // The plan by card as GET /xenithium/v1/config reports it: {cards: [{index, pci, usable_gib, parts_gib}], kv_tokens,
-// hot_experts, experts_total, host: {pinned_gib, cold_experts_gib, prefix_cache_gib}}.
+// hot_experts, experts_total, host: {pinned_gib, cold_experts_gib, prefix_cache_gib
+// and, with KV offload, kv_offload_gib}}.
 [[nodiscard]] json::Value by_card_json(const Plan &p);
 
 }  // namespace xenithium::memory

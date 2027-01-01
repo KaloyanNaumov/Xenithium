@@ -495,7 +495,7 @@ xenithium-repo/
 │   ├── kernels/             # SYCL & ESIMD kernels (gemm, attention, moe, comm, drafter)
 │   ├── model/               # Model weights loaders, safetensors, placement
 │   ├── rt/                  # Level Zero hardware runtime & multi-GPU TP fabric
-│   ├── core/                # Batching scheduler, prefix cache, speculative engine
+│   ├── core/                # Batching scheduler, prefix cache, KV offload, speculative engine
 │   ├── server/              # High-concurrency HTTP/REST server & SSE streaming
 │   └── text/                # Native Tokenizer, Unicode tables, Jinja parser
 ├── tools/

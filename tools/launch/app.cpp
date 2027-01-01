@@ -2508,7 +2508,8 @@ struct App::Impl {
     add("  scratch       " + memory::gib_text(p->runtime_gib) + (moe ? " GiB (prefill buffers, staging, runtime)" : " GiB (prefill buffers, runtime, the reserve)"), th::dim);
     const memory::HostMemory &host = p->available.host;
     add("Host RAM pinned " + memory::gib_text(p->pinned_gib()) + " GiB: " + (moe ? "cold experts " + memory::gib_text(p->cold_gib) + " + " : "") + "embedding " +
-            memory::gib_text(d.host.embed_gib) + (p->prefix_gib > 0 ? " + prefix cache " + memory::gib_text(p->prefix_gib) : "") + "; " +
+            memory::gib_text(d.host.embed_gib) + (p->prefix_gib > 0 ? " + prefix cache " + memory::gib_text(p->prefix_gib) : "") +
+            (d.host.kv_offload_gib > 0 ? " + KV offload " + memory::gib_text(d.host.kv_offload_gib) : "") + "; " +
             memory::gib_text(host.available_gib) + " of " + memory::gib_text(host.total_gib) + " GiB free now",
         p->pinned_gib() > p->host_room_gib() ? th::err : th::bold);
     if (val("XEN_PREFIX_CACHE") == "1" && p->prefix_gib < d.host.prefix_gib)

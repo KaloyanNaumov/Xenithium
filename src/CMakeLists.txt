@@ -67,6 +67,7 @@ if(XENITHIUM_XGRAMMAR)
 endif()
 
 add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp
+            core/kv_offload.cpp
             core/constraint_budget.cpp server/http.cpp server/server.cpp
             server/placeholder_literals.cpp server/responses.cpp server/messages.cpp  # /v1/responses, /v1/messages
             server/responses_tools.cpp  # their namespace and custom tools

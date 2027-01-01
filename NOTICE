@@ -32,3 +32,8 @@ https://github.com/mlc-ai/xgrammar (Apache License 2.0), an optional library: no
 only a build configured with XENITHIUM_XGRAMMAR=ON links it, from a checkout the builder provides. A binary built that
 way carries xgrammar and must ship its licence and notices, and those of its dlpack and picojson submodules. The tool-call
 structural tag in src/text/chat/formats.cpp follows the form of xgrammar's own tag for Qwen XML calls.
+
+KV offload (src/core/kv_offload.cpp, src/arch/qwen38/kv_offload.cpp, include/xenithium/model/kv_image.hpp).
+Keeping an evicted conversation's KV pages and snapshot as one record outside the cards, its pages in logical order so
+that it fits any slot, follows the KV spill tier of b-line by nxtlvltech, https://github.com/nxtlvlyt/b-line (a modified
+copy of Xenithium, Apache License 2.0; src/model/kv_spill.cpp at a7e48854). The code here was written anew.

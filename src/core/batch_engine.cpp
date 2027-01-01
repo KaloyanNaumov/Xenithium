@@ -156,6 +156,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
 BatchEngine::~BatchEngine() {
   stop();
   if (draft_log_) std::fclose(draft_log_);
+  offload_.reset();
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
@@ -166,6 +167,8 @@ void BatchEngine::start(EventSink *sink) {
   sink_ = sink;
   kv_shared_ = m_.kv_pool_tokens() > 0;  // the pool may have been re-sized since the constructor (kv_fit)
   kv_stats();
+  if (const auto memory = m_.kv_offload_memory(); pc_on_ && !warming_ && !offload_ && !memory.empty())
+    offload_ = std::make_unique<KvOffload>(memory, m_.prefix_strict());
   {
     std::lock_guard<std::mutex> lk(mu_);
     stop_ = false;
@@ -248,6 +251,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
     }
   } sink;
   const auto t0 = clock::now();
+  warming_ = true;
   start(&sink);
   uint64_t id = 0;
   size_t want = 0;
@@ -260,6 +264,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   stop();
   sink_ = nullptr;
   pc_clear();  // the scratch requests' sequences are not kept (the pool may be re-sized next: kv_fit)
+  warming_ = false;
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     const uint32_t slots = stats_.slots;
@@ -1911,6 +1916,7 @@ void BatchEngine::preempt_now(size_t i) {
     m_.prefill_abort();
     pf_pend_.active = false;
   }
+  offload_req(r);
   m_.kv_release(r.slot);
   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
   r.preempt = true;
@@ -1946,10 +1952,12 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
   // pages for a step come from parked sequences first, then from the requests that just ended
   auto free_cached = [&]() -> bool {
     if (!pc_on_) return false;
+    if (offload_ && offload_->wait_pages()) return true;  // pages on their way back before another sequence's
     if (pc_evict_lru(-1, -1)) return true;
     for (const auto &d : done) {
       Req &q = *active_[d.first];
       if (q.slot >= 0 && !q.pc_dropped && m_.kv_held_tokens(q.slot) > 0) {
+        offload_req(q);
         m_.kv_release(q.slot);
         pc_free_snaps(q.slot);
         q.pc_dropped = true;
@@ -2109,6 +2117,7 @@ int64_t BatchEngine::pc_tip(int slot) const {
 void BatchEngine::pc_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.prefix_snapshots = static_cast<uint32_t>(pc_count_);
+  if (offload_) stats_.kv_offload = offload_->stats();
   if (snap_host_bytes_) stats_.prefix_host_bytes = static_cast<uint64_t>(pc_count_) * *snap_host_bytes_;
 }
 
@@ -2131,6 +2140,7 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
 void BatchEngine::pc_give_up(int slot, size_t k) {
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   const bool last = c.snaps.size() == 1 && !busy(slot);
+  if (last && offload_) offload_slot(slot, c.hist);
   m_.snap_free(c.snaps[k].id);
   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
   --pc_count_;
@@ -2138,8 +2148,9 @@ void BatchEngine::pc_give_up(int slot, size_t k) {
 }
 
 void BatchEngine::pc_evict(int slot) {
-  pc_free_snaps(slot);
   SlotCache &c = pc_[static_cast<size_t>(slot)];
+  if (offload_) offload_slot(slot, c.hist);
+  pc_free_snaps(slot);
   c.hist.clear();
   c.hist.shrink_to_fit();
   c.live = -1;
@@ -2307,6 +2318,7 @@ void BatchEngine::pc_snapshot(int slot, int64_t pos, bool mark, bool inside) {
   while (id < 0) {
     if (!pc_free_one(slot, mark)) return;  // nothing it may displace
     id = save();
+    while (id < 0 && offload_ && offload_->wait_pages()) id = save();  // (a copy to host RAM still read the one given up)
   }
   c.snaps.push_back({pos, id, mark});
   ++pc_count_;
@@ -2327,6 +2339,50 @@ bool BatchEngine::pc_evict_lru(int keep_a, int keep_b) {
   if (victim < 0) return false;
   pc_evict(victim);
   return true;
+}
+
+// ---- KV offload (core/kv_offload.hpp) ----
+
+void BatchEngine::offload_slot(int slot, std::vector<int32_t> tokens) {
+  // The states that go along: the newest the next turn can continue from and the mark before it (the next prompt may
+  // differ where the reply's own template text began).
+  constexpr size_t kStates = 2;
+  if (!offload_ || warming_ || tokens.empty()) return;
+  const SlotCache &c = pc_[static_cast<size_t>(slot)];
+  const size_t n = pc_next_snaps(slot);
+  std::vector<int> ids;
+  KvOffload::Sequence s;
+  s.tokens = std::move(tokens);
+  s.tier = c.tier;
+  for (size_t k = n; k-- > 0 && ids.size() < kStates;)
+    if (k + 1 == n || c.snaps[k].mark) {
+      ids.insert(ids.begin(), c.snaps[k].id);
+      s.image.states.insert(s.image.states.begin(), c.snaps[k].pos);
+    }
+  if (ids.empty()) return;
+  s.image.tokens = s.image.states.back();
+  s.image.bytes = m_.kv_image_bytes(s.image.tokens, static_cast<int>(ids.size()));
+  s.tokens.resize(std::min(s.tokens.size(), static_cast<size_t>(s.image.tokens) + 1));
+  const uint64_t id = offload_->admit(std::move(s));
+  if (id == 0) return;
+  offload_->save(id, m_.kv_export(slot, ids, offload_->image(id)));
+  if (!kv_shared_)  // the slot's pages are its own: the next sequence writes them
+    while (offload_->wait_pages()) {
+    }
+}
+
+void BatchEngine::offload_req(const Req &r) {
+  if (!offload_) return;
+  std::vector<int32_t> tokens(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
+  tokens.insert(tokens.end(), r.out.begin(), r.out.end());
+  offload_slot(r.slot, std::move(tokens));
+}
+
+bool BatchEngine::offload_room(int64_t need, int keep_a, int keep_b) {
+  offload_->reclaim();
+  while (m_.kv_free_tokens() < need && m_.kv_free_tokens() + offload_->held_tokens() < need && pc_evict_lru(keep_a, keep_b)) {
+  }
+  return m_.kv_free_tokens() >= need || offload_->held_tokens() == 0;
 }
 
 // ---- KV lending vs the prefix cache (BatchConfig::lend_park_s / lend_pressure) ----
@@ -2359,11 +2415,16 @@ double BatchEngine::lend_park_wait_s() const {
   return w;
 }
 
-void BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b) {
-  if (!pc_on_ || !kv_shared_ || cfg_.lend_pressure == "kv") return;
+bool BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b, bool wait) {
+  if (!pc_on_ || !kv_shared_ || cfg_.lend_pressure == "kv") return true;
   const bool idle_only = cfg_.lend_pressure == "idle";
   const auto now = clock::now();
   while (m_.kv_reserve_lends(slot, tokens)) {
+    if (offload_ && offload_->held_tokens() > 0) {
+      if (!wait) return false;
+      offload_->wait_pages();
+      continue;
+    }
     int victim = -1;
     for (int s : free_slots_) {
       if (s == slot || s == keep_a || s == keep_b || m_.kv_held_tokens(s) <= 0 || !m_.kv_blocks_lend(s)) continue;
@@ -2371,11 +2432,12 @@ void BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b
       if (idle_only && dsec(now - c.parked).count() < cfg_.lend_grace_s) continue;
       if (victim < 0 || c.tick < pc_[static_cast<size_t>(victim)].tick) victim = s;
     }
-    if (victim < 0) return;
+    if (victim < 0) return true;
     pc_evict(victim);
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.lend_pressure_drops++;
   }
+  return true;
 }
 
 int BatchEngine::tier_for(int64_t n, int64_t rem) const {
@@ -2491,6 +2553,14 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     std::fprintf(stderr, "PC_LCP prompt=%lld chosen_src=%d chosen_R=%lld store=%d%s\n", static_cast<long long>(TN), best.src,
                  static_cast<long long>(best.R), pc_count_, line.c_str());
   }
+  // KV offload: an entry that holds clearly more than the slots do. It goes onto a slot of its own, as a fresh sequence
+  // does; one still being copied is waited for, as pages are
+  KvOffload::Hit stored;
+  if (offload_ && use_cache) {
+    stored = offload_->find(T, tier, [&](int64_t R) { return pc_continues(R, TN) && R >= best.R + cfg_.prefix_min_tokens; });
+    if (stored.id != 0 && offload_->copying(stored.id)) return -1;
+    if (stored.id != 0) best = PcCand{};
+  }
   // 2. where it runs: in place on a parked source when that keeps at least half of what the slot could continue and is
   //    not another chat's sequence (pc_other_chat), or when no other slot is free; else a copy into another slot (an empty
   //    one first, else the least recently used parked one)
@@ -2514,7 +2584,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     }
     return pick;
   };
-  bool in_place = false, fork = false;
+  bool in_place = false, fork = false, overwrites = false;  // overwrites: in place on a sequence that is not its own
   int dst = -1;
   if (best.src >= 0) {
     const bool parked = is_free(best.src);
@@ -2522,6 +2592,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     if (parked && (own || pick_free(best.src) < 0)) in_place = true;
     else if (best.snap >= 0 && pick_free(best.src) >= 0) fork = true;
     else if (parked) in_place = true;
+    overwrites = in_place && !own;
     if (in_place) dst = best.src;
     else if (fork) dst = pick_free(best.src);
   }
@@ -2541,7 +2612,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     if (!kv_shared_) return true;
     const int64_t P = std::max(1, m_.kv_page_tokens());
     auto up = [&](int64_t t) { return (t + P - 1) / P * P; };
-    int64_t avail = m_.kv_free_tokens();
+    int64_t avail = m_.kv_free_tokens() + (offload_ ? offload_->held_tokens() : 0);
     for (int s : free_slots_) {
       if (s == keep) continue;
       const int64_t h = m_.kv_held_tokens(s);
@@ -2552,7 +2623,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   };
   if (!fits(in_place, dst, fork ? best.src : -1)) {
     if (fork && is_free(best.src) && fits(true, best.src, -1)) {
-      fork = false, in_place = true, dst = best.src;
+      fork = false, in_place = true, overwrites = true, dst = best.src;
     } else if (best.src >= 0) {
       best = PcCand{};
       fork = in_place = false;
@@ -2563,6 +2634,20 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     }
   }
   const int keep_src = fork ? best.src : -1;
+  if (offload_) {  // what leaves the cards for this request goes to host RAM: it waits for those pages here, the others go on
+    if (overwrites && pc_tip(dst) > best.R) offload_slot(dst, pc_[static_cast<size_t>(dst)].hist);
+    if (in_place) {  // it gives its later rows up now, and the states over them
+      if (kv_shared_) m_.kv_trim(dst, best.R);
+      pc_drop(dst, best.R);
+      if (SlotCache &sc = pc_[static_cast<size_t>(dst)]; sc.live > best.R) sc.live = -1;
+    } else {
+      pc_evict(dst);
+    }
+    const int64_t P = std::max(1, m_.kv_page_tokens());
+    const int64_t shared = fork_share && fork && best.R % P == 0 ? best.R : 0;
+    if (kv_shared_ && !offload_room((need + P - 1) / P * P - m_.kv_held_tokens(dst) - shared, dst, keep_src)) return -1;
+    if (!lend_pressure(dst, need, dst, keep_src, false)) return -1;
+  }
   free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), dst));
   SlotCache &dc = pc_[static_cast<size_t>(dst)];
   if (in_place) {
@@ -2604,6 +2689,12 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
     start = best.R;
   }
+  if (stored.id != 0) {
+    const PhaseScope restoring(*this, LoopClock::Phase::restore);
+    m_.kv_import(dst, offload_->image(stored.id), stored.state);
+    offload_->count_restore(stored);
+    start = stored.pos;
+  }
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.prefix_queries += static_cast<uint64_t>(TN);
@@ -2614,6 +2705,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   if (pc_log && best.src >= 0)
     std::fprintf(stderr, "prefix: %lld of %lld prompt tokens from slot %d (%s) into slot %d\n", static_cast<long long>(start),
                  static_cast<long long>(TN), best.src, in_place ? (best.snap < 0 ? "live state" : "snapshot, in place") : "snapshot, copied", dst);
+  if (pc_log && stored.id != 0)
+    std::fprintf(stderr, "prefix: %lld of %lld prompt tokens from KV offload into slot %d\n", static_cast<long long>(start), static_cast<long long>(TN), dst);
   m_.note_prompt(dst,TN,start);
   return dst;
 }
@@ -2633,6 +2726,7 @@ void BatchEngine::loop() {
         bool more = true;
         while (more) {
           lk.unlock();
+          if (offload_) offload_->reclaim();
           lend_park_timeout();
           int n = 0;
           do {
@@ -2640,7 +2734,8 @@ void BatchEngine::loop() {
             std::lock_guard<std::mutex> l2(mu_);
             if (stop_ || !submits_.empty() || !cancels_.empty()) break;
           } while (n > 0);
-          const double w = lend_park_wait_s();
+          double w = lend_park_wait_s();
+          if (offload_ && offload_->held_tokens() > 0) w = 0;  // (pages a copy still reads: look again soon)
           lk.lock();
           auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
           if (w < 0) {
@@ -2656,6 +2751,10 @@ void BatchEngine::loop() {
       cancels.swap(cancels_);
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
+    if (offload_) {
+      if (active_.empty() && !idle) offload_->wait_change();  // requests that wait for a copy, and nothing else to do
+      offload_->reclaim();
+    }
     events_.clear();
     for (auto &s : submits) waiting_.push_back(std::move(s));
     submits.clear();

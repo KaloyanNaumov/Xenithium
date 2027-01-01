@@ -259,6 +259,18 @@ void test_host() {
   peak.host.load_peak_gib = 9;
   CHECK(finding_of(mem::fit(peak, idle_cards(2, 20)), st::EngineRule::host_memory), "the load's read-ahead counts against the free RAM");
   CHECK(!finding_of(mem::fit(moe(), idle_cards(2, 50)), st::EngineRule::prefix_cut), "enough RAM: the whole prefix cache, no warning");
+  mem::Demand offload = moe();  // room 15.5 again: KV offload is never cut, so it comes before the prefix cache
+  offload.host.kv_offload_gib = 4;
+  const mem::Plan kept = mem::fit(offload, idle_cards(2, 20));
+  mem::Plan back;
+  CHECK(!kept.first_error() && std::fabs(kept.prefix_gib - (p.prefix_gib - 4)) < 1e-9 && std::fabs(kept.pinned_gib() - p.pinned_gib()) < 1e-9 &&
+            mem::from_json(mem::to_json(kept), back) && back.demand.host.kv_offload_gib == 4 && mem::to_json(p).find("kv_offload") == std::string::npos,
+        "KV offload's RAM is pinned whole, the prefix cache takes what is left (%.3f GiB)", kept.prefix_gib);
+  offload.host.kv_offload_gib = 12;
+  const mem::Plan over = mem::fit(offload, idle_cards(2, 20));
+  const st::Finding *g = over.first_error();
+  CHECK(g && g->rule == "memory.host-ram" && has(g->message, "KV offload") && has(g->fix, "XEN_KV_OFFLOAD_GIB"), "more than the free RAM is an error that names it (%s)",
+        g ? g->message.c_str() : "none");
 }
 
 void test_busy_cards() {

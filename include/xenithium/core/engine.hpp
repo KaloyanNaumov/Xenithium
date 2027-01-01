@@ -246,7 +246,14 @@ struct SlotInfo {
   int64_t prefilled_tokens = 0;  // of it on the slot now, the prefix-cache hit included
 };
 
-// Counters are monotonic; the server exports them as Prometheus metrics.
+// KV offload (core/kv_offload.hpp): sequences kept in host RAM after their KV pages were taken.
+struct KvOffloadStats {
+  uint64_t ram_bytes = 0, ram_used_bytes = 0;
+  uint64_t saves = 0;          // sequences copied off the cards
+  uint64_t saves_dropped = 0;  // not kept: no room, or the copy failed
+  uint64_t restores = 0, restored_tokens = 0;  // requests continued from one, and the prompt tokens they did not prefill
+};
+
 struct Stats {
   uint64_t steps = 0;
   uint64_t spec_drafts = 0;           // one per request per speculative step
@@ -290,6 +297,7 @@ struct Stats {
   // The pinned host RAM those snapshots fill (snapshots x StepModel::snap_host_bytes); nullopt = the model does not
   // report its snapshots' bytes (no prefix cache, the stub engine).
   std::optional<uint64_t> prefix_host_bytes;
+  std::optional<KvOffloadStats> kv_offload;  // nullopt: off
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
   // Request timing, from submit(): time in the queue, admission to the first token

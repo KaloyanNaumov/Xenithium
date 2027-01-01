@@ -129,6 +129,13 @@ Value counters(const core::Stats &st) {
   c.set("prefix_cache_restores_total", count(st.prefix_restores));
   c.set("prefix_cache_forks_total", count(st.prefix_forks));
   c.set("prefix_cache_holds_total", count(st.prefix_holds));
+  if (st.kv_offload) {
+    const core::KvOffloadStats &k = *st.kv_offload;
+    c.set("kv_offload_saves_total", count(k.saves));
+    c.set("kv_offload_saves_dropped_total", count(k.saves_dropped));
+    c.set("kv_offload_restores_total", count(k.restores));
+    c.set("kv_offload_restored_tokens_total", count(k.restored_tokens));
+  }
   c.set("kv_lend_park_drops_total", count(st.lend_park_drops));
   c.set("kv_lend_pressure_drops_total", count(st.lend_pressure_drops));
   c.set("prompt_tokens_total", count(st.prompt_tokens));

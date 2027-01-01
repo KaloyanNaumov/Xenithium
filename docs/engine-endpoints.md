@@ -93,7 +93,8 @@ Every setting the server read, with where its value came from.
   `xenithium-server --plan` prints, by card: `usable_gib` is the card's free VRAM read then (free VRAM after the
   load is `usable_gib` minus the parts), `parts_gib` what the load takes on each card (the plan sizes every card
   alike, for the tightest one). `weights` includes the drafters and adapters; `hot_experts` is 0 for a dense model.
-  `host` is the host RAM pinned for the process's life: the cold experts, the embedding, the prefix cache.
+  `host` is the host RAM pinned for the process's life: the cold experts, the embedding, the prefix cache,
+  and with KV offload its region (`kv_offload_gib`, listed only then).
   `kv_tokens` and `hot_experts` are the plan's figures; the load may end a little off them. `plan` is `null` behind
   `--stub`, and when the start had no plan (a line on the server's log says why).
 
@@ -123,6 +124,8 @@ The cumulative counters and histograms; the events stream gives the same per int
 - `counters` holds every counter of `/metrics` under its metric name without the `vllm:` / `xenithium:` prefix.
   `prompt_tokens_total` = `prompt_tokens_computed_total` (prefilled by the model) + `prefix_cache_hits_total`
   (continued from the prefix cache); a recompute after a preemption counts as computed again.
+  With KV offload on there are also the `kv_offload_*` counters: sequences copied to host RAM and not kept, requests
+  continued from there and the prompt tokens that saved.
 - Histogram `counts` are per bucket, not cumulative; the overflow bucket is `count` minus their sum.
   `step_seconds` is the wall time of each decode step (a speculative verify with its accept, or a plain step).
 - `loop_seconds` splits the step thread's time: prefill calls, copying prefix-cache snapshots back (`restore`), decode

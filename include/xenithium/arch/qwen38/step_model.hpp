@@ -227,6 +227,13 @@ class StepModelAdapter final : public core::StepModel {
   void resume(int slot) override { m_.use_slot(slot); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }
+  // KV offload (ModelOptions::kv_offload_gib)
+  std::span<const std::span<uint8_t>> kv_offload_memory() const override { return m_.kv_offload_memory(); }
+  uint64_t kv_image_bytes(int64_t tokens, int states) const override { return m_.kv_image_bytes(tokens, states); }
+  std::unique_ptr<model::KvExport> kv_export(int slot, std::span<const int> snaps, const model::KvImage &to) override {
+    return m_.kv_export(slot, snaps, to);
+  }
+  void kv_import(int slot, const model::KvImage &from, int state) override { m_.kv_import(slot, from, state); }
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated
   // by probe prefix part 0); a call under 64 rows does not.
   int snap_align() const override { return 64; }
