@@ -58,7 +58,8 @@ constexpr Setting kEntries[] = {
          "`0`  whole chunks: the longest pauses, the fastest first token\n"
          "\n"
          "Gives (lower, above 0): + smoothness of the running streams.\n"
-         "Takes (lower, above 0): - time to first token of the new request."},
+         "Takes (lower, above 0): - time to first token of the new request.\n"
+         "Note: no effect while `--max-decode-gap-ms` or `--max-num-batched-tokens` is above 0, nor on qwen38 with four cards while `--prefill-part-ms` is."},
     {.key = "XEN_MAX_NUM_BATCHED_TOKENS", .flag = "--max-num-batched-tokens", .label = "Prefill tokens per loop", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kMaxNumBatchedTokensChoices}, .bind = bind<&serve::Options::max_num_batched_tokens>(), .unit = "tokens", .value_hint = "N",
      .brief = "While other streams are generating, a prompt is read in calls of this many tokens less the rows the streams' own step carries (a token "
@@ -104,6 +105,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`-1`  the model's default (12-90 ms)\n"
          "`0`  no parts\n"
+         "No effect while `--max-decode-gap-ms` is above 0.\n"
          "\n"
          "The images' encoding takes at least the time of the call `--max-num-batched-tokens` gives its prompt (an image takes the share of the "
          "loop a text call takes), where that budget sizes the calls.\n"

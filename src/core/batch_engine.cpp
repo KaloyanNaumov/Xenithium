@@ -600,6 +600,13 @@ CtlResult BatchEngine::ctl_apply(const std::string &verb, const CtlArgs &args) {
   } catch (const std::exception &e) {
     r = CtlResult::refuse(std::string(verb) + " failed: " + e.what());
   }
+  if (r.ok) {  // a value that was taken and does nothing now: said in the answer, not only in the schema
+    std::string idle;
+    const std::string part = verb.substr(0, verb.find('.') + 1);
+    for (const auto &kv : args)
+      if (const std::string why = ctl_no_effect(part + kv.first); !why.empty()) idle += (idle.empty() ? "" : "; ") + kv.first + ": " + why;
+    if (!idle.empty()) r.extra.emplace_back("no_effect", CtlValue::text(idle));
+  }
   if (r.ok) {
     for (const auto &c : r.changes)
       std::fprintf(stderr, "engine: runtime control %s: %s %s -> %s\n", verb.c_str(), c.name.c_str(),
@@ -789,11 +796,27 @@ CtlResult BatchEngine::ctl_debug(const CtlArgs &args) {
   return r;
 }
 
+// The reading of prompts beside decoding requests, as the loop decides it: with a gap every call is a whole chunk in parts of the gap; a
+// model with long parts of its own does the same with prefill_part_ms; the token budget comes before the stall budget. (A prompt that asks
+// for its own logprobs is read in budgeted calls in every mode.)
+std::string BatchEngine::ctl_no_effect(const std::string &name) const {
+  const bool gap = cfg_.max_decode_gap_ms > 0;
+  const bool stall = name == "sched.prefill_stall_ms", tokens = name == "sched.max_num_scheduled_tokens" || name == "sched.max_num_batched_tokens";
+  if (gap && (stall || tokens || name == "sched.prefill_part_ms")) return "max_decode_gap_ms is above 0 and replaces it";
+  if ((stall || tokens) && m_.prefill_long_parts() && cfg_.prefill_part_ms > 0) return "prefill_part_ms is above 0 and this model reads whole chunks in parts of it";
+  if (stall && cfg_.max_num_batched_tokens > 0) return "max_num_scheduled_tokens is above 0 and replaces it";
+  if (name.rfind("kv.lend_", 0) == 0 && !m_.kv_lending()) return "KV lending is off in this engine";
+  return {};
+}
+
 // The settings' values now, for the schema and the state readout: this engine's, then the model's (the expert planner's, the KV grow floor).
 std::vector<CtlParam> BatchEngine::ctl_build() const {
   const int nslots = std::min(m_.slots(), m_.max_rows());
   std::vector<CtlParam> out;
-  auto add = [&](CtlParam p) { out.push_back(std::move(p)); };
+  auto add = [&](CtlParam p) {
+    if (p.live) p.no_effect = ctl_no_effect(p.name);
+    out.push_back(std::move(p));
+  };
   const char *sv = "sched.set";
   add(ctl_param("sched.max_num_active_seqs", "int", sv, "Requests running at once, at most (new ones wait; running ones finish).", ci(max_active_ > 0 ? max_active_ : nslots), "seqs", 1, nslots));
   {

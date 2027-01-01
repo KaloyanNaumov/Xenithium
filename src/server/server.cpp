@@ -1996,6 +1996,7 @@ struct Server::Impl final : core::EventSink {
     v.set("nullable", Value::boolean(p.nullable));
     if (!p.restart_reason.empty()) v.set("restart_reason", Value::string(p.restart_reason));
     if (!p.unavailable.empty()) v.set("unavailable", Value::string(p.unavailable));
+    if (!p.no_effect.empty()) v.set("no_effect", Value::string(p.no_effect));
     v.set("live", Value::boolean(p.live && p.restart_reason.empty() && p.unavailable.empty()));
     v.set("value", ctl_json(p.value));
     if (!p.start.is_null()) v.set("start", ctl_json(p.start));

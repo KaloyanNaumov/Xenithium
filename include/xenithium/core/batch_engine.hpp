@@ -539,6 +539,7 @@ class StepModel {
   // experts out of VRAM); kv_reserve_lends(slot, tokens): that reservation would give lent experts back.
   virtual bool kv_blocks_lend(int slot) const { (void)slot; return false; }
   virtual bool kv_reserve_lends(int slot, int64_t tokens) const { (void)slot, (void)tokens; return false; }
+  virtual bool kv_lending() const { return false; }  // lending is on: the two above can answer true
   // snapshots only at multiples of this, and prefill calls that start and end at its multiples with at least this many
   // rows compute every row as a cold prefill does (qwen35: 64): the engine sizes a
   // continued prompt's calls so (pf_call_rows, pc_cut)
@@ -1180,6 +1181,7 @@ class BatchEngine final : public Engine {
   memory::KvResizeResult kv_resize_now(const memory::KvResizeAsk &ask);  // engine thread, between steps
   CtlResult ctl_apply(const std::string &verb, const CtlArgs &args);     // engine thread, between steps
   CtlResult ctl_sched(const CtlArgs &args);
+  std::string ctl_no_effect(const std::string &name) const;  // why the setting does nothing now (CtlParam::no_effect; empty: it acts)
   CtlResult ctl_kv(const CtlArgs &args);
   CtlResult ctl_defaults(const CtlArgs &args);
   CtlResult ctl_debug(const CtlArgs &args);

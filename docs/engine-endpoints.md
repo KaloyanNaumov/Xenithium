@@ -298,7 +298,7 @@ end running requests: whoever drains it stops it (the console's launcher when id
   number), `enabled` (false = no drafts, the drafter stays loaded, true restores them at once) and `reset_stats` (zeroes that
   readout; `/metrics` stays monotonic); an unknown key or a wrong type is 400, an engine started without a drafter or a number above
   the start one is 409 with `reason` (and `restart_required`). The change lands at the next engine step. `GET /runtime_control/schema`
-  lists the verbs, their parameters (`live`, `value`, `restart_reason`) and the per-request fields. `/xenithium/v1/stats` `spec`
+  lists the verbs, their parameters (`live`, `value`, `restart_reason`; `no_effect` names what overrules a setting now, in a verb's reply too) and the per-request fields. `/xenithium/v1/stats` `spec`
   carries `enabled`, `tokens_now` and `tokens_max`.
   The other verbs take vLLM's names and apply between two engine steps (the engine thread reads those fields in every loop); a body that
   is no object, a wrong type or a number out of range is 400, a refusal (this engine, now) 409 with `reason` and `restart_required`

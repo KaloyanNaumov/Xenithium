@@ -1189,6 +1189,38 @@ void test_marks_make_room() {
   e.stop();
 }
 
+// S2. A setting another one overrules says so, in the schema and in the answer that moves it; it says nothing once it acts again.
+void test_overruled_keys() {
+  TmpDir dir;
+  SpillModel fm(2, 4096, 2 * 4096);
+  core::BatchConfig bc = cfg_store(dir.path, 8, "fast");
+  bc.max_decode_gap_ms = 55;
+  core::BatchEngine e(fm, bc);
+  Collect sink;
+  e.start(&sink);
+  auto note_of = [&](const std::string &name) {
+    for (const auto &p : e.runtime_params())
+      if (p.name == name) return p.no_effect;
+    return std::string("missing");
+  };
+  auto set = [&](const char *verb, const char *key, core::CtlValue v) {
+    core::CtlArgs a;
+    a.emplace_back(key, std::move(v));
+    return e.runtime_set(verb, a);
+  };
+  auto says = [](const core::CtlResult &r) { return r.ok && std::any_of(r.extra.begin(), r.extra.end(), [](const auto &x) { return x.first == "no_effect"; }); };
+  for (const char *k : {"sched.prefill_stall_ms", "sched.prefill_part_ms", "sched.max_num_scheduled_tokens"})
+    expect(note_of(k).find("max_decode_gap_ms") != std::string::npos, std::string("overruled: ") + k + " names the gap that replaces it");
+  expect(says(set("sched.set", "prefill_stall_ms", core::CtlValue::real(80))), "overruled: sched.set answers that the value has no effect now");
+  expect(note_of("sched.max_decode_gap_ms").empty() && !says(set("sched.set", "max_decode_gap_ms", core::CtlValue::real(40))), "overruled: the gap itself acts");
+  expect(!says(set("sched.set", "max_decode_gap_ms", core::CtlValue::real(0))) && note_of("sched.prefill_stall_ms").empty() && note_of("sched.prefill_part_ms").empty(),
+         "overruled: with the gap off the others act again");
+  for (const char *k : {"kv.lend_park_s", "kv.lend_pressure", "kv.lend_grace_s"}) expect(note_of(k).find("lending is off") != std::string::npos, std::string("overruled: ") + k + " says that lending is off");
+  expect(says(set("kv.set", "lend_park_s", core::CtlValue::real(10))), "overruled: kv.set answers that the value has no effect now");
+  expect(note_of("kv.store_policy").empty(), "overruled: the store policy acts");
+  e.stop();
+}
+
 // K3. fast never copies at eviction and never waits: the evicted sequence is prefilled again on its next request; its eviction counts without a copy.
 void test_store_fast() {
   TmpDir dir;
@@ -1322,6 +1354,7 @@ int main() {
     test_store_ahead_chats(150, "long turns");
     test_store_ahead_chats(30, "short turns");
     test_marks_make_room();
+    test_overruled_keys();
     bool covered_fast = false, covered_ahead = false;
     for (int attempt = 0; attempt < 3 && !covered_fast; ++attempt) covered_fast = test_soak(attempt, false, "fast");
     expect(covered_fast, "soak fast: preemptions and evictions happened with no copy at all (up to 3 runs)");
