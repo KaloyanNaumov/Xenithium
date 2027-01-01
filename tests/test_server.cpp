@@ -11768,6 +11768,9 @@ void test_runtime_control_admin(const std::string &tokdir) {
   eng.next.ok = true, eng.next.verdict = "shrink", eng.next.blocks_before = 1024, eng.next.blocks_after = 768;
   expect(raw_call(port, "POST", "/runtime_control/kv.resize", "X-Forwarded-For: 192.168.0.7\r\n" + token, body).status == 200 && eng.asks.size() == 1,
          "runtime control admin: the admin token still resizes through a proxy");
+  bool slowed = false;
+  for (int i = 0; i < 30 && !slowed; ++i) slowed = raw_call(port, "GET", "/runtime_control", "X-Forwarded-For: 192.168.0.7\r\nAuthorization: Bearer wrong\r\n").status == 429;
+  expect(slowed, "runtime control admin: wrong tokens are slowed down (429), as on the other admin routes");
 }
 
 // XEN_API_KEYS_FILE: a key names its client; with require, no key (or a disabled one) gets 401 and the admin token

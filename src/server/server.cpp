@@ -642,6 +642,7 @@ struct Server::Impl final : core::EventSink {
     int32_t draft_depth_max = 0;                      // the most drafts one of its steps carried
     std::shared_ptr<const core::RequestFacts> facts;  // what the engine counted for it alone (its last event; null until then)
     bool engine_cancelled = false;                    // the server ended it (a stop string) and cancelled the engine request: its last event comes later
+    bool engine_ended = false;                        // ... and came while other choices of the request still ran
     int64_t drafted_tokens = 0, accepted_tokens = 0;
     const char* finish = "stop";
     text::Detokenizer detok;
@@ -1188,7 +1189,7 @@ struct Server::Impl final : core::EventSink {
         if (p->media_lane) ++media_running;
       }
       const bool media_lane = p->media_lane;
-      const PrepareStep step = prepare(*p);
+      const PrepareStep step = guarded(*p, [&] { return prepare(*p); });
       if (media_lane) {
         {
           std::lock_guard<std::mutex> lk(prep_mu);
@@ -1198,6 +1199,20 @@ struct Server::Impl final : core::EventSink {
       }
       pass_on(std::move(p), step);
     }
+  }
+
+  // A step of a request's preparation off the loop thread: an exception (out of memory on a large picture) is that
+  // request's answer, not the end of the server.
+  template <class Step>
+  static PrepareStep guarded(Prepared& p, Step&& step) {
+    std::string what;
+    try {
+      return step();
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    std::fprintf(stderr, "server: a request could not be prepared: %s\n", what.c_str());
+    return p.refuse({500, "the request could not be prepared: " + what, "InternalServerError"});
   }
 
   // Off the loop thread: a deferred request goes to its grammar lane's worker, any other back to the loop.
@@ -1221,7 +1236,7 @@ struct Server::Impl final : core::EventSink {
   // SpecCache::max_wait, as a bounded wait does. A client that left meanwhile is not compiled for.
   void finish_constraint(std::unique_ptr<Prepared> p, bool expired) {
     const PrepareStep step = p->abandoned ? p->refuse({400, "not prepared, the client closed its connection"})
-                                          : attach_constraint(*p, expired ? SpecCache::Wait::expired : SpecCache::Wait::bounded);
+                                          : guarded(*p, [&] { return attach_constraint(*p, expired ? SpecCache::Wait::expired : SpecCache::Wait::bounded); });
     if (step == PrepareStep::ready) p->prep_s = p->seconds_preparing();
     pass_on(std::move(p), step);
   }
@@ -1812,6 +1827,7 @@ struct Server::Impl final : core::EventSink {
     return is_admin_route(req.path);
   }
   static bool is_admin_route(std::string_view p) {
+    if (p == "/runtime_control" || p.starts_with("/runtime_control/")) return true;
     if (!p.starts_with(kConsolePrefix)) return false;
     const std::string_view route = p.substr(kConsolePrefix.size());
     return route == "requests" || route == "drain" || route == "events";
@@ -2976,13 +2992,13 @@ struct Server::Impl final : core::EventSink {
     t.finish = r.finish;
     t.parent = g.parent;
     int waiting = 0;
-    for (const auto& ch : g.choices) waiting += ch->engine_cancelled && !ch->facts;
+    for (const auto& ch : g.choices) waiting += ch->engine_cancelled && !ch->engine_ended;
     if (waiting > 0 && late_spans.size() < kLateSpansMax) {  // its engine facts are still on their way
       LateSpan& late = late_spans[g.id];
       late.t = std::move(t);
       late.waiting = waiting;
       for (const auto& ch : g.choices)
-        if (ch->engine_cancelled && !ch->facts) late_by_engine[ch->engine_id] = g.id;
+        if (ch->engine_cancelled && !ch->engine_ended) late_by_engine[ch->engine_id] = g.id;
       return;
     }
     exporter->submit(otel::build_span(t));
@@ -4911,7 +4927,12 @@ struct Server::Impl final : core::EventSink {
     }
     Gen& g = *sit->second.first;
     Choice& ch = *g.choices[sit->second.second];
-    if (!ch.done) note_progress(ch, ev);
+    if (!ch.done) {
+      note_progress(ch, ev);
+    } else if (ev.finish != core::Finish::none) {
+      ch.engine_ended = true;
+      if (ev.facts) ch.facts = ev.facts;
+    }
     if (g.trace && !ch.done && ev.n > 0) return emit_traced(ev, ch.steps, std::chrono::duration<double, std::milli>(clock::now() - *ch.t_first).count());
     emit_event(ev);
   }
@@ -5217,19 +5238,22 @@ struct Server::Impl final : core::EventSink {
 
     // This choice is over.
     ch.done = true;
-    slots.erase(sit);
+    // ended by a stop string with other choices still running: its entry waits for the engine's last event (its facts)
+    if (final_event || !c || g.remaining == 1) slots.erase(sit);
     if (!final_event && c) {  // a stop string ended it: free the slot now
       engine.cancel(ch.engine_id);
       ch.engine_cancelled = true;
     }
     if (--g.remaining > 0) return;
+    for (const auto& x : g.choices)
+      if (x->engine_cancelled && !x->engine_ended) slots.erase(x->engine_id);  // (late_spans takes that event from here)
 
     // Last choice: finish the response.
     if (c && g.anthropic) {
       const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
-      const int status = g.expired ? 503 : 500;
+      const int status = g.expired ? 503 : g.err_status != 0 ? g.err_status : 500;
       const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
-                                         : ev.error.empty() ? std::string("engine error") : ev.error;
+                                         : g.err_status != 0 ? g.err_msg : ev.error.empty() ? std::string("engine error") : ev.error;
       if (g.stream) {
         std::string sse;
         if (err) {
