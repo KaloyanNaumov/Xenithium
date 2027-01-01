@@ -734,8 +734,9 @@ class BatchEngine final : public Engine {
   // candidate, or the need-th best allowed candidate (need = top_k, 1 for greedy) beats every part's bound strictly (a
   // token outside the candidates is at most its part's T-th best tile maximum). An all-zero mask is no mask (as
   // Sampler::prepare): every candidate kept, exact. selected: the tiles were selected by their best ALLOWED value
-  // (logits_cands_masked), so the bound is each part's T-th best allowed tile maximum (a tile without an allowed
-  // candidate: -inf; a part with fewer than T such tiles returned all its allowed tokens).
+  // (logits_cands_masked): with need <= T they always decide the row, ties included. A tile a part left out ranks after its
+  // T selected ones (best allowed value, then the lower tile), so each of those holds an allowed token that comes before
+  // every allowed token left out; a part with fewer than T tiles with an allowed token returned all of them.
   static bool masked_cands(const uint64_t *allowed, int64_t vocab, const int32_t *ids, const float *vals, int n, int T, int parts, int need,
                            std::vector<int32_t> &fid, std::vector<float> &fval, bool selected = false);
 

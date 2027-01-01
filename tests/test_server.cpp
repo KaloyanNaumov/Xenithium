@@ -1806,7 +1806,7 @@ void test_masked_cands() {
   const int V = 4096;
   for (const int T : {32, 64}) {
     std::mt19937_64 rng(42);
-    int exact = 0, total = 0, wrong = 0, exact_sel = 0;
+    int exact = 0, total = 0, wrong = 0, exact_sel = 0, undecided = 0;
     std::string first;
     std::vector<float> row(static_cast<size_t>(V));
     std::vector<int32_t> ids, fid;
@@ -1856,6 +1856,8 @@ void test_masked_cands() {
               if (first.empty()) first = "selected: row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
             }
           }
+        } else {
+          ++undecided;
         }
       }
       const int n = cands_of(row, V, T, ids, vals);
@@ -1869,9 +1871,9 @@ void test_masked_cands() {
         if (first.empty()) first = "row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
       }
     }
-    expect(wrong == 0 && exact > total / 5 && exact_sel > exact,
+    expect(wrong == 0 && exact > total / 5 && exact_sel > exact && undecided == 0,
            "masked cands (T " + std::to_string(T) + "): every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
-               " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
+               " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact, " + std::to_string(undecided) + " undecided; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
   }
   struct Cfg {
     float t, top_p, min_p;
