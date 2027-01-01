@@ -44,6 +44,7 @@ target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${
 xenithium_test(server LIBS xenithium_serve)
 xenithium_test(frames LIBS xenithium_serve)  # the batch engine's frame models (speech): frames on the events, batched == alone, refusals
 xenithium_test(speech_api LIBS xenithium_serve)  # POST /v1/audio/speech over a scripted speech engine and a fake hook: WAV / PCM, refusals, failures, a client leaving
+xenithium_test(otel-host TIMEOUT 120 LIBS xenithium_serve Threads::Threads)  # request tracing: traceparent, the span, the OTLP bodies, the exporter's queue, the server end to end
 target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/vision
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)
 target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -94,6 +95,7 @@ xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels (one thread and several), every PNG row filter, EXIF offsets, the inflate output cap
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
+xenithium_test(http-client TIMEOUT 120 LIBS xenithium_util Threads::Threads)  # util/http's request(): its timeout ends a connect and a send that would hang
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source

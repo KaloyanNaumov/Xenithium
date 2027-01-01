@@ -37,6 +37,7 @@
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
+#include "xenithium/server/otel.hpp"
 #include "xenithium/server/speech.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -240,6 +241,14 @@ struct Config {
   json::Value plan;
   // The decode floor (/xenithium/v1/stats, the events' ticks, /metrics); nullopt = not known.
   std::optional<DecodeFloor> decode_floor;
+  // Request spans over OTLP/HTTP (--otlp-traces-endpoint, server/otel.hpp); empty = off. The endpoint is the normalized URL
+  // (otel::normalize_endpoint); the protocol and the resource's service.name come from OTEL_EXPORTER_OTLP_TRACES_PROTOCOL
+  // and OTEL_SERVICE_NAME. otel_sender replaces the POST (tests).
+  std::string otlp_traces_endpoint;
+  otel::Protocol otlp_protocol = otel::Protocol::protobuf;
+  std::string otel_service_name = "xenithium";
+  otel::Sender otel_sender;
+  int otel_flush_ms = 5000;  // the longest a span waits for a batch to fill
 };
 
 // What --report-launch hides: util/secrets.hpp (shared with xenithium-bench, which hides the same in a run's notes).
