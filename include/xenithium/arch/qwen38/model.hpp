@@ -68,7 +68,6 @@
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/memory/kv_resize.hpp"
-#include "xenithium/rt/stream.hpp"
 #include "xenithium/arch/common/image_store_fwd.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
@@ -269,10 +268,6 @@ struct ModelOptions {
   // Two cards: decode steps of kDecOwnerMinRows rows and more by owner rows, as four cards always run them (dec_owner_rows;
   // server --decode-owner-rows). The same bits as every card running every row; the mixers and sums' copies are halved.
   bool dec_owner_rows_tp2 = false;
-  // The decode overlap (server --decode-overlap): a decode step runs on the cards' second queue (rt/stream.hpp) while a
-  // prefill part runs on the first. The step takes its own QSA scratch (Card::qsc_dec); the Fabric must have its decode
-  // queue. Needs the expert-TP prompt path (ms_.shape.tp). Off: the model is as before.
-  bool decode_overlap = false;
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
@@ -748,8 +743,8 @@ class Model {
   bool kv_blocks_lend(int slot) const;
   bool kv_reserve_lends(int slot, int64_t tokens) const;
   LendStats lend_stats() const;
-  // The live expert exchange (ModelOptions::exchange): rounds that moved experts, experts moved, rounds put off (a prompt
-  // part in flight or the copies not done at a step boundary), host time in the step tail.
+  // The live expert exchange (ModelOptions::exchange): rounds that moved experts, experts moved, rounds put off (the copies not done at a
+  // step boundary), host time in the step tail.
   struct ExchangeStats {
     bool on = false;
     int64_t rounds = 0, swaps = 0, deferred = 0;
@@ -988,18 +983,6 @@ class Model {
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
   void prefill_abort();
-  // The decode overlap (ModelOptions::decode_overlap; prefill.cpp). prefill_advance_async is prefill_advance except that a
-  // part that does not end the call is only submitted: it returns false at once and the part runs on the main queues
-  // while the caller runs a decode step inside decode_stream_begin() / decode_stream_end() (every Model call of the step
-  // between them takes the decode queues). prefill_part_wait() ends the part (the host waits for the main queues); every
-  // other prefill call, and the last part of a call, ends a pending part first. A part that cannot overlap (the model has
-  // no decode queue, a diagnostic is on, graphs, the layer-ahead fetch) runs as prefill_advance does.
-  bool decode_overlap() const { return dec_overlap_; }
-  bool prefill_advance_async(int layers);
-  bool prefill_part_pending() const { return pf_part_pending_; }
-  void prefill_part_wait();
-  void decode_stream_begin();
-  void decode_stream_end();
   // Drafts after a prefill: pass 1's last row with `first` as its next token (rerun when
   // that differs from the pick it ran with), then passes 2..depth. Waits.
   // seqs: the decoding sequences of the step the request joins (with both drafters it picks the drafter, mtp_drafts).
@@ -1590,9 +1573,8 @@ class Model {
   // host slot (or lent slot) and their VRAM slots to the spares. lend_pos_ = lend_cand_'s index of a blob, -1 none.
   // A prompt call split in parts is a boundary too (so are the decode expert cache's stages): between its parts it holds
   // no blob table entry (pf_layers reads the tables and lists its fetches at each part's start, and a part that does
-  // not end the call waits for the cards), so its later parts read the tables as they then stand, like a step. A part
-  // still in flight beside a decode step (the decode overlap) is none: it reads tables and blobs on the main queue, which
-  // a stage's waits, on the decode queue, do not cover. Every stage waits for exchange_boundary().
+  // not end the call waits for the cards), so its later parts read the tables as they then stand, like a step. Every stage
+  // waits for exchange_boundary().
   struct XSwap {
     int layer, hot, cold;  // `layer` is the cold expert's; hlayer the hot one's (the same unless the planner's scope is global)
     int hlayer;
@@ -1630,14 +1612,13 @@ class Model {
   std::unique_ptr<model::ExpertLoad> load_dec_, load_pf_;
   uint32_t *pf_hits_ = nullptr;  // card 0's prompt-call picks per (layer, expert): the second half of the hits block
   double dec_reads_total_ = 0, pf_reads_total_ = 0;
-  uint64_t x_deferred_pf_ = 0;  // rounds put off for a prompt part in flight
   size_t hits_words() const { return hits_seen_.size(); }  // the block the cards count into (decode, then prompt)
   std::shared_ptr<const core::ExpertPlanInfo> plan_info_;
   uint64_t xp_round_moves_ = 0, xp_round_bytes_ = 0;
   // Shared by the exchange, the cache and the read counters:
   [[nodiscard]] bool copy_queues_idle();  // every card's copy queue done (the exchange and the cache take turns on it)
-  // A stage of the exchange or the cache may run: no prompt part in flight, the copies done.
-  [[nodiscard]] bool exchange_boundary() { return !pf_part_pending_ && copy_queues_idle(); }
+  // A stage of the exchange or the cache may run: the copies done.
+  [[nodiscard]] bool exchange_boundary() { return copy_queues_idle(); }
   [[nodiscard]] std::vector<uint8_t> lent_mask() const;  // [layer][blob]: lent now; empty while nothing is
   void mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold);  // blob e's entry in card c's host mirrors
   std::vector<XSwap> xr_;
@@ -1798,10 +1779,6 @@ class Model {
   std::string model_dir_;  // the checkpoint's folder (the offload index's model tag)
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   bool pf_uses_slot(int slot) const;  // prefill.cpp: the pending call holds this slot (its own or a member's)
-  bool pf_overlap_ok() const;         // prefill.cpp: the pending call's next part may run beside a decode step
-  bool dec_overlap_ = false;          // ModelOptions::decode_overlap with the fabric's decode queues
-  bool pf_part_pending_ = false;      // a part was submitted by prefill_advance_async and not waited yet
-  std::optional<rt::StreamScope> dec_scope_;  // decode_stream_begin..end: this thread submits to the decode queues
   // One sequence slot's host state.
   struct Seq {
     int64_t pos = 0;

@@ -179,7 +179,7 @@ CtlResult Model::eplb_verb(const std::string &verb, const CtlArgs &args) {
     if (xr_stage_ != 0) return CtlResult::refuse("a round is in flight (stage " + std::to_string(xr_stage_) + "): ask after it completes");
     x_rearrange_ = true;
     r.ok = true;
-    r.extra.emplace_back("round", CtlValue::text("at the next step boundary with no prompt part in flight; bounded by the move cap, the byte cap and the hysteresis"));
+    r.extra.emplace_back("round", CtlValue::text("at the next step boundary with the copies done; bounded by the move cap, the byte cap and the hysteresis"));
     return r;
   }
   if (verb == "eplb.save") {

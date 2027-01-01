@@ -206,7 +206,6 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
   mo.prefill_merge = o.prefill_merge > 1;
   mo.dec_owner_rows_tp2 = o.decode_owner_rows;
-  mo.decode_overlap = o.decode_overlap;
   mo.ple_read_ahead = o.ple_read_ahead;
   mo.ple_ram = o.ple_ram;
   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
@@ -598,7 +597,7 @@ class Backend final : public serve::Backend {
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
-    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"), o_.decode_overlap);  // --decode-overlap: a decode queue per card
+    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
     const Model &m = *model_;
     const auto &ls = m.load_stats();
@@ -658,8 +657,6 @@ class Backend final : public serve::Backend {
                    ls.prefill_fetch_bufs, o_.prefill_fetch < 0 ? "auto" : std::to_string(o_.prefill_fetch).c_str());
     else
       std::fprintf(stderr, "server: prompt reads fetch no cold experts ahead\n");
-    if (o_.decode_overlap)  // --decode-overlap
-      std::fprintf(stderr, "server: decode steps run on a second queue of each card beside a prompt part (--decode-overlap); the last part of a call runs alone\n");
     if (o_.prefill_graphs)  // --prefill-graphs
       std::fprintf(stderr, "server: prompt calls of fewer than %d rows replay recorded graphs (a shape recorded on its run %d, up to %d kept)\n", kPfGraphMaxRows,
                    kPfGraphRecordAt, kPfGraphsMax);

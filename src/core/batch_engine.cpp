@@ -4286,10 +4286,6 @@ void BatchEngine::loop() {
     uint64_t src_compute_add = 0, src_local_add = 0, src_ext_add = 0;  // prompt_add by source (Stats::prompt_src_*)
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
 
-    // The decode overlap's part in flight (step 3 submits it, the wait after step 4 ends it): when it was submitted, and the
-    // submit's ms the call's time already holds.
-    clock::time_point ovl_t0{};
-    double ovl_submit_ms = 0;
     // 3. one prefill call: the small prompts as they were admitted, then the one with the fewest tokens left
     //    (pfplan::shorter), a long prompt that waited too long in between (pfplan::pick); sized to the stall budget while other requests decode
     {
@@ -4457,17 +4453,6 @@ void BatchEngine::loop() {
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
       const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
-      // The decode overlap (StepModel::decode_overlap, --decode-overlap): while others decode, a part that does not end its call
-      // is only submitted here; step 4's decode step runs beside it on the model's second queues, and the part is waited after
-      // that step (below). Off, or nothing decoding: prefill_advance as before.
-      const bool overlap_parts = decoding && m_.decode_overlap();
-      auto advance_part = [&](int layers) {
-        if (!overlap_parts) return m_.prefill_advance(layers);
-        ovl_t0 = clock::now();
-        const bool fin = m_.prefill_advance_async(layers);
-        ovl_submit_ms = dsec(clock::now() - ovl_t0).count() * 1e3;
-        return fin;
-      };
       // --max-decode-gap-ms: whole-chunk calls in parts of G less the decode step (pfplan::part_ms); else the model's part length
       const bool gap_on = cfg_.max_decode_gap_ms > 0;
       // (without it: prefill_part_budget_ms, prefill_part_ms or the recent decode step when that is longer)
@@ -4498,7 +4483,7 @@ void BatchEngine::loop() {
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
           const auto ta = clock::now();
-          pf_pend_.finished = advance_part(decoding ? pf_pend_.layers : m_.prefill_layers());
+          pf_pend_.finished = m_.prefill_advance(decoding ? pf_pend_.layers : m_.prefill_layers());
           pf_pend_.ms += dsec(clock::now() - ta).count() * 1e3;
           ++pf_pend_.parts;
         }
@@ -4513,7 +4498,7 @@ void BatchEngine::loop() {
           if (active_[k]->id == pf_pend_.id) i = k;
         if (i == active_.size()) throw std::logic_error("batch engine: a split prefill call lost its request");
         const auto ta = clock::now();
-        const bool fin = advance_part(decoding ? pf_pend_.layers : m_.prefill_layers());
+        const bool fin = m_.prefill_advance(decoding ? pf_pend_.layers : m_.prefill_layers());
         pf_pend_.ms += dsec(clock::now() - ta).count() * 1e3;
         const bool part_log = util::dbg::take(util::dbg::pf_log);  // each part of a split call
         if (part_log)
@@ -4671,7 +4656,7 @@ void BatchEngine::loop() {
             segs.push_back(StepModel::PrefillSeg{q.slot, q.prompt.data() + q.prefilled, nq, -1});
           }
           m_.prefill_begin_many(segs);
-          pf_pend_.finished = advance_part(std::max(1, pf_pend_.layers));
+          pf_pend_.finished = m_.prefill_advance(std::max(1, pf_pend_.layers));
           pf_pend_.ms = dsec(clock::now() - t0).count() * 1e3;
           pf_pend_.parts = 1;
           if (pf_pend_.finished) {
@@ -4688,7 +4673,7 @@ void BatchEngine::loop() {
           pf_pend_.fit = fit;
           pf_pend_.t0 = t0;
           m_.prefill_begin(r.slot, r.prompt.data() + r.prefilled, n, next);
-          const bool fin = advance_part(pf_pend_.layers);
+          const bool fin = m_.prefill_advance(pf_pend_.layers);
           pf_pend_.ms = dsec(clock::now() - t0).count() * 1e3;
           if (util::dbg::take(util::dbg::pf_log))  // each part of a split call
             std::fprintf(stderr, "pf-part at %.1f took %.1f ms (first)\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), pf_pend_.ms);
@@ -4787,20 +4772,6 @@ void BatchEngine::loop() {
 
     // 4. one decode step over every request with a token to feed
     try {  // (util::WireTimeoutError: the step's requests are computed again)
-      // A prefill part submitted in step 3 (the decode overlap) is in flight on the model's first queues: every model call of
-      // this step, its KV pages included, goes to the second ones (decode_stream_begin / _end); the part is waited below.
-      struct DecodeStream {
-        StepModel &m;
-        const bool on;
-        DecodeStream(StepModel &model, bool overlapped) : m(model), on(overlapped) {
-          if (on) m.decode_stream_begin();
-        }
-        ~DecodeStream() {
-          if (on) m.decode_stream_end();
-        }
-        DecodeStream(const DecodeStream &) = delete;
-        DecodeStream &operator=(const DecodeStream &) = delete;
-      } const decode_stream(m_, m_.prefill_part_pending());
       std::vector<size_t> dec;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
@@ -4951,19 +4922,6 @@ void BatchEngine::loop() {
       }
     } catch (const util::WireTimeoutError &x) {
       wire_recover(x, done);
-    }
-
-    // The part submitted in step 3 ends here, after the step it ran beside (both waited; no model call between them and this
-    // wait leaves the decode queues). The call's time (the prefill cost fit's sample, which sizes the next calls' parts) takes
-    // the span from the part's submission to here: the part's own time where it is the longer, the step's where it is not
-    // (the span cannot tell them apart; the fit then reads a part no shorter than the step that ran beside it).
-    if (m_.prefill_part_pending()) {
-      try {
-        m_.prefill_part_wait();
-      } catch (const util::WireTimeoutError &x) {
-        wire_recover(x, done);
-      }
-      pf_pend_.ms += std::max(0.0, dsec(clock::now() - ovl_t0).count() * 1e3 - ovl_submit_ms);
     }
 
     for (const auto &x : std::exchange(wire_late_, {})) wire_recover(x, done);

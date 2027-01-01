@@ -58,11 +58,6 @@ struct Model::Card {
   std::vector<kernels::GdnState> gst;                               // [layer] (linear layers)
   float *tree_S = nullptr;  // the GDN tree core's saved states (kernels::gdn_tree_S_elems; DFlash trees)
   kernels::QsaScratch qsc;
-  // The decode overlap's own QSA scratch (ModelOptions::decode_overlap; y == null without it): the decode step and the
-  // drafter's passes take it, so a prefill part (qsc) and a decode step never write the same scratch. Its pair
-  // mailboxes are its own too.
-  kernels::QsaScratch qsc_dec;
-  const kernels::QsaScratch &qsc_decode() const { return qsc_dec.y ? qsc_dec : qsc; }
   std::vector<kernels::QsaCache> qc;                                // [layer] (full layers)
   // int8-v4 V centring (ModelOptions::kv_v_mean): [qsa layers][hkv][256] fp32. v_mean: the layers' means
   // (kernels::QsaWeights::v_mean points into it once calibrate_v_means set them); v_sum: the calibration's sums.

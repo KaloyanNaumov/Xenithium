@@ -18,7 +18,7 @@ builds on other people's work, credited in the next section.
    conversation is copied out. The KV pool can be resized while the server runs, and `--gpu-memory-utilization`
    sizes it as in vLLM.
 2. **Prompts read beside running streams.** `--max-decode-gap-ms` bounds the time between two decode steps while a
-   long prompt is read in parts, `--decode-overlap` runs the decode step on a second queue, `--prefill-merge` reads
+   long prompt is read in parts, `--prefill-merge` reads
    several prompts in one call, and slots and step rows go past 16 and 32 on one and two cards.
 3. **Expert placement.** An expert planner that measures load and moves hot experts within a VRAM budget
    (`--enable-eplb`, `--eplb-config`, `GET /xenithium/v1/experts`), and routed experts read from several drives

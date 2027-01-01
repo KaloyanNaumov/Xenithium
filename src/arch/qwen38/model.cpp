@@ -431,11 +431,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   tier_base_.push_back(0);
   tier_limit_.push_back(cap_);
   tier_factor_.push_back(yarn.factor);
-  if (opt.decode_overlap) {  // the decode overlap: a second queue per card, and a prompt path that shares no scratch with the step
-    if (!fab.has_decode_queue()) throw std::logic_error("qwen38 model: ModelOptions::decode_overlap needs a Fabric made with its decode queue");
-    if (!ms_.shape.tp) throw std::invalid_argument("qwen38 model: --decode-overlap needs the expert-TP prompt path (the EP2 prompt path runs the decode MoE kernels on the step's scratch)");
-    dec_overlap_ = true;
-  }
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
@@ -558,32 +553,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       sc.pair.error = wires_.at(c, wires::kDecodeKvPair);
       dec_wire_bufs_.mailbox(static_cast<size_t>(c), sc.pair.inbox, z.qsa_pair_inbox);
       sc.pair.rows_max = R8;
-    }
-    if (opt.decode_overlap) {  // a second QSA scratch for the decode step and the drafter's passes (Card::qsc_dec): same sizes, own memory
-      auto &sd = K.qsc_dec;
-      sd.y = static_cast<float *>(dev(z.qsa_y));
-      sd.yi = static_cast<float *>(dev(z.qsa_yi));
-      sd.q = static_cast<bf16 *>(dev(z.qsa_q));
-      sd.iq = static_cast<bf16 *>(dev(z.qsa_iq));
-      sd.nblk = static_cast<int32_t *>(dev(z.qsa_nblk));
-      sd.score = static_cast<uint32_t *>(dev(z.qsa_score));
-      sd.cand_key = static_cast<uint32_t *>(dev(z.qsa_cand_key));
-      sd.cand_id = static_cast<int32_t *>(dev(z.qsa_cand_id));
-      sd.cand_n = static_cast<int32_t *>(dev(z.qsa_cand_n));
-      sd.sel = static_cast<int32_t *>(dev(z.qsa_sel));
-      sd.sel_n = static_cast<int32_t *>(dev(z.qsa_sel_n));
-      sd.part = static_cast<float *>(dev(z.qsa_part));
-      sd.attn = static_cast<bf16 *>(dev(z.qsa_attn));
-      sd.partial = static_cast<float *>(dev(z.qsa_partial));
-      if (z.kv_pair_regions > 0) {
-        sd.pend = static_cast<float *>(dev(z.qsa_pend));
-        sd.pair.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, z.qsa_pair_inbox));
-        K.mem.push_back(sd.pair.inbox);
-        for (int g = 0; g < z.kv_pair_regions; ++g) k::qsa_pair_init(q, sd.pair.inbox + kv_pair_region_words_ * g, dims.buf_rows, qsh.hq());
-        sd.pair.error = wires_.at(c, wires::kDecodeKvPair);
-        dec_wire_bufs_.mailbox(static_cast<size_t>(c), sd.pair.inbox, z.qsa_pair_inbox);
-        sd.pair.rows_max = dims.buf_rows;
-      }
     }
     if (z.qsa_v_mean > 0) {  // int8-v4 V centring: the means (set by calibrate_v_means) and the calibration's sums
       K.v_mean = static_cast<float *>(dev(z.qsa_v_mean));
@@ -873,7 +842,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       Card &K = *cards_[static_cast<size_t>(c)];
       K.pw.quad = dq, K.mw.quad = mq, K.pf.pw.quad = rq;
       K.pw.quad.card = K.mw.quad.card = K.pf.pw.quad.card = c;
-      if (K.qsc_dec.pair.inbox) K.qsc_dec.pair.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->qsc_dec.pair.inbox;
       if (K.qsc.pair.inbox) {  // the KV split by tokens: the pair's mailboxes (card ^ 1)
         K.qsc.pair.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->qsc.pair.inbox;
         K.pf.qsa.pair.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pf.qsa.pair.inbox;
@@ -1554,7 +1522,7 @@ void Model::quiesce_for_kv() {
     exchange_quiesce(pf_run_slot() < 0);
   } else {
     for (int c = 0; c < nc_; ++c) {
-      fab_.wait_compute(static_cast<size_t>(c));  // both queues: a prefill part beside a decode step is in flight on the other one
+      fab_.compute(c).wait();
       if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
       fab_.copy(static_cast<size_t>(c)).wait();
     }
@@ -1635,7 +1603,7 @@ int Model::lend_idle(int max_blobs) {
     exchange_quiesce(true);
   } else {
     for (int c = 0; c < nc_; ++c) {
-      fab_.wait_compute(static_cast<size_t>(c));  // both queues: a prefill part beside a decode step is in flight on the other one
+      fab_.compute(c).wait();
       if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
       fab_.copy(static_cast<size_t>(c)).wait();
     }
@@ -2235,12 +2203,6 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     }
     any_tree = true;
   }
-  if (pf_part_pending_) {  // a prefill part runs on the main queues: the step is on the decode queues, on slots the part does not hold
-    if (rt::current_stream() != rt::Stream::decode)
-      throw std::logic_error("qwen38 model: a step beside a pending prefill part must run between decode_stream_begin() and decode_stream_end()");
-    for (const auto &g : segs)
-      if (pf_uses_slot(g.slot)) throw std::logic_error("qwen38 model: a step on slot " + std::to_string(g.slot) + " beside a prefill part that holds it");
-  }
   for (const auto &g : segs) kv_need(g.slot, seqs_[static_cast<size_t>(g.slot)].pos + g.rows);  // the rows' KV pages
   // The PLE row ids: each segment's from its own n-gram context, which advances only at commit (rejected rows must
   // not enter it). The rows themselves are read from the drive after the step is submitted, while its first layers
@@ -2723,7 +2685,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         k::QsaStep qst{K.seg, bound, k::kSegRec, seg_rows};
         qst.tree = tree;
         qst.every = bound <= kDecEveryBound;  // the first bound bucket selects every block
-        k::QsaScratch qsc = qsa_pair_region(K.qsc_decode(), qsa_ord_[static_cast<size_t>(l)]);
+        k::QsaScratch qsc = qsa_pair_region(K.qsc, qsa_ord_[static_cast<size_t>(l)]);
         qsc.stamps = dec_inner_stamps(c, kMarkQsa, k::kQsaStamped);
         // from kDecSelOwnerFrom tokens of step bound each owner scores and selects its own rows and shares their
         // selection (the same bits as every card selecting every row)
@@ -2856,7 +2818,7 @@ int Model::graph_room(bool all) {
   if (all && graph_keep_ > 0) graph_keep_ = std::max(kGraphKeepMin, std::min(graph_keep_, alive) * kGraphKeepNum / kGraphKeepDen);
   const int want = all ? alive : alive > graph_keep_ ? std::min(kGraphRoomEvict, alive - graph_keep_ + 1) : alive == graph_keep_ ? 1 : 0;
   if (want == 0) return 0;
-  for (int c = 0; c < nc_; ++c) fab_.wait_compute(static_cast<size_t>(c));  // no evicted graph may be in flight (on either queue)
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // no evicted graph may be in flight
   int n = 0;
   while (n < want) {
     uint64_t best = UINT64_MAX;
@@ -3602,7 +3564,6 @@ std::shared_ptr<const core::ExpertPlanInfo> Model::plan_info() const {
   i->hit_ratio_decode = load_dec_->hit_ratio(i->hot), i->hit_ratio_prefill = load_pf_->hit_ratio(i->hot);
   i->decode_reads_total = static_cast<uint64_t>(dec_reads_total_), i->prefill_reads_total = static_cast<uint64_t>(pf_reads_total_);
   i->paused = x_paused_;
-  i->deferred_prefill = x_deferred_pf_;
   i->budget_blobs = card_budgets_;
   i->shared_budget = model::shared_budget(card_budgets_, &i->unused_blobs);
   i->stride = experts_ ? experts_->stride() : 0;
@@ -3630,7 +3591,7 @@ std::shared_ptr<const core::ExpertPlanInfo> Model::plan_info() const {
 
 // ---- the live expert exchange (ModelOptions::exchange) ------------------------------------------------------------
 // Every stage runs at a step boundary: the step before is done on both cards and none runs, so no kernel reads a blob
-// or a table entry while it changes (a prompt part in flight beside the step would: the stage waits for its end). The copies go
+// or a table entry while it changes. The copies go
 // on the copy queues and are not waited for: a stage that finds them running tries again at the next boundary.
 
 void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *) {
@@ -3791,7 +3752,7 @@ void Model::exchange_step_stage2() {
 
 void Model::exchange_quiesce(bool finish_stage1) {
   for (int c = 0; c < nc_; ++c) {
-    fab_.wait_compute(static_cast<size_t>(c));
+    fab_.compute(static_cast<size_t>(c)).wait();
     if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
     fab_.copy(static_cast<size_t>(c)).wait();
   }
@@ -3815,9 +3776,8 @@ void Model::exchange_tick() {
     if (x_paused_) return;  // eplb.pause: the load keeps being measured, no round starts
     if (x_step_ % std::max(1, opt_.exchange_period) != 0 && !x_rearrange_) return;
     xpn_->set_paused(x_paused_);
-    if (pf_part_pending_ || (xc_ && !copy_queues_idle())) {  // (the copy queue takes one batch at a time: the cache's may run)
+    if (xc_ && !copy_queues_idle()) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
-      x_deferred_pf_ += pf_part_pending_ ? 1 : 0;
       return;
     }
     // the reads since the last round are in the load already (load_tick, this step)

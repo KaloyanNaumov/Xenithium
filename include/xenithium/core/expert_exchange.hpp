@@ -41,7 +41,7 @@ struct ExpertPlanInfo {
   double hit_ratio_decode = 0, hit_ratio_prefill = 0;  // share of each phase's reads that hit an expert in VRAM now
   uint64_t decode_reads_total = 0, prefill_reads_total = 0;  // cumulative counts since the start (warm-up excluded)
   bool paused = false;                    // no round runs, the ranking file is not rewritten (the load is still measured)
-  uint64_t deferred_prefill = 0;          // rounds put off because a prompt part was in flight (a subset of the exchange's deferred)
+  uint64_t deferred_prefill = 0;          // rounds put off for a prompt call (none: a round may start between the parts of one)
   std::vector<float> loads;               // [layer][experts] the decayed reads (the planning load)
   std::vector<uint8_t> hot;               // [layer][experts] flags
 };
@@ -71,7 +71,7 @@ struct ExpertExchangeInfo {
   bool paused = false;                            // eplb.pause: no rounds start (one in flight completes); eplb.resume
   uint64_t rounds = 0;                            // rounds that moved experts, cumulative
   uint64_t swaps = 0;                             // experts moved: one cold in and one hot out per swap, cumulative
-  uint64_t deferred = 0;                          // rounds put off (a prompt part in flight, or the copies not done)
+  uint64_t deferred = 0;                          // rounds put off (the copies not done)
   uint64_t bytes_in = 0, bytes_out = 0;           // blob bytes copied host -> cards and cards -> host, all cards, cumulative
   uint64_t hot_experts = 0, experts = 0;          // experts in VRAM now / all routed experts (layers x experts per layer)
   std::shared_ptr<const ExpertPlanInfo> plan;     // the planner's view; null while no load is measured

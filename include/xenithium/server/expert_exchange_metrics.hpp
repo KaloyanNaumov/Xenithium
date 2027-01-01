@@ -47,7 +47,7 @@ inline void append_expert_exchange_metrics(std::string &s, const core::Stats &st
   };
   one("xenithium:expert_exchange_rounds_total", "counter", "Expert exchange rounds that moved experts.", x.rounds);
   one("xenithium:expert_exchange_swaps_total", "counter", "Experts moved by the exchange: each swap brings one cold expert into VRAM and sends one hot expert out.", x.swaps);
-  one("xenithium:expert_exchange_deferred_total", "counter", "Exchange rounds put off (a prompt part in flight, or the copies not done at a step boundary).", x.deferred);
+  one("xenithium:expert_exchange_deferred_total", "counter", "Exchange rounds put off (the copies not done at a step boundary).", x.deferred);
   const char *bytes = "xenithium:expert_exchange_bytes_total";
   head(bytes, "counter", "Expert blob bytes the exchange copied, all cards: direction in = host to card, out = card to host.");
   const std::string base = label.empty() ? std::string("{") : label.substr(0, label.size() - 1) + ",";
