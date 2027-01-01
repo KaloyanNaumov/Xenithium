@@ -170,6 +170,9 @@ void jpeg_work_cases() {
     JpegWriter j;
     j.quantiser();
     j.frame(0xC0, w, h);
+    j.table(0, 0);
+    j.table(1, 0x00);
+    j.scan(0, 63);
     return j.end();
   };
   const auto edge = frame_only(8192, 8192), past = frame_only(8193, 8192);
@@ -187,6 +190,23 @@ void jpeg_work_cases() {
   const auto most = progressive(64), over = progressive(65);
   CHECK(u::decode_jpeg(most.data(), most.size(), raw, err), "jpeg: 64 scans over every block decode (%s)", err.c_str());
   CHECK(!u::decode_jpeg(over.data(), over.size(), raw, err) && err.find("more scans") != std::string::npos, "jpeg: a 65th pass refused: %s", err.c_str());
+  {  // a file without its picture: no scan, or one the end of the file cuts (8 x 8 blocks of 2 bits each: 16 bytes)
+    const auto gray = [](const std::vector<uint8_t> &data, bool scan) {
+      JpegWriter w;
+      w.quantiser();
+      w.frame(0xC0, 64, 64);
+      w.table(0, 0);
+      w.table(1, 0x00);
+      if (scan) w.scan(0, 63, data);
+      return w;
+    };
+    auto no_scan = gray({}, false).end(), cut = gray(std::vector<uint8_t>(9, 0), true).bytes, half_marker = cut, whole = gray(std::vector<uint8_t>(16, 0), true).bytes;
+    half_marker.push_back(0xFF);
+    CHECK(!u::decode_jpeg(no_scan.data(), no_scan.size(), raw, err) && err.find("no image data") != std::string::npos, "jpeg: a file without a scan refused: %s", err.c_str());
+    CHECK(!u::decode_jpeg(cut.data(), cut.size(), raw, err) && err.find("truncated") != std::string::npos, "jpeg: a cut scan refused: %s", err.c_str());
+    CHECK(!u::decode_jpeg(half_marker.data(), half_marker.size(), raw, err) && err.find("truncated") != std::string::npos, "jpeg: cut inside a marker refused: %s", err.c_str());
+    CHECK(u::decode_jpeg(whole.data(), whole.size(), raw, err), "jpeg: a whole scan without its end marker decodes (%s)", err.c_str());
+  }
   JpegWriter j;
   j.quantiser();
   j.frame(0xC0, 8, 8);
