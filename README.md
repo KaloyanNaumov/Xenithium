@@ -129,9 +129,12 @@ Both rows predate the integer-XMX prompt attention, now the default (`XEN_QSA_PR
 
 | Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **2 Cards** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
+| **2× Arc Pro B70** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
+| **2× Arc B580** | `DFlash 2` | 16 | **222** | 189 / 276 / 329 / **347** | 5,510 / 5,526 / 5,145 | 195 / 186 | 1.4 | 97% |
 
 The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
+
+The [Qwen4 W4A16 B580 standard comparison](docs/benchmarks/qwen4-b580-pro-comparison.md) uses the same benchmark suite and scenario depths as this B70 row. It has the same model, quantization, drafter, and slot count, but the B580 run used a 262,144-token context and KV pool, while the B70 run used a 524,288-token context and 4,161,472-token pool. The B70 run also used `XEN_QSA_PREFILL=xmx`; the B580 production profile used `auto`. These results compare the published workloads and complete configurations, not the GPU alone. The earlier one-slot B580 console run is documented in the [Qwen4 W4A16 B580 Run 4 report](docs/benchmarks/qwen4-b580-run-4.md).
 
 </details>
 
