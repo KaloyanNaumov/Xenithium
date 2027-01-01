@@ -867,6 +867,27 @@ class FakeModel final : public core::StepModel {
     if (positions > static_cast<size_t>(held_pages_.at(static_cast<size_t>(s))) * kPage) ++errors, ++kv_misses;
   }
   std::vector<int> held_pages_;
+  // An expired wait between the cards (util::WireTimeoutError), as the real model reports it: the call is over, its slots
+  // hold nothing that counts until begin(), the other slots keep theirs. faults: the model calls it hits (from 1; a split
+  // call's parts, steps and verifies each count); fault_all: every one.
+  std::set<int> faults;
+  std::atomic<bool> fault_all{false};
+  int calls = 0;
+  std::array<core::WireTimeouts, 1> wire_counts{{{"fake", 0}}};
+  std::span<const core::WireTimeouts> wire_timeouts() const override { return wire_counts; }
+  void fault(std::vector<int> slots, bool prompt) {
+    if (++calls; !fault_all && !faults.contains(calls)) return;
+    ++wire_counts[0].n;
+    for (const int s : slots) {
+      hist_[static_cast<size_t>(s)] = {1, 1, 1};
+      begun_[static_cast<size_t>(s)] = false;
+      dirty_.resize(hist_.size(), false);
+      dirty_[static_cast<size_t>(s)] = true;
+    }
+    if (prompt) pend_ = false, many_.clear();
+    else pending_.clear(), pending_par_.clear();
+    throw xenithium::util::WireTimeoutError("fake: a wait expired", std::move(slots), prompt);
+  }
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
     if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s) || in_pend_) ++errors;
     encode_inside(t, n, next);
@@ -888,6 +909,7 @@ class FakeModel final : public core::StepModel {
     if (!many_quiet_ && (pf_us_fixed > 0 || pf_us_row > 0)) std::this_thread::sleep_for(std::chrono::microseconds(pf_us_fixed + pf_us_row * n));
     if (const int once = pf_us_once.exchange(0); once > 0) std::this_thread::sleep_for(std::chrono::microseconds(once));
     pf_log.push_back({s, n, steps});
+    if (!many_quiet_) fault({s}, true);
   }
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int s, const int32_t *t, int n, int32_t next, const RowsFn &on_rows) override {
@@ -932,7 +954,13 @@ class FakeModel final : public core::StepModel {
     pend_steps_ = steps;
     pend_done_ += layers;
     if (part_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(part_us));
-    if (pend_done_ < split_layers) return false;
+    std::vector<int> call{pend_slot_};
+    for (const auto &mb : many_)
+      if (mb.slot != pend_slot_) call.push_back(mb.slot);
+    if (pend_done_ < split_layers) {
+      fault(call, true);
+      return false;
+    }
     pend_ = false;
     if (!many_.empty()) {  // every member commits as its own call; one head holds all their rows
       int total = 0;
@@ -946,6 +974,7 @@ class FakeModel final : public core::StepModel {
       many_quiet_ = false;
       many_.clear();
       if (pf_us_fixed > 0 || pf_us_row > 0) std::this_thread::sleep_for(std::chrono::microseconds(pf_us_fixed + pf_us_row * total));
+      fault(call, true);
       return true;
     }
     prefill(pend_slot_, pend_tok_.data(), static_cast<int>(pend_tok_.size()), pend_next_);
@@ -1150,6 +1179,7 @@ class FakeModel final : public core::StepModel {
     max_batch = std::max(max_batch, static_cast<int>(slots.size()));
     ++steps;
     if (step_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
+    fault(slots, false);
   }
   void picks(int rows, int32_t *out) override {
     for (int i = 0; i < rows; ++i) out[i] = picks_.at(static_cast<size_t>(i));
@@ -1392,6 +1422,9 @@ class FakeModel final : public core::StepModel {
     one_row_verifies += sr == 1;
     if (verify_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(verify_us + verify_us_row * rows));
     ++steps;
+    std::vector<int> call;
+    for (const auto &g : segs) call.push_back(g.slot);
+    fault(call, false);
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
     if (on_accept) on_accept();
@@ -7980,6 +8013,128 @@ void test_kv_lend_park() {
          "kv lend pressure idle: only a sequence parked past the grace is dropped");
 }
 
+// A wait between the cards expired in a model call (util::WireTimeoutError): the requests of that call alone are computed
+// again, and every output is the one of a run without it; a request that meets it again and again ends with an error and
+// the server serves on. (After khr0za's test of core::WaitTimeout, f9b36c24.)
+void test_wire_timeouts() {
+  const int V = kVocab, N = 6;
+  const int lens[N] = {5, 40, 17, 90, 3, 61};
+  struct Out {
+    std::map<uint64_t, std::vector<int32_t>> toks;
+    std::map<uint64_t, core::Finish> fin;
+    int errors = 0;
+    core::Stats st;
+    bool ok = false, next_ok = false;
+  };
+  struct Setup {
+    int pool = 128, depth = 0, split = 0, merge = 1;
+    bool prefix = false, all = false;
+  };
+  auto run = [&](const Setup &u, std::set<int> faults) {
+    FakeModel fm(4, 256, u.split > 0 ? 128 : 16, V);
+    fm.pool_pages = u.pool;
+    fm.depth = u.depth;
+    fm.split_layers = u.split;
+    fm.merge_max = u.merge;
+    fm.merge_min = 8;
+    if (u.prefix) fm.snap_cap = 8;
+    fm.faults = std::move(faults);
+    fm.fault_all = u.all;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_merge = u.merge;
+    if (u.split > 0) bc.prefill_part_ms = 0.001;
+    if (u.prefix) bc.prefix_cache = true, bc.prefix_min_tokens = 16;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    auto params = [](int i) {
+      core::SamplingParams p;
+      p.temperature = 0.0f;
+      p.ignore_eos = true;
+      p.max_tokens = 30 + 7 * i;
+      return p;
+    };
+    for (int i = 0; i < N; ++i) e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, lens[i]), params(i));
+    e.start(&c);
+    Out o;
+    o.ok = c.wait(N, 60);
+    if (u.all) {  // the waits hold again
+      fm.fault_all = false;
+      e.submit(100, prompt_of(9, 20), params(0));
+      o.next_ok = c.wait(N + 1, 60);
+    }
+    o.st = e.stats();
+    e.stop();
+    o.toks = c.toks, o.fin = c.fin, o.errors = fm.errors;
+    return o;
+  };
+  auto complete = [&](const Out &o) {
+    bool ok = o.ok && o.errors == 0;
+    for (int i = 0; i < N; ++i) {
+      const auto id = static_cast<uint64_t>(i + 1);
+      ok = ok && o.fin.contains(id) && o.fin.at(id) == core::Finish::length && o.toks.contains(id) && o.toks.at(id).size() == static_cast<size_t>(30 + 7 * i);
+    }
+    return ok;
+  };
+  for (const int depth : {0, 3})
+    for (const auto &[name, u] : std::initializer_list<std::pair<const char *, Setup>>{
+             {"whole calls", {.depth = depth}},
+             {"whole calls, prefix cache", {.depth = depth, .prefix = true}},
+             {"shared calls in parts", {.depth = depth, .split = 4, .merge = 4}},
+             {"shared calls in parts, prefix cache", {.depth = depth, .split = 4, .merge = 4, .prefix = true}}}) {
+      const std::string tag = std::string("expired waits (") + (depth ? "drafter, " : "") + name + "): ";
+      const Out ref = run(u, {});
+      bool same = true;
+      int bad = 0;
+      for (int at = 1; at <= 40; ++at) {  // one call each, whichever it is
+        const Out o = run(u, {at});
+        if (!complete(o) || o.toks != ref.toks || o.st.wire_recomputed < 1 || o.st.wire_timeouts.empty() || o.st.wire_timeouts[0].n != 1) same = false, ++bad;
+      }
+      expect(complete(ref) && same, tag + "one of the first 40 model calls hit, each in its own run: every output is the same (" + std::to_string(bad) + " differ)");
+      const Out many = run(u, {2, 9, 30, 31, 47});
+      expect(complete(many) && many.toks == ref.toks, tag + "five calls hit, two in a row: every output is the same");
+    }
+  {  // only the failed call's requests: one prompt call beside three running answers
+    FakeModel fm(4, 256, 64, V);
+    fm.pool_pages = 128;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 12;
+    fm.faults = {2};  // the second prompt's only call
+    for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, 20 + i), p);
+    e.start(&c);
+    const bool ok = c.wait(3);
+    const core::Stats st = e.stats();
+    e.stop();
+    expect(ok && fm.errors == 0 && st.wire_recomputed == 1 && fm.prefills == 4, "expired waits: a prompt call's request alone is computed again (" + std::to_string(st.wire_recomputed) +
+                                                                                    " request, " + std::to_string(fm.prefills) + " prompt calls for 3 prompts)");
+  }
+  {
+    const Out o = run({.all = true}, {});
+    bool all = o.ok && o.errors == 0;
+    for (int i = 0; i < N; ++i) all = all && o.fin.contains(static_cast<uint64_t>(i + 1)) && o.fin.at(static_cast<uint64_t>(i + 1)) == core::Finish::error;
+    expect(all, "expired waits: a model whose every call fails ends each request with an error");
+    expect(o.next_ok && o.fin.contains(100) && o.fin.at(100) == core::Finish::length, "expired waits: then the server serves the next request");
+  }
+  {
+    const Out ref = run({.pool = 0}, {}), o = run({.pool = 0}, {14});  // a step, with tokens sent that were not kept
+    int err = 0, same = 0;
+    for (int i = 0; i < N; ++i) {
+      const auto id = static_cast<uint64_t>(i + 1);
+      if (o.fin.contains(id) && o.fin.at(id) == core::Finish::error) ++err;
+      else if (o.fin.contains(id) && o.toks.contains(id) && o.toks.at(id) == ref.toks.at(id)) ++same;
+    }
+    expect(o.ok && err > 0 && err + same == N && o.errors == 0, "expired waits, no KV pool: " + std::to_string(err) + " request(s) end with an error, the other " + std::to_string(same) + " are the same");
+  }
+}
+
 void test_kv_pool() {
   const int V = kVocab;
   const int N = 8;
@@ -10242,6 +10397,7 @@ int main() {
   test_early_events();
   test_join_step();
   test_prefill_merge();
+  test_wire_timeouts();
   test_kv_pool();
   test_kv_lend_park();
   test_yarn_tiers();

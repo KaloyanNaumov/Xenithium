@@ -133,7 +133,7 @@ Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
     for (void *p : {(void *)k.res, (void *)k.xn, (void *)k.logits, (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step,
-                    (void *)k.wire.error, k.sel_scratch, (void *)k.tiles})
+                    ext_words_ ? nullptr : (void *)k.wire.error, k.sel_scratch, (void *)k.tiles})
       if (p) fab_.release(p);
   for (const bf16 *one : embed_one_)
     if (one) fab_.release(const_cast<bf16 *>(one));
@@ -235,6 +235,19 @@ uint32_t Head::wire_error(int c) {
   uint32_t e = 0;
   if (cards_[static_cast<size_t>(c)].wire.error) fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
   return e;
+}
+
+void Head::set_wires(int c, uint32_t *word, WireBufs &bufs) {
+  const size_t i = static_cast<size_t>(c);
+  if (cards_.size() < 2) return;
+  ext_words_ = true;
+  Card &k = cards_[i];
+  if (k.wire.error) fab_.release(k.wire.error);
+  k.wire.error = word;
+  bufs.mailbox(i, k.wire.inbox, kPickWireInboxBytes);
+  bufs.zero(i, k.wire.step, sizeof(int32_t));
+  bufs.zero(i, k.res, static_cast<size_t>(rows_) * static_cast<size_t>(hidden_) * 2);
+  bufs.zero(i, k.xn, static_cast<size_t>(rows_) * static_cast<size_t>(hidden_) * 2);
 }
 
 }  // namespace xenithium::arch::qwen35

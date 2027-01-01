@@ -2153,6 +2153,23 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
     }
+    if (!st.wire_timeouts.empty()) {
+      const char* name = "xenithium:wire_timeouts_total";
+      s += "# HELP ";
+      s += name;
+      s += " Waits between the cards that expired, by wire: the rows of that call were thrown away.\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      for (const core::WireTimeouts& w : st.wire_timeouts) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",wire=\"";
+        s += w.wire;
+        s += "\"} " + std::to_string(w.n) + "\n";
+      }
+      metric("xenithium:wire_recomputed_requests_total", "counter", "Requests computed again because a wait between the cards expired in a call of theirs.",
+             static_cast<double>(st.wire_recomputed));
+    }
     // the prefix cache (tokens: the prompts looked up, the prompt tokens continued from cached states)
     metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens of the requests looked up in the prefix cache.", static_cast<double>(st.prefix_queries));
     metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens continued from the prefix cache instead of prefilled.", static_cast<double>(st.prefix_hits));

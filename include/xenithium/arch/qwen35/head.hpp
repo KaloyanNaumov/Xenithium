@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/lm_mat.hpp"
+#include "xenithium/arch/common/wire_bufs.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -120,9 +121,13 @@ class Head {
   int hidden() const { return hidden_; }
   int vocab_per_card() const { return vpc_; }
   uint32_t wire_error(int c);
+  // The error word of card c's waits for the others (host memory the card can write), and the buffers to put back after one
+  // that expired.
+  void set_wires(int c, uint32_t *word, WireBufs &bufs);
 
  private:
   Fabric &fab_;
+  bool ext_words_ = false;  // set_wires: the error words are the caller's
   int hidden_ = 0, vpc_ = 0, rows_ = kRows;
   float eps_ = 1e-6f;
   int plain_ = 0;  // the final norm (kernels::rms_norm plain): 1 = arch llama's w x norm(x), 2 = arch flint's (one rounding)

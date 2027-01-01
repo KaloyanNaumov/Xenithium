@@ -261,4 +261,13 @@ uint32_t MoeSet::wire_error(int c) {
   return e;
 }
 
+void MoeSet::set_wires(int c, uint32_t *word, arch::WireBufs &bufs) {
+  const size_t i = static_cast<size_t>(c);
+  if (cards_.size() < 2) return;
+  Card &cd = cards_[i];
+  cd.wire.error = word;  // (its own stays in `mem`)
+  bufs.mailbox(i, cd.wire.inbox, k::pair_wire_words(shape_.hidden) * 4);
+  bufs.zero(i, cd.sc.h, k::moe_aff_h_elems(shape_) * 2);
+}
+
 }  // namespace xenithium::arch::flint

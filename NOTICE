@@ -32,3 +32,7 @@ https://github.com/mlc-ai/xgrammar (Apache License 2.0), an optional library: no
 only a build configured with XENITHIUM_XGRAMMAR=ON links it, from a checkout the builder provides. A binary built that
 way carries xgrammar and must ship its licence and notices, and those of its dlpack and picojson submodules. The tool-call
 structural tag in src/text/chat/formats.cpp follows the form of xgrammar's own tag for Qwen XML calls.
+
+khr0za/Xenithium — the handling of an expired wait between the cards (src/arch/qwen38/wires.cpp, its part at the end of
+src/arch/qwen35/model.cpp, BatchEngine::wire_recover and its test in tests/test_server.cpp). Written anew after the two-card form of
+https://github.com/khr0za/Xenithium, commits 71f499c7, f9b36c24, cb87276c, 78d86fcb, 9557e7a6 and 61305536 (Apache License 2.0).

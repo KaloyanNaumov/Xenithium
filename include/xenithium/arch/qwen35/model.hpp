@@ -37,6 +37,8 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/wire_bufs.hpp"
+#include "xenithium/arch/common/wire_words.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/attn.hpp"
 #include "xenithium/arch/qwen35/dflash.hpp"
@@ -46,6 +48,7 @@
 #include "xenithium/arch/qwen35/mlp.hpp"
 #include "xenithium/arch/qwen35/mtp.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -772,7 +775,10 @@ class Model {
   // Host ms of the last step's submission (verify_batch entry to the last launch).
   double submit_ms() const { return submit_ms_; }
   int step_graphs() const { return graphs_recorded(); }  // recorded step graphs (arch flint)
-  uint32_t wire_errors();
+  uint32_t wire_errors();  // the waits between the cards that expired so far (bit = wire); 0 = none
+  [[nodiscard]] std::span<const core::WireTimeouts> wire_timeouts() const { return wire_counts_; }  // the expired waits so far, by wire
+  // Off (the warm-up, whose tokens are thrown away): a call with an expired wait says so and goes on.
+  void set_wire_throw(bool on) { wire_throw_ = on; }
   // Diagnostic (the probe's select35): of the given whole pages of a slot, how many (page, attention layer, card, kv
   // head) units hold key bounds other than the min / max of the page's keys as stored (bf16). 0 with page selection for
   // every page the slot's position has left. Reads the pages back: waits for the cards.
@@ -896,6 +902,23 @@ class Model {
     uint64_t tree = 0, tree_aux = 0, path = 0;  // (64-bit words: trees of up to 16 rows)
   };
   void save_seq();
+  // ---- the waits between the cards (model.cpp's end) ----
+  enum Wire : int { kLayerSum, kMlpSum, kMoeSum, kPick, kPrompt, kPromptMlp, kMtp, kDrafterSum, kDrafterTopk, kWires };
+  static constexpr uint32_t kDrafterWires = 1u << kMtp | 1u << kDrafterSum | 1u << kDrafterTopk, kAllWires = (1u << kWires) - 1;
+  void *wire_mem_ = nullptr;  // their error words, pinned host
+  WireWords wires_;
+  WireBufs wire_bufs_, pf_wire_bufs_;  // what an expired wait leaves behind: in every call's buffers, in the prompt path's own
+  std::array<core::WireTimeouts, kWires> wire_counts_{{{"layer_sum"}, {"mlp_sum"}, {"moe_sum"}, {"pick"}, {"prompt"}, {"prompt_mlp"}, {"mtp"}, {"drafter_sum"}, {"drafter_topk"}}};
+  bool wire_throw_ = true;
+  void wires_init();
+  // The expired waits since the last check, counted and logged as `call`'s over `slots`. False: none, or only the drafter's.
+  bool wires_take(const char *call, const std::vector<int> &slots);
+  void wires_reset(bool prompt);
+  void wires_broken(const char *call, const std::vector<int> &slots, bool prompt);  // the slots marked, the wires put back, the throw
+  // Called where the host has waited for the call. They throw util::WireTimeoutError when its rows cannot be trusted.
+  void wires_check_step(const std::vector<SeqRows> &segs);
+  void wires_check_prompt(bool end);
+  void wires_check_draft(const std::vector<DSeg> &segs);
   void load_seq();
   void reset_slot(int s);
   std::vector<Seq> seqs_;
