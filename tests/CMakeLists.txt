@@ -22,6 +22,7 @@ xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per c
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
+xenithium_test(wires-host)  # qwen38: the error words of the waits between the cards, and the report of one that expired
 xenithium_test(flag-seq-host)  # qwen38: the numbers on the prompt path's flag lines, per line
 xenithium_test(pad-groups-host)  # the drafter's segment groups at the context limit
 xenithium_test(pf-merge-host)  # qwen38: the plan of a prompt call for several sequences

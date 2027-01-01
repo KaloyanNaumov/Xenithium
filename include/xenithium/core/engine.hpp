@@ -31,6 +31,7 @@
 #include "xenithium/core/ple_cache.hpp"
 #include "xenithium/core/request_facts.hpp"
 #include "xenithium/core/tower_placement.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
 #include "xenithium/memory/kv_resize.hpp"
 
 namespace xenithium::core {
@@ -374,6 +375,8 @@ struct Stats {
   ExpertExchangeInfo expert_exchange;
   // The expert store's drives (glm53, deepseek41: the cold experts' reads); null = no such store.
   std::shared_ptr<const ExpertStoreInfo> expert_store;
+  std::vector<WireTimeouts> wire_timeouts;  // StepModel::wire_timeouts
+  uint64_t wire_recomputed = 0;     // requests computed again because a wait between the cards expired in a call of theirs
   uint64_t kv_state_retries = 0;    // prefill calls the model refused for a prompt that fits (its slot's state was ahead): the request ran again from token 0
   uint64_t kv_capacity_errors = 0;  // requests a prefill call refused (position + rows past the slot's KV): failed alone with a 400
   // KV offloading to the file-system tier (BatchConfig::kv_spill_dir; names after vLLM's offloading metrics, which

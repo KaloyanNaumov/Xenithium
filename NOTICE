@@ -100,3 +100,7 @@ b-line — one prompt call for several sequences on qwen38 (include/xenithium/ar
 and the shared-call parts of src/arch/qwen38/prefill.cpp, src/kernels/attention/qsa.cpp and src/kernels/linear_attention/gdn_rows.cpp).
 Derived from the Qwen4-35B-A3B port of Xenithium by nxtlvltech, https://github.com/nxtlvlyt/b-line, commit ca440bcf.
 Copyright 2026 nxtlvltech, Apache License 2.0.
+
+khr0za/Xenithium — the handling of an expired wait between the cards (src/arch/qwen38/wires.cpp, BatchEngine::wire_recover and its
+test in tests/test_server.cpp). Written anew after the two-card form of https://github.com/khr0za/Xenithium, commits 71f499c7,
+f9b36c24, cb87276c, 78d86fcb, 9557e7a6 and 61305536 (Apache License 2.0).

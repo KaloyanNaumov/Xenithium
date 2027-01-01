@@ -61,6 +61,7 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
     // the next chunk's rows while this one runs (as the engine's hint; queued after this call's own: a take drops the
     // reads queued before the one it takes)
     if (r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
+    wires_part_begin();
     pf_layers_run(cfg_.layers);
     pf_finish();
   }
@@ -106,11 +107,13 @@ void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
 bool Model::prefill_advance(int layers) {
   if (!pf_run_) throw std::logic_error("qwen38 model: prefill_advance without a pending prefill call");
   prefill_part_wait();  // a part still in flight from prefill_advance_async ends first (the parts run one after the other)
+  wires_part_begin();
   pf_layers_run(std::max(1, layers));
   if (pf_run_->l < cfg_.layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
     // last part waits in the head
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    wires_check_prompt(false);
     return false;
   }
   pf_finish();
@@ -148,6 +151,7 @@ bool Model::prefill_advance_async(int layers) {
   prefill_part_wait();
   const int n = std::max(1, layers);
   if (!pf_overlap_ok() || pf_run_->l + n >= cfg_.layers) return prefill_advance(layers);  // the last part carries the head and the drafter: alone
+  wires_part_begin();
   pf_layers_run(n);
   pf_part_pending_ = true;  // submitted on the main queues; prefill_part_wait() is its end
   return false;
@@ -157,6 +161,7 @@ void Model::prefill_part_wait() {
   if (!pf_part_pending_) return;
   pf_part_pending_ = false;  // (also when a queue throws: the call is then aborted by its owner)
   for (int c = 0; c < nc_; ++c) fab_.compute_main(static_cast<size_t>(c)).wait();
+  wires_check_prompt(false);
 }
 
 void Model::decode_stream_begin() {
@@ -314,6 +319,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   for (const pf_merge::Member &mb : members) kv_need(mb.slot, mb.pos + mb.rows);
   g_pf_mode.store(util::dbg::pf_profile_acquire(), std::memory_order_relaxed);  // the profile mode of this call (debug.set pf_profile: between calls only)
   pf_run_ = std::make_unique<PfRun>();
+  ++pf_calls_;
   PfRun &R = *pf_run_;
   R.tokens.assign(tokens, tokens + m);
   R.m = m;
@@ -692,6 +698,7 @@ void Model::pf_lane_wait(int lane, PfReader reader) {
   for (int c = 0; c < nc_; ++c) {
     const Card &K = *cards_[static_cast<size_t>(c)];
     k::PairSplit sp = reader == PfReader::ple ? K.pf.sel[lane] : K.pf.lane[lane];
+    sp.error = wires_.at(c, reader == PfReader::ple ? wires::kNgramShare : wires::kLaneShare + lane);
     if (spans) {
       span.at[c] = R.stamp_n[c];
       sp.wait_span = pf_stamps_[c] + R.stamp_n[c];
@@ -1701,6 +1708,7 @@ void Model::pf_finish() {
     }
   }
   pf_mark(4);
+  wires_check_prompt(true);  // (every card was just waited for)
   if (dmode == MtpPrefill::rows) {
     std::vector<int32_t> next(static_cast<size_t>(m));
     for (int i = 0; i < m; ++i) next[static_cast<size_t>(i)] = next_of(i, last_picks);
@@ -1716,10 +1724,12 @@ void Model::pf_finish() {
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       pw[c] = K.pf.pw;
+      pw[c].error = wires_.at(c, wires::kDrafterContext);  // it runs behind the call: its error is read at the next one
       pw[c].split = false;
       pw[c].send = nullptr;
       lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
     }
+    ctx_slots_ |= uint64_t{1} << R.slot;
     dflash_->prefill_ctx(m, pos0, R.slot, lend, pf_pair_parity_);
     pf_pair_parity_ ^= 1;
     pf_mark(6);
@@ -2111,17 +2121,20 @@ void Model::pf_finish_members() {
   head_->lm_pick(count);
   head_->wait();
   pf_mark(4);
+  wires_check_prompt(true);
   if (dflash_) {
     std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
     k::PairRowsWire pw[kMaxCards];
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       pw[c] = K.pf.pw;
+      pw[c].error = wires_.at(c, wires::kDrafterContext);  // it runs behind the call: its error is read at the next one
       pw[c].split = false;
       pw[c].send = nullptr;
       lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
     }
     for (const pf_merge::Member &mb : R.members) {
+      ctx_slots_ |= uint64_t{1} << mb.slot;
       dflash_->prefill_ctx(mb.rows, mb.pos, mb.slot, lend, pf_pair_parity_, mb.row0);
       pf_pair_parity_ ^= 1;
     }

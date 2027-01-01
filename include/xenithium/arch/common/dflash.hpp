@@ -30,6 +30,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -41,6 +42,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/arch/common/wire_bufs.hpp"
 #include "xenithium/arch/common/dflash_plan.hpp"
 #include "xenithium/core/graph_cache.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
@@ -116,6 +118,9 @@ struct DFlashTarget {
 inline constexpr double kTreeNoiseFromTemperature = 0.9;
 
 struct DFlashOptions {
+  // Per card, where the passes' expired waits are noted (the sums, the top-k merge): host memory the cards can write, read
+  // by the caller. Null = words of the drafter's own on the card (wire_error reads them).
+  std::array<uint32_t *, kernels::kWireCardsMax> sum_error{}, topk_error{};
   // drafter matrices: 1 = int8 per row, 2 = bf16, 4 = int4 by round-to-nearest at load (q, o, gate | up and down as W4
   // g128 on the W4A16 decode GEMM, the rest int8 per row: fc and k | v also run the many-row context passes, the
   // convolution projections, the selector and DSpine's bridge are small). Drafts only: the verify stays exact.
@@ -316,6 +321,8 @@ class DFlash {
   }
   size_t card_bytes(int c) const;  // weights + rings + scratch on card c
   uint32_t wire_error();
+  // After an expired wait, the cards idle: the wires as the constructor leaves them, the passes' activations zeroed.
+  void reset_wires() { wire_bufs_.reset(fab_); }
   // The pass's two-card sums on the bf16 wire (kernels::PairWire::bf16: bf16 partials summed in fp32, half the bytes);
   // false = fp32 partials, the default. Drafts only: the verify stays exact. An arch whose decode sums take the bf16
   // wire turns it on with them (qwen35 / flint: StepOptions); qwen38's stay fp32. A change drops the recorded pass
@@ -406,6 +413,7 @@ class DFlash {
   int ring_ = 0, fcols_ = 0, ipc_ = 0, hq_ = 0, hkv_ = 0, par_ = 0;
   std::unique_ptr<load::DenseStore> dense_, head_store_;
   std::vector<Card> cards_;
+  WireBufs wire_bufs_;  // reset_wires()
   std::vector<size_t> bytes_;
   bf16 *codebook_ = nullptr;  // DSpine: the bridge's codebook bf16 [vocab][code], pinned host (anchor rows)
   void load_dspine(const std::string &dir, const std::string &target_dir);

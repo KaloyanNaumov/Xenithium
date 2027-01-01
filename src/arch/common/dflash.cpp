@@ -385,13 +385,19 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     q.memcpy(cd.cos, cs.data(), cs.size() * 2);
     q.memcpy(cd.sin, sn.data(), sn.size() * 2);
     // GEMM inputs past the live rows stay finite: zero every activation once
-    for (bf16 *p : {cd.t, cd.tn, cd.res, cd.xn, cd.xc, cd.mix, cd.mlp, cd.hout}) q.memset(p, 0, R * H * 2);
+    for (bf16 *p : {cd.t, cd.tn, cd.res, cd.xn, cd.xc, cd.mix, cd.mlp, cd.hout}) {
+      q.memset(p, 0, R * H * 2);
+      wire_bufs_.zero(static_cast<size_t>(c), p, R * H * 2);
+    }
     q.memset(cd.feat_step, 0, R * fcols_ * 2);
     q.memset(cd.attn, 0, R * hq_ * D * 2);
     q.memset(cd.h, 0, R * ipc_ * 2);
+    wire_bufs_.zero(static_cast<size_t>(c), cd.attn, R * hq_ * D * 2);
+    wire_bufs_.zero(static_cast<size_t>(c), cd.h, R * ipc_ * 2);
     q.memset(cd.rec, 0, k::kMaxSegs * k::kSegRec * 4);
-    cd.wire.error = static_cast<uint32_t *>(dev(64));
-    q.memset(cd.wire.error, 0, 64);
+    auto *own_words = static_cast<uint32_t *>(dev(64));
+    q.memset(own_words, 0, 64);
+    cd.wire.error = opt.sum_error[static_cast<size_t>(c)] ? opt.sum_error[static_cast<size_t>(c)] : own_words;
     if (C > 1) {  // TP1: no wire (the sums are the card's own partials, the top-k its own list)
       const size_t tw_words = C == 4 ? k::kDfTopkWireWords4 : k::kDfTopkWireWords;  // two hops at four cards
       cd.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, C) * 4));
@@ -399,10 +405,13 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       cd.tw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), tw_words * 4));
       cd.mem.push_back(cd.tw.inbox);
       k::df_topk_wire_init(q, cd.tw.inbox, tw_words);
+      wire_bufs_.mailbox(static_cast<size_t>(c), cd.wire.inbox, k::pair_wire_words(H, C) * 4);
+      wire_bufs_.mailbox(static_cast<size_t>(c), cd.tw.inbox, tw_words * 4);
     }
     cd.tw.step = static_cast<int32_t *>(dev(64));
     q.memset(cd.tw.step, 0, 64);
-    cd.tw.error = cd.wire.error + 1;  // its own word (wire_error: bit 0 the sums, bit 1 the top-k merge)
+    wire_bufs_.zero(static_cast<size_t>(c), cd.tw.step, 64);
+    cd.tw.error = opt.topk_error[static_cast<size_t>(c)] ? opt.topk_error[static_cast<size_t>(c)] : own_words + 1;  // its own word (wire_error: bit 0 the sums, bit 1 the top-k merge)
     if (opt.ctx_defer > 0) {  // the deferred context's rows, scratch and many-row wire
       const size_t B = static_cast<size_t>(opt.ctx_defer);
       cd.backlog = static_cast<bf16 *>(dev(NS * B * fcols_ * 2));
@@ -418,6 +427,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
         cd.fl_wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_rows_wire_words(opt.ctx_defer, H, C) * 4));
         cd.mem.push_back(cd.fl_wire.inbox);
         cd.fl_wire.error = cd.wire.error;
+        wire_bufs_.mailbox(static_cast<size_t>(c), cd.fl_wire.inbox, k::pair_rows_wire_words(opt.ctx_defer, H, C) * 4);
       }
     }
     if (c == 0 && !ds) {
@@ -492,6 +502,9 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       sum_lines[sc] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
       share_lines[sc] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
       recv[sc] = static_cast<float *>(zeroed(c, k::owner_sum_copy_elems(H) * sizeof(float), false));
+      wire_bufs_.mailbox(sc, sum_mail.inbox[sc], k::owner_sum_words(H) * 4);
+      wire_bufs_.mailbox(sc, share_mail.inbox[sc], k::owner_share_words(H) * 4);
+      for (uint32_t *lines : {sum_lines[sc], share_lines[sc]}) wire_bufs_.zero(sc, lines, k::kOwnerCopyLineBytes);
     }
     for (int c = 0; c < C; ++c) {
       Card &cd = cards_[static_cast<size_t>(c)];
@@ -505,6 +518,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       cd.own_share.mail.card = c;
       cd.own_share.copy.flags.lines = share_lines;
       cd.own_share.copy.flags.count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes, false));
+      for (uint32_t *count : {cd.own_wire.copy.flags.count, cd.own_share.copy.flags.count}) wire_bufs_.zero(static_cast<size_t>(c), count, k::kOwnerCopyCountBytes);
     }
     // Every buffer the peers' copies land in (the sums' receive buffers, the shared outputs), mapped on them now: a
     // pass's first copy into an unmapped one stalls until the owner's wait times out (Fabric::ready_for_peer_copies).
@@ -1368,7 +1382,8 @@ uint32_t DFlash::wire_error() {
   for (size_t c = 0; c < cards_.size(); ++c) {
     uint32_t v = 0;
     uint32_t v2[2] = {0, 0};
-    fab_.compute(c).memcpy(v2, cards_[c].wire.error, 8).wait();
+    fab_.compute(c).memcpy(&v2[0], cards_[c].wire.error, 4);
+    fab_.compute(c).memcpy(&v2[1], cards_[c].tw.error, 4).wait();
     v = (v2[0] ? 1u : 0u) | (v2[1] ? 2u : 0u);
     e |= v;
   }

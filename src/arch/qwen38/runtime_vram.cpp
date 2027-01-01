@@ -162,7 +162,6 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
   z.act = R8 * H * 2;
   z.seg = kStepSegBytes;
   z.lp = R8 * k::kLpRec * 4;
-  z.wire_error = sizeof(uint32_t);
   if (d.cards > 1) {  // one card has no wire
     z.pair_inbox = k::pair_wire_words(cfg.hidden, d.cards) * 4;
     z.moe_inbox = k::moe_wire_words(msh) * 4;
@@ -248,7 +247,7 @@ size_t DecodeBytes::state_bytes() const {
 }
 
 size_t DecodeBytes::scratch_bytes() const {
-  size_t sum = kActBuffers * buf(act) + buf(seg) + buf(lp) + kWireErrors * buf(wire_error) + pair_inbox + moe_inbox;
+  size_t sum = kActBuffers * buf(act) + buf(seg) + buf(lp) + pair_inbox + moe_inbox;
   sum += buf(moe_logits) + buf(moe_route) + buf(moe_h) + buf(moe_partial) + buf(moe_xr);
   if (moe_xq > 0) sum += buf(moe_xq) + buf(moe_xs) + buf(moe_hq) + buf(moe_hs);
   if (hits > 0) sum += buf(hits);

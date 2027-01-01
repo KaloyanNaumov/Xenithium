@@ -60,6 +60,7 @@ class StepModelAdapter final : public core::StepModel {
     return tokens && n > 0 && m_.prefill_mergeable(slot, {tokens, static_cast<size_t>(n)});
   }
   void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
+  std::span<const core::WireTimeouts> wire_timeouts() const override { return m_.wire_timeouts(); }
   void prefill_result(int slot) override;
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
