@@ -723,7 +723,7 @@ class Model {
   // Optional on-disk tier of the prefix cache: snapshot state plus the target's / drafter's KV pages.
   std::string snap_disk_key() const;
   size_t snap_disk_bytes(int slot, int64_t pos) const;
-  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes);
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes);  // pages in host memory too
   bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes);
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
@@ -1457,6 +1457,7 @@ class Model {
   std::vector<int32_t> pool_pages_of(int slot, int n) const;  // the pool pages of the slot's first n logical pages
   void kv_copy(KvPlace from, std::span<const int32_t> src, KvPlace to, std::span<const int32_t> dst);  // page src[i] -> dst[i] on every card; waits
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+  [[nodiscard]] size_t disk_stage_pages(int c) const;  // prefix_disk.cpp: KV pages per copy of a disk checkpoint
   void snap_copy(int slot, SnapRec &r, bool save);
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   // One sequence slot's host state.
