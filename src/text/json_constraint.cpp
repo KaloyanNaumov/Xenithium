@@ -15,6 +15,7 @@ namespace {
 constexpr int kMaxDepth = 24;  // frames per configuration (nesting)
 constexpr int kMaxWs = 32;  // whitespace bytes per run
 constexpr int kMaxNumDigits = 24;  // digits per number part
+constexpr size_t kMaxNodes = 50000;  // compiled nodes per schema
 constexpr int kMaxLits = 64;  // literals per enum / const set, properties per object
 constexpr size_t kMaxConfigs = 32;
 constexpr size_t kMaxMasks = 2048;  // cached states per spec (~31 KB each at 248K tokens)
@@ -67,6 +68,7 @@ class Compiler {
   std::string err;
 
   int add(Node n) {
+    if (nodes_.size() >= kMaxNodes) return fail("the schema is too large (an object's properties count once per anyOf / oneOf alternative beside them)");
     nodes_.push_back(std::move(n));
     return static_cast<int>(nodes_.size()) - 1;
   }
@@ -98,7 +100,8 @@ class Compiler {
         if (a->arr.empty()) return fail(std::string(k) + " is empty");
         Node n;
         n.k = K::union_;
-        for (const auto &b : a->arr) n.branches.push_back(compile(b, depth + 1));
+        const bool object_rules = s.get("properties") || s.get("required") || s.get("additionalProperties");
+        for (const auto &b : a->arr) n.branches.push_back(object_rules ? compile(with_branch(s, k, b), depth + 1) : compile(b, depth + 1));
         return add(std::move(n));
       }
     if (const json::Value *a = s.get_array("allOf")) {
@@ -134,17 +137,45 @@ class Compiler {
     return 0;
   }
 
-  int compile_ref(const std::string &ref, int depth) {
-    if (const auto it = refs_.find(ref); it != refs_.end()) return it->second;
-    const json::Value *v = nullptr;
-    for (const char *pre : {"#/$defs/", "#/definitions/"}) {
-      const std::string p = pre;
-      if (ref.rfind(p, 0) == 0) {
-        const json::Value *defs = root_.get_object(p.substr(2, p.size() - 3));
-        v = defs ? defs->get(ref.substr(p.size())) : nullptr;
+  // An object schema with anyOf / oneOf beside its own properties, for one branch: both hold, so the branch's properties
+  // and required names join the schema's. A property both describe takes the branch's description (a variant's tag).
+  json::Value with_branch(const json::Value &s, const std::string &keyword, const json::Value &branch) {
+    const json::Value *b = &branch;
+    for (int hops = 0; b && b->is_object() && b->get_string("$ref"); ++hops) b = hops < kMaxDepth ? resolve(*b->get_string("$ref")) : nullptr;
+    json::Value out = s;
+    out.erase(keyword);
+    if (b && b->is_bool() && b->b) return out;
+    if (!b || !b->is_object()) return fail(keyword + " next to properties: a branch is not an object schema"), out;
+    for (const auto &[key, rule] : b->obj) {
+      json::Value *had = out.get(key);
+      if (key == "properties" && had && had->is_object() && rule.is_object()) {
+        for (const auto &[name, sub] : rule.obj) had->set(name, sub);
+      } else if (key == "required" && had && had->is_array() && rule.is_array()) {
+        for (const auto &x : rule.arr)
+          if (std::none_of(had->arr.begin(), had->arr.end(), [&](const json::Value &h) { return h.str == x.str; })) had->push(x);
+      } else if (key == "additionalProperties" && had && had->is_bool() && !had->b) {
+        // stays false
+      } else if (had && key != "title" && key != "description" && !(key == "additionalProperties" && rule.is_bool() && !rule.b) && json::dump(*had) != json::dump(rule)) {
+        return fail(keyword + " next to properties: a branch has another '" + key + "'"), out;
+      } else {
+        out.set(key, rule);
       }
     }
-    if (ref == "#") v = &root_;
+    return out;
+  }
+
+  // What a "$ref" names, or null.
+  const json::Value *resolve(const std::string &ref) const {
+    if (ref == "#") return &root_;
+    for (const std::string defs : {"$defs", "definitions"})
+      if (const std::string head = "#/" + defs + "/"; ref.rfind(head, 0) == 0)
+        if (const json::Value *d = root_.get_object(defs)) return d->get(ref.substr(head.size()));
+    return nullptr;
+  }
+
+  int compile_ref(const std::string &ref, int depth) {
+    if (const auto it = refs_.find(ref); it != refs_.end()) return it->second;
+    const json::Value *v = resolve(ref);
     if (!v) return fail("$ref '" + ref + "' does not resolve (only #, #/$defs/X and #/definitions/X)");
     // a placeholder first, so a recursive reference resolves to this node
     const int id = add(Node{});
@@ -247,8 +278,8 @@ struct Frame {
   uint16_t a = 0;  // obj: chosen property (O_KEY_DONE / O_VALUE), 0xffff = an additional key; arr: items; str: chars; num: digits; lit / key: position
   uint16_t b = 0;  // obj: next property index (ordered); str: 1 = a key string of the object below
   uint16_t pad = 0;
-  uint32_t pad2 = 0;  // no implicit padding: frames are compared and hashed as bytes
-  uint64_t m = 0;  // lit / key: candidate mask
+  uint32_t at = 0;  // a free key: its bytes so far (no implicit padding: frames are compared and hashed as bytes)
+  uint64_t m = 0;  // lit / key: candidate mask; a free key: the declared names it may still become
 };
 static_assert(sizeof(Frame) == 24, "Frame has no padding bytes");
 
@@ -385,6 +416,8 @@ struct Grammar {
       f.t = F_STR;
       f.node = 3;
       f.b = 1;
+      // never a declared name: its value would escape the name's own schema, and a required one would still be due
+      f.m = n.props.size() >= 64 ? ~0ull : (1ull << n.props.size()) - 1;
       add(out, k);
     }
   }
@@ -519,6 +552,9 @@ struct Grammar {
             if (b == '"') {
               if (bounded && f.a < n.min_len) return;
               if (f.b == 1) {  // a free key: the object below takes it
+                const Node &o = nodes[c.f[c.depth - 2].node];
+                for (size_t i = 0; i < o.props.size(); ++i)
+                  if (((f.m >> i) & 1) && o.props[i].name.size() == f.at) return;
                 --c.depth;
                 c.top().ph = O_KEY_DONE;
                 c.ws = 0;
@@ -532,6 +568,14 @@ struct Grammar {
             if (bounded && (b & 0xC0) != 0x80) {  // a new character
               if (n.max_len >= 0 && f.a >= n.max_len) return;
               f.a = static_cast<uint16_t>(std::min<int>(f.a + 1, 65535));
+            }
+            if (f.m) {  // a free key that is still the start of a declared name
+              const Node &o = nodes[c.f[c.depth - 2].node];
+              uint64_t keep = 0;
+              for (size_t i = 0; b != '\\' && i < o.props.size(); ++i)
+                if (((f.m >> i) & 1) && o.props[i].name.size() > f.at && static_cast<uint8_t>(o.props[i].name[f.at]) == b) keep |= 1ull << i;
+              f.m = keep;
+              f.at = keep ? f.at + 1 : 0;
             }
             if (b == '\\') f.ph = S_ESC;
             add(out, c);

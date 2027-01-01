@@ -2738,6 +2738,45 @@ void test_grammar_checker() {
          "grammar checker: one that cannot start says so (" + n.err + "; " + m.err + ")");
 }
 
+// An object's rules together: an additional property never takes a declared name, and anyOf / oneOf beside properties is
+// joined with them.
+void test_schema_objects(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  struct Case {
+    const char *schema;
+    std::vector<const char *> good, bad;
+  };
+  const std::vector<Case> cases = {
+      {R"({"type":"object","properties":{"id":{"type":"integer"},"b":{"type":"string"}},"required":["id","b"],"additionalProperties":true})",
+       {R"({"id":1,"b":"x"})", R"({"id":1,"b":"x","c":[1]})", R"({"i":0,"id":1,"b":"x"})", R"({"idx":0,"id":1,"b":"x"})"},
+       {R"({"id":"wrong","id":1,"b":"x"})", R"({"id":1,"b":2})", R"({"b":"x","id":1,"b":"x"})"}},
+      {R"({"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"],"anyOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"b":{"type":"integer"}},"required":["b"]}]})",
+       {R"({"kind":"k","a":1})", R"({"kind":"k","b":1})"},
+       {R"({"a":1})", R"({"kind":"k"})"}},
+      {R"({"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"],"oneOf":[{"$ref":"#/$defs/A"},{"properties":{"kind":{"const":"b"}}}],"$defs":{"A":{"type":"object","properties":{"kind":{"const":"a"},"n":{"type":"integer"}},"required":["n"]}}})",
+       {R"({"kind":"a","n":1})", R"({"kind":"b"})"},
+       {R"({"kind":"a"})", R"({"kind":"c"})"}},
+      {R"({"type":"object","anyOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"b":{"type":"integer"}},"required":["b"]}]})", {R"({"a":1})", R"({"b":1})"}, {"{}"}}};
+  for (const Case &c : cases) {
+    json::Value s;
+    json::parse(c.schema, s);
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    std::string wrong = spec ? "" : "compile: " + err;
+    const auto takes = [&](const char *doc) {
+      const auto w = text::walk_constraint(*spec, tok.encode(doc));
+      return w.first_rejected < 0 && w.complete;
+    };
+    for (const char *doc : c.good)
+      if (spec && !takes(doc)) wrong += std::string(" refused ") + doc;
+    for (const char *doc : c.bad)
+      if (spec && takes(doc)) wrong += std::string(" took ") + doc;
+    expect(wrong.empty(), std::string("structured output: ") + c.schema + (wrong.empty() ? "" : ":" + wrong));
+  }
+}
+
 // tool_grammar and constraint_in_prompt reach the chat request from /v1/responses and /v1/messages.
 void test_structured_fields_pass() {
   std::string err, param;
@@ -10259,6 +10298,7 @@ int main() {
   test_prefix_mark(dir);
   test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
+  test_schema_objects(dir);
   test_image_refusal_status();
   test_images(dir);
   test_media_lane(dir);

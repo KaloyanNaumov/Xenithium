@@ -9,7 +9,8 @@
 // Where the semantics differ from plain JSON
 // Schema: object properties appear in schema order (each optional one may be skipped, every
 // required one must appear), and additionalProperties defaults to false; an object schema without
-// a "properties" keyword accepts any object. Whitespace is allowed between tokens inside the value, at
+// a "properties" keyword accepts any object. An additional property never has a declared name. anyOf / oneOf
+// beside properties / required / additionalProperties apply to the same object: each branch is joined with them. Whitespace is allowed between tokens inside the value, at
 // most 32 bytes per run (a greedy model would otherwise emit whitespace until max_tokens), and not
 // before or after the root value. Not supported (400 at compile):
 // pattern, patternProperties, prefixItems, not, if/then/else, enum/const sets over 64 values,
