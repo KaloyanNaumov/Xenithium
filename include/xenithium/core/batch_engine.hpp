@@ -845,6 +845,7 @@ class BatchEngine final : public Engine {
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
   bool pc_free_balanced(int current);  // the same with StepModel::prefill_min_rows
   size_t pc_victim(const SlotCache &c) const;
+  size_t pc_spare(const SlotCache &c) const;
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
   // KV lending: parked sequences above the lend keep dropped (BatchConfig::lend_park_s / lend_pressure)
   void lend_park_timeout();
