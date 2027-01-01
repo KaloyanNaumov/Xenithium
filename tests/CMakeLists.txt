@@ -22,6 +22,7 @@ xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per c
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
+xenithium_test(pf-merge-host)  # qwen38: the plan of a prompt call for several sequences
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
 xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(graph-room-host)  # the graph cache room policy and the recording fallback (a failed recording drops all, retries once, then the pass runs without a graph), no card
@@ -99,7 +100,6 @@ xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request wh
 xenithium_test(decode-overlap-host TIMEOUT 60 LIBS xenithium_util)  # the decode overlap's queue rule (which queue a thread submits to, the drain of both), and that the drains and the decode scratch are where they must be (read from the sources)
 target_compile_definitions(xenithium-test-decode-overlap-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(prefill-plan-host LIBS xenithium_util)  # the prefill interleaving policy (--max-num-batched-tokens, --max-num-partial-prefills, --long-prefill-token-threshold): the budget arithmetic, a time budget under a call's fixed cost against the token budget, one-at-a-time against in-turn first tokens, the threshold, decode rows protected
-xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call (XEN_QWEN38_PF_MERGE): the lane planner, its budget sweep, its refusals, and a toy hybrid model run merged vs solo bit for bit
 xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's policy
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool; the two halves and uneven spans)
 xenithium_test(tp-blob LIBS xenithium_pack)  # a card's span of the expert columns: legality, scale rows, the int4 and FP8 per-card blobs tile the expert

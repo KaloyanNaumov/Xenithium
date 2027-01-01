@@ -1,193 +1,106 @@
-// qwen38 merged prefill call: the host-side planner (header only, no SYCL, host-testable).
+// Xenithium · qwen38: the plan of one prompt call that reads several sequences (no SYCL, host-testable).
 //
-// A prompt call of several sequences (core::StepModel::prefill_begin_many) runs on the model's rows-by-owner path
-// (prefill.cpp "a prefill call's rows by owner") with ONE LANE PER SEGMENT: a lane is a contiguous run of the call's rows
-// that goes through each mixer and each GDN / QSA call of its own, so the sequence state stays per slot (GDN S / window /
-// log by slot and parity, the QSA cache and the KV pages by slot, the PLE ring by slot), and the row-wise work (the HC
-// mixers' norms, the MoE: one pass over all lanes' rows, so the expert weights are read once per call instead of once per
-// prompt) is batched. The planner decides the rows, the lanes and the slice records; it never touches a device.
+// Model::prefill_begin over several PrefillSegs runs on the rows-by-owner path (prefill.cpp) as one lane that holds every
+// member's rows, one after the other. The row-wise work (the mixers, the projections, the MoE) runs once over the call,
+// so the experts are read once instead of once per prompt; the sequence state (GDN, QSA, the n-gram block's ring) runs per
+// member, on its own slot and position. Rows are never padded: a padding row would pass the GDN as a token.
 //
-// A segment's rows are not padded: a lane is exactly one segment (padding rows would run through the GDN scan as tokens).
-// Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+// Derived from the merged prefill call of nxtlvltech's b-line (see NOTICE). Copyright 2026 nxtlvltech, Apache-2.0.
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
-namespace xenithium::arch::qwen38::pfm {
+namespace xenithium::arch::qwen38::pf_merge {
 
-// Segment rows a merged lane may carry. The lower bound keeps every group of two or more at kPfOwnerMinRows (128) rows
-// or more in all (the rows-by-owner path's own minimum) and lanes where the sums' sends were measured; the upper bound
-// is what the extra lanes' split buffers (lanes past the four of a long call) are sized for.
-inline constexpr int kSegMin = 64;
-inline constexpr int kSegMax = 128;
-inline constexpr int kMaxLanes = 16;  // = Head::kRows / 4: the head holds one row per member
+inline constexpr int kSliceRows = 4;  // (= kernels::kDecodeRows: a slice record's rows)
+// A member's fewest rows: any two reach the rows-by-owner path's own minimum (kPfOwnerMinRows, 128).
+inline constexpr int kMinRows = 64;
+// A longer prompt pays its call's fixed cost by itself.
+inline constexpr int kMaxRows = 512;
+inline constexpr int kMaxMembers = 16;
+// The last position a member may reach: 512 blocks of 4 tokens, where every block is attended and the top-512 selection
+// (one launch per sequence over the call's shared buffers) does not run.
+inline constexpr int64_t kMaxEnd = 2048;
 
-// What the model knows of a slot when it is asked whether a prompt of n tokens may share a call.
-struct Check {
+// What the model knows of a slot when it is asked whether its next n tokens may share a call.
+struct Candidate {
   int n = 0;
-  int64_t pos = 0, cap = 0;       // the slot's position and the KV capacity
-  bool text_only = true;          // every id < vocab (an image's rows carry their own rope rows: merged calls take text only)
-  bool broken = false;            // a slot a failed call left
-  bool pending = false;           // a verify waits for its commit
-  bool pf_committed = false;      // the last call on the slot was a prefill call
-  int last_rows = 0;              // the rows the last step kept (the GDN replays them in the call's first slice)
-  int path = 0;                   // a tree step's kept branch (0 = a chain)
-  int gdn_rows = 4;               // kernels::kGdnRows: the most rows the many-row GDN replays
-  bool prompt_logprobs = false;   // never merged (the engine does not ask; a model-side guard)
+  int64_t pos = 0, capacity = 0;
+  bool text_only = true;      // no image rows in the call or in the block it continues
+  bool broken = false;        // a failed call left the slot
+  bool pending = false;       // a verify waits for its commit
+  bool pf_committed = false;  // the slot's last call was a prompt call
+  int last_rows = 0;          // the rows its last step kept (the GDN replays them)
+  int replay_rows = 4;        // the most rows the many-row GDN replays
+  bool tree_path = false;     // that step kept a branch of a draft tree
 };
 
-// Why a prompt may not share a call (empty = it may). The rule mirrors Model::prefill's own refusals plus the lane limits.
-inline std::string refuse(const Check &c) {
-  if (c.n < kSegMin || c.n > kSegMax) return "rows outside the lane bounds";
+// Why the slot's call may not be shared (empty = it may).
+[[nodiscard]] inline std::string refusal(const Candidate &c) {
+  if (c.n < kMinRows || c.n > kMaxRows) return "takes " + std::to_string(kMinRows) + ".." + std::to_string(kMaxRows) + " rows a sequence, not " + std::to_string(c.n);
   if (!c.text_only) return "image rows";
-  if (c.broken) return "broken slot";
+  if (c.broken) return "the slot's last prompt call was aborted";
   if (c.pending) return "a verify waits for its commit";
-  if (c.pos < 0 || c.pos + c.n > c.cap) return "past the KV capacity";
-  if (!c.pf_committed && c.last_rows > c.gdn_rows) return "a step kept more rows than the GDN replays";
-  if (!c.pf_committed && c.last_rows > 0 && c.path != 0) return "a tree step kept a branch";
-  if (c.prompt_logprobs) return "prompt logprobs";
+  if (c.pos + c.n > c.capacity) return "past the KV capacity";
+  if (c.pos + c.n > kMaxEnd) return "ends past " + std::to_string(kMaxEnd) + " tokens";
+  if (!c.pf_committed && c.last_rows > c.replay_rows) return "the slot's last step kept more rows than the GDN replays";
+  if (!c.pf_committed && c.last_rows > 0 && c.tree_path) return "the slot's last step kept a branch";
   return {};
 }
-inline bool mergeable(const Check &c) { return refuse(c).empty(); }
 
-struct SegIn {
+// One sequence of the call. The caller gives the slot's state; plan() places the rows.
+struct Member {
   int slot = 0;
-  int n = 0;
-  int64_t pos = 0;       // the slot's position (the segment's first row)
-  int last_rows = 0;     // pending rows the first slice replays (0 once a prefill call committed)
-  int64_t rope = 0;      // the slot's YaRN tier base (qsa.hpp), carried in every slice record
-  int gdn_par = 0;       // the slot's GDN parity
+  int rows = 0;
+  int64_t pos = 0;    // the slot's position: its first row's
+  int last_rows = 0;  // the rows its first slice replays
+  int64_t rope = 0;   // the records' kSegRope
+  int gdn_par = 0;    // the slot's GDN parity
+  int row0 = 0;       // plan(): its first row in the call
+  int slice0 = 0;     // plan(): its first slice record
+  [[nodiscard]] int last_row() const { return row0 + rows - 1; }  // the row that gives its first token
+  [[nodiscard]] int slices() const { return (rows + kSliceRows - 1) / kSliceRows; }
 };
 
-struct Lane {
-  int slot = 0;
-  int row0 = 0, m = 0;   // the call's rows [row0, row0 + m)
-  int64_t pos = 0;       // absolute position of the lane's first row
-  int gp0 = 0;           // the slot's GDN parity as the lane starts
-  int accept = 0;        // the first slice's accept count
-  int64_t rope = 0;
-  int w0 = 0;            // its first slice record in the call's lane records
-  int head_row() const { return row0 + m - 1; }  // the row the head reads for this member
-  int slices() const { return (m + 3) / 4; }
-};
+// The call's most rows for a prefill chunk: a member's last slice may be short, and the records of kMaxMembers such slices
+// still fit the chunk's.
+[[nodiscard]] constexpr int rows_cap(int chunk) { return chunk - kSliceRows * kMaxMembers; }
 
-struct Plan {
-  std::vector<Lane> lanes;
-  int rows = 0;          // the call's rows in all
-  int slices = 0;        // the lane records in all
-};
-
-// Plan one call. rows_cap: the most rows in a call (min(prefill_chunk, kMaxLanes * kSegMax)). Slots must differ.
-// Returns false (and says why in *err) when the group may not share a call.
-inline bool plan(const std::vector<SegIn> &in, int rows_cap, Plan &out, std::string *err = nullptr) {
-  auto fail = [&](const std::string &why) {
-    if (err) *err = why;
-    return false;
-  };
-  out = Plan{};
-  if (in.size() < 2) return fail("a merged call has at least two sequences");
-  if (in.size() > static_cast<size_t>(kMaxLanes)) return fail("more sequences than lanes");
-  int row = 0, w = 0;
-  for (size_t i = 0; i < in.size(); ++i) {
+// Places the members one after the other; returns why they may not share a call of `cap` rows (empty = placed).
+[[nodiscard]] inline std::string plan(std::span<Member> members, int cap) {
+  if (members.size() < 2 || members.size() > static_cast<size_t>(kMaxMembers))
+    return "a shared call takes 2.." + std::to_string(kMaxMembers) + " sequences, not " + std::to_string(members.size());
+  int row = 0, slice = 0;
+  for (size_t i = 0; i < members.size(); ++i) {
+    Member &m = members[i];
     for (size_t j = 0; j < i; ++j)
-      if (in[j].slot == in[i].slot) return fail("a slot once per call");
-    if (in[i].n < kSegMin || in[i].n > kSegMax) return fail("segment rows outside the lane bounds");
-    Lane l;
-    l.slot = in[i].slot;
-    l.row0 = row;
-    l.m = in[i].n;
-    l.pos = in[i].pos;
-    l.gp0 = in[i].gdn_par;
-    l.accept = in[i].last_rows;
-    l.rope = in[i].rope;
-    l.w0 = w;
-    out.lanes.push_back(l);
-    row += l.m;
-    w += l.slices();
+      if (members[j].slot == m.slot) return "slot " + std::to_string(m.slot) + " twice in one call";
+    m.row0 = row;
+    m.slice0 = slice;
+    row += m.rows;
+    slice += m.slices();
   }
-  if (row > rows_cap) return fail("more rows than the call holds");
-  out.rows = row;
-  out.slices = w;
-  return true;
+  if (row > cap) return std::to_string(row) + " rows, more than the " + std::to_string(cap) + " of a shared call";
+  return {};
 }
 
-// One 4-row slice's record (the kernels' kSegPos / kSegRope / kSegAccept / kSegParity / kSegSlot words, rows.hpp).
-struct SliceRec {
+// A 4-row slice's record (the kernels' kSegPos / kSegRope / kSegAccept / kSegParity / kSegSlot words, rows.hpp).
+struct SliceRecord {
   int64_t pos = 0, rope = 0;
   int accept = 0, parity = 0, slot = 0;
 };
 
-// The lanes' slice records in lane order: a lane's slice s starts at pos + 4 s; its first slice replays the slot's own
-// pending rows (accept), the later ones the 4 rows of the slice before; the parity is the slot's own (one commit).
-inline std::vector<SliceRec> lane_records(const Plan &p) {
-  std::vector<SliceRec> r;
-  for (const Lane &l : p.lanes)
-    for (int s = 0; s < l.slices(); ++s) r.push_back({l.pos + 4 * s, l.rope, s > 0 ? 4 : l.accept, l.gp0, l.slot});
-  return r;
-}
-
-// The host-side PLE rows' context: each member's rows start at its own row0 and read its own slot's n-gram context.
-// (The plan only names them; the model advances each slot's context, in lane order.)
-
-// A merged call's bookkeeping per slot once it ran: one commit, so the parity flips once.
-struct Done {
-  int slot = 0;
-  int64_t pos = 0;
-  int gdn_par = 0;
-};
-inline std::vector<Done> after(const Plan &p) {
-  std::vector<Done> d;
-  for (const Lane &l : p.lanes) d.push_back({l.slot, l.pos + l.m, l.gp0 ^ 1});
-  return d;
-}
-
-// PF_FUSED: members (one per prompt) grouped into at most kMaxGroups contiguous groups. A group is ONE comm lane
-// (one sum / share / wait per module, one out GEMM), its members run their state kernels one after the other on the
-// group's rows. The group's rows are the members' rows in order.
-inline constexpr int kMaxGroups = 4;  // = the lane buffers of full size (model.cpp: lanes >= kPfLanesMax carry kSegMax rows only)
-struct Group {
-  int mem0 = 0, mem1 = 0;  // members [mem0, mem1)
-  int row0 = 0, m = 0;     // the call's rows [row0, row0 + m)
-  int w0 = 0;              // the first member's first slice record
-};
-// Every member's last position in compressed blocks must stay within the select-free range: the QSA score / select pair
-// is tied to one segment, so a fused group may not need it (kQsaTopBlocks = 512 blocks of kQsaCompress = 4 tokens).
-inline bool fusable(const Plan &p, int top_blocks = 512, int compress = 4) {
-  if (p.lanes.size() < 2) return false;
-  for (const Lane &l : p.lanes)
-    if ((l.pos + l.m) / compress > top_blocks) return false;
-  return true;
-}
-// Contiguous member ranges with balanced rows: group g ends at the first member boundary whose running row count reaches
-// rows * (g + 1) / groups, and every group keeps at least one member. groups is clamped to [1, min(members, kMaxGroups)].
-inline std::vector<Group> fuse(const Plan &p, int groups) {
-  const int n = static_cast<int>(p.lanes.size());
-  groups = std::max(1, std::min({groups, n, kMaxGroups}));
-  std::vector<Group> out;
-  int i = 0;
-  for (int g = 0; g < groups; ++g) {
-    Group G;
-    G.mem0 = i;
-    G.row0 = i < n ? p.lanes[static_cast<size_t>(i)].row0 : p.rows;
-    G.w0 = i < n ? p.lanes[static_cast<size_t>(i)].w0 : p.slices;
-    const int left = groups - g - 1;  // groups after this one: leave each a member
-    const int64_t target = static_cast<int64_t>(p.rows) * (g + 1) / groups;
-    int row = G.row0;
-    do {
-      row += p.lanes[static_cast<size_t>(i)].m;
-      ++i;
-    } while (i < n - left && row < target);
-    if (g == groups - 1) {
-      while (i < n) row += p.lanes[static_cast<size_t>(i++)].m;
-    }
-    G.mem1 = i;
-    G.m = row - G.row0;
-    out.push_back(G);
-  }
+// The call's records in row order. A member's first slice replays its slot's own pending rows, a later one the slice
+// before it; the parity stays the slot's (the call commits once).
+[[nodiscard]] inline std::vector<SliceRecord> records(std::span<const Member> members) {
+  std::vector<SliceRecord> out;
+  for (const Member &m : members)
+    for (int s = 0; s < m.slices(); ++s)
+      out.push_back({.pos = m.pos + kSliceRows * s, .rope = m.rope, .accept = s > 0 ? kSliceRows : m.last_rows, .parity = m.gdn_par, .slot = m.slot});
   return out;
 }
 
-}  // namespace xenithium::arch::qwen38::pfm
+}  // namespace xenithium::arch::qwen38::pf_merge

@@ -382,19 +382,20 @@ struct QsaRowsScratch {
   // rows in order (one launch after the projections); null = nothing launched.
   float *v_sum = nullptr;
 };
-// PF_FUSED: one member of a fused group: its rows [rel, rel + m) of the call, its first slice record (words, word_stride
-// as qsa_rows') and its first position. A group's members are contiguous, in the cache, and each ends within kQsaTopBlocks
-// blocks (no score / select launch, which are tied to one segment).
+// One sequence of a call that carries several: its rows [row0, row0 + rows) of the call, its first slice record (at
+// qsa_rows' word_stride) and its first position.
 struct QsaMember {
-  int rel = 0, m = 0;
+  int row0 = 0, rows = 0;
   const int32_t *words = nullptr;
   int64_t pos0 = 0;
 };
-// With `mem` non-empty the call's m rows are the members' rows: the projections, the pair combine and the o stage run once over
-// all m rows, the rest per member (pos0 / words / bound are then ignored). The same bits as a call per member.
+// members: empty = the rows are one sequence's. Else the members' rows, in order, make up the call's m: the projections,
+// the pair's combine and the o stage run once over all of them, the cache writes and the attention per member, on its own
+// records and position (words, pos0 name the first member). A row's bits are its own call's. Each member ends within the
+// kQsaTopBlocks blocks that need no selection.
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const qsa_bf16 *x, const QsaWeights &w, const QsaCache &c, const qsa_bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
-                   int wire_parity, qsa_bf16 *out, std::optional<int64_t> bound = std::nullopt, std::span<const QsaMember> mem = {});
+                   int wire_parity, qsa_bf16 *out, std::optional<int64_t> bound = std::nullopt, std::span<const QsaMember> members = {});
 
 // Prefill-only experimental native XMX score: 8 queries x 16 keys,
 // with BF16 operands, FP32 accumulation and no post-scale. The caller

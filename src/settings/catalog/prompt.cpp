@@ -14,7 +14,7 @@ constexpr Choice kMaxNumPartialPrefillsChoices[] = {{"1", "one prompt at a time"
 constexpr Choice kLongPrefillThresholdChoices[] = {{"0", "off"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kPrefillPartMsChoices[] = {{"-1", "arch default"}, {"0", "whole calls"}, {"6"}, {"12"}, {"25"}, {"90"}};
 constexpr Choice kMaxDecodeGapMsChoices[] = {{"-1", "arch default"}, {"0", "off (the token budget)"}, {"40"}, {"50"}, {"100"}, {"200"}};
-constexpr Choice kPrefillMergeChoices[] = {{"1", "off (a call per prompt)"}, {"4"}, {"8"}, {"16"}};
+constexpr Choice kPrefillMergeChoices[] = {{"0", "the model's default"}, {"1", "off (a call per prompt)"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"64"}, {"128"}};
 constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
 constexpr std::string_view kPrefillFetchWords[] = {"auto"};
@@ -136,11 +136,12 @@ constexpr Setting kEntries[] = {
          "of the running streams.<br>Takes (lower): - prompt reading speed and time to first token.<br>Note: replaces `--max-num-batched-tokens` and "
          "`--prefill-stall-ms` while above 0; `--long-prefill-token-threshold` and `--max-num-partial-prefills` still apply. Output: identical."},
     {.key = "XEN_PREFILL_MERGE", .flag = "--prefill-merge", .label = "Prompts per prefill call", .group = Group::prompt, .kind = Kind::integer,
-     .bounds = {.lo = 1, .hi = 16, .choices = kPrefillMergeChoices}, .bind = bind<&serve::Options::prefill_merge>(), .unit = "prompts",
-     .value_hint = "1..16", .needs = {Capability::arch_listed},
-     .brief = "qwen35, and qwen38 on four cards with `XEN_QWEN38_PF_MERGE` on: short prompts that are waiting together are read in one call instead of one call each. Most of a short call's time does not "
-         "depend on its length, so a burst of new requests gets its first tokens sooner.\n"
+     .bounds = {.lo = 0, .hi = 16, .choices = kPrefillMergeChoices}, .bind = bind<&serve::Options::prefill_merge>(), .unit = "prompts",
+     .value_hint = "0..16", .needs = {Capability::arch_listed},
+     .brief = "qwen35, qwen38: short prompts that are waiting together are read in one call instead of one call each. Most of a short call's time does "
+         "not depend on its length, so a burst of new requests gets its first tokens sooner.\n"
          "\n"
+         "`0`  the model's default: qwen35 16, qwen38 1\n"
          "`1`  a call per prompt\n"
          "`4`  up to 4 prompts per call\n"
          "`8`  up to 8\n"
@@ -149,39 +150,8 @@ constexpr Setting kEntries[] = {
          "Gives: + tokens per second in all and + mean time to first token when many short requests arrive at once.\n"
          "Takes: - time to first token of the earliest prompts of a small burst: the prompts of a shared call get their first token together.\n"
          "Output: identical. Each prompt's rows are computed as in its own call.\n"
-         "Note: qwen35: only prompts of 33 to 511 tokens share a call, up to 1,023 rows in all. qwen38: only prompts of 64 to 128 tokens, up to 2,048 rows "
-         "in all (and the prompt chunk); on one or two cards, or without `XEN_QWEN38_PF_MERGE`, the value does nothing."},
-    {.key = "XEN_QWEN38_PF_MERGE", .label = "qwen38 merged prefill call", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
-     .brief = "qwen38 on four cards: lets `--prefill-merge` take effect. Several waiting prompts of 64 to 128 tokens run as one prefill call, one lane "
-         "each: every prompt keeps its own sequence state (GDN, attention cache, PLE context), and the expert weights are read once for all the lanes' "
-         "rows instead of once per prompt.\n"
-         "\n"
-         "`0`  off: a call per prompt\n"
-         "`1`  on\n"
-         "\n"
-         "Gives: + first tokens sooner when many short requests arrive together.\n"
-         "Takes: - VRAM for the extra lanes' buffers; a prompt of a shared call gets its first token with the others.\n"
-         "Output: identical. Each prompt's rows are computed as in its own call.\n"
-         "Note: text only; with the DFlash drafter or none (not the MTP layer); no prompt logprobs; four cards (TP4) with expert TP, otherwise ignored."},
-    {.key = "XEN_QWEN38_PF_FUSED", .label = "qwen38 merged call in group lanes", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
-     .brief = "qwen38 on four cards with `XEN_QWEN38_PF_MERGE` on: the prompts of a merged call share a few group lanes instead of one lane each, so "
-         "a module's sum, share and wait run once per group instead of once per prompt (prompts whose positions pass 2,048 tokens stay unfused).\n"
-         "\n"
-         "`0`  off\n"
-         "`1`  on\n"
-         "\n"
-         "Gives: + prompt reading speed of a merged call.\n"
-         "Output: identical."},
-    {.key = "XEN_QWEN38_PF_FUSED_LANES", .label = "qwen38 merged call group lanes", .group = Group::prompt, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 4, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
-     .brief = "qwen38 with `XEN_QWEN38_PF_FUSED` on: how many group lanes a merged call uses.\n"
-         "\n"
-         "`0`  one lane (the default)\n"
-         "`2` / `3` / `4`  that many; measured slower than one lane on the b-line probe\n"
-         "\n"
-         "Output: identical."},
+         "Note: qwen35: only prompts of 33 to 511 tokens share a call, up to 1,023 rows in all. qwen38: only text prompts of 64 to 512 tokens that end "
+         "within the first 2,048 of their conversation, on two or four cards, without `XEN_MTP`."},
     {.key = "XEN_PREFILL_COLD_STAGE", .flag = "--prefill-cold-stage", .label = "Cold-expert staging", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefillColdStageChoices}, .bind = bind<&serve::Options::prefill_cold_stage>(), .unit = "blobs", .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true,

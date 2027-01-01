@@ -74,16 +74,20 @@ void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int
 }
 
 void StepModelAdapter::prefill_begin_many(const std::vector<PrefillSeg> &segs) {
-  std::vector<Model::PrefillSeg> s(segs.size());
-  for (size_t i = 0; i < segs.size(); ++i) s[i] = Model::PrefillSeg{segs[i].slot, segs[i].tokens, segs[i].n, segs[i].next};
-  m_.prefill_begin(s.data(), static_cast<int>(s.size()));
-  last_ = segs.size() == 1 ? (segs[0].n - 1) % kernels::kDecodeRows : 0;
+  std::vector<Model::PrefillSeg> in;
+  shared_.clear();
+  for (const PrefillSeg &s : segs) {
+    in.push_back({.slot = s.slot, .tokens = {s.tokens, static_cast<size_t>(s.n)}});
+    shared_.push_back(s.slot);
+  }
+  m_.prefill_begin(in);
 }
 
 void StepModelAdapter::prefill_result(int slot) {
+  const auto at = std::ranges::find(shared_, slot);
+  if (at == shared_.end()) throw std::logic_error("qwen38: slot " + std::to_string(slot) + " was not in the last shared prefill call");
   m_.use_slot(slot);
-  // a merged call's head holds one row per member (member i = row i); a call of one sequence keeps its 4-row slice's row
-  if (m_.prefill_members() > 1) last_ = m_.prefill_member_row(slot);
+  last_ = static_cast<int>(at - shared_.begin());
 }
 
 bool StepModelAdapter::prefill_inputs_begin(int slot, const int32_t *tokens, int n) {

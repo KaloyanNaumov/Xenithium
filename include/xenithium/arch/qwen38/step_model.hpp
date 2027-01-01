@@ -53,11 +53,12 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_part_wait() override { m_.prefill_part_wait(); }
   void decode_stream_begin() override { m_.decode_stream_begin(); }
   void decode_stream_end() override { m_.decode_stream_end(); }
-  // one call for several slots (Model::prefill_begin(PrefillSeg *, count); off unless XEN_QWEN38_PF_MERGE=1)
+  // one call for several slots (Model::prefill_begin over PrefillSegs)
   int prefill_merge_max() const override { return m_.prefill_merge_max(); }
   int prefill_merge_rows() const override { return m_.prefill_merge_rows(); }
-  int prefill_merge_pad() const override { return 1; }  // a lane is exactly one segment: no padding rows
-  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override { return m_.prefill_mergeable(slot, tokens, n); }
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override {
+    return tokens && n > 0 && m_.prefill_mergeable(slot, {tokens, static_cast<size_t>(n)});
+  }
   void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
   void prefill_result(int slot) override;
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
@@ -288,6 +289,7 @@ class StepModelAdapter final : public core::StepModel {
  private:
   Model &m_;
   int last_ = 0;  // row of the last prefilled token in the prefill's last slice
+  std::vector<int> shared_;  // the last shared call's slots, by their row of the head
   bool dev_lp_ = true;
   bool rows_lp_ = true;
   bool kv_only_ = true;

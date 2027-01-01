@@ -140,11 +140,7 @@ bool Model::pf_uses_slot(int slot) const {
   if (!pf_run_) return false;
   const PfRun &R = *pf_run_;
   if (R.slot == slot) return true;
-  for (const PfRun::Lane &ln : R.lanes)
-    if (ln.slot == slot) return true;
-  for (const PfRun::Lane &ln : R.members)
-    if (ln.slot == slot) return true;
-  return false;
+  return std::ranges::any_of(R.members, [slot](const pf_merge::Member &mb) { return mb.slot == slot; });
 }
 
 bool Model::prefill_advance_async(int layers) {
@@ -189,7 +185,7 @@ void Model::prefill_abort() {
     }
   }
   seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
-  for (const PfRun::Lane &ln : pf_run_->merged ? pf_run_->members : pf_run_->lanes) seqs_[static_cast<size_t>(ln.slot)].broken = true;  // (a merged call: every member)
+  for (const pf_merge::Member &mb : pf_run_->members) seqs_[static_cast<size_t>(mb.slot)].broken = true;
   pf_run_.reset();
 }
 
@@ -312,9 +308,10 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
   pf_trace_->widths.push_back(width);
 }
 
-void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after, const pfm::Plan *mg) {
-  if (!mg) pf_members_.clear();  // a call of one sequence: the head's row is the call's own last row (prefill_member_row is for merged calls)
-  if (!mg) kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter); a merged call's were taken per member
+void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after,
+                     std::span<const pf_merge::Member> members) {
+  if (members.empty()) kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter)
+  for (const pf_merge::Member &mb : members) kv_need(mb.slot, mb.pos + mb.rows);
   g_pf_mode.store(util::dbg::pf_profile_acquire(), std::memory_order_relaxed);  // the profile mode of this call (debug.set pf_profile: between calls only)
   pf_run_ = std::make_unique<PfRun>();
   PfRun &R = *pf_run_;
@@ -324,48 +321,15 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   R.slices = (m + 3) / 4;
   R.next_after = next_after;
   R.on_rows = on_rows;
+  R.members.assign(members.begin(), members.end());
   // The chunk runs on the current slot: its state pointers are chosen here on the host (a prefill is
   // never recorded), and the slice records name the slot for the kernels that read it on the device.
   R.slot = slot_;
   Seq &sq = seqs_[static_cast<size_t>(R.slot)];
   R.pos0 = sq.pos;
   R.gp0 = sq.gdn_par;  // the slot's GDN parity: its previous step wrote window / log [gp0 ^ 1]
-  // M-RoPE: the rows' deltas (records below) and composed rows. A merged call holds short text prompts (its rows rope at
-  // each member's own positions; XEN_Q38_MROPE is off by default, set_vision).
-  R.mr_rows = pf_mrope_rows(R, sq);
-  if (mg) {  // one lane per sequence (pf_merge.hpp); the call's own names are the first member's
-    R.merged = true;
-    R.plan = *mg;
-    R.slices = 0;
-    for (const pfm::Lane &pl : mg->lanes) {
-      PfRun::Lane ln;
-      ln.r0 = pl.row0;
-      ln.m = pl.m;
-      ln.slot = pl.slot;
-      ln.pos = pl.pos;
-      ln.w0 = pl.w0;
-      ln.gp0 = pl.gp0;
-      R.members.push_back(ln);
-    }
-    // PF_FUSED: the members share a few group lanes (one sum / share / wait per module per group instead of per prompt)
-    if (pf_fused_ && opt_.gdn_scan && nc_ == kMaxCards && pfm::fusable(*mg)) {
-      // W3 probe (x6..x11 calls of 636..1208 rows): one group lane 0.320-0.333 ms/row, two lanes 0.344-0.349, so one by default
-      // (XEN_QWEN38_PF_FUSED_LANES=2..4 to override); unfused merged calls 0.52-0.85 ms/row, a lone call 0.54-0.56
-      const int ng = pf_fused_lanes_ > 0 ? pf_fused_lanes_ : 1;
-      R.groups = pfm::fuse(*mg, ng);
-      R.fused = true;
-      for (const pfm::Group &g : R.groups) {
-        PfRun::Lane ln = R.members[static_cast<size_t>(g.mem0)];  // the group's first member names the lane's slot, position, parity
-        ln.r0 = g.row0;
-        ln.m = g.m;
-        ln.w0 = g.w0;
-        R.lanes.push_back(ln);
-      }
-    } else {
-      R.lanes = R.members;
-    }
-    R.moe_lanes = static_cast<int>(R.lanes.size());  // at most 2048 rows: one MoE call over every lane
-  } else if (const int lanes = pf_lane_count(m); lanes > 0) {  // the rows by owner, in lanes
+  R.mr_rows = members.empty() && pf_mrope_rows(R, sq);  // M-RoPE: the rows' deltas (records below) and composed rows
+  if (const int lanes = members.empty() ? pf_lane_count(m) : 1; lanes > 0) {  // the rows by owner, in lanes
     // A lane ends where a call may end and keep every bit: at a position that is a multiple of kPfLaneAlign, at least
     // kPfOwnerMinRows rows from the lane's start and from the call's end (a live resume's call starts at any position,
     // so the cuts are placed by position, not by row).
@@ -381,8 +345,6 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       PfRun::Lane ln;
       ln.r0 = cuts[j];
       ln.m = cuts[j + 1] - cuts[j];
-      ln.slot = R.slot;
-      ln.pos = R.pos0 + ln.r0;
       ln.w0 = w0;
       ln.gp0 = R.gp0 ^ static_cast<int>(j & 1);
       w0 += (ln.m + 3) / 4;
@@ -404,7 +366,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   // while the cards compute the layers before it. A calibration layer that is not the PLE layer skips them (an NVMe
   // gather per sample).
   R.ple_rows_due = !pf_skip_ple_;
-  if (R.ple_rows_due && ple_tab_ && opt_.ple_read_ahead && !mg) {  // this call's own rows, read while the layers before the block run
+  if (R.ple_rows_due && ple_tab_ && opt_.ple_read_ahead && members.empty()) {  // this call's own rows, read while the layers before the block run
     kernels::PleContext ctx = sq.ple_ctx;  // a copy: pf_ple_rows advances the slot's own
     const std::vector<int64_t> ids = ple_row_ids(tokens, m, ctx);
     if (!ple_tab_->ahead_queued(ids.data(), m)) ple_tab_->read_ahead(ids.data(), m, true);
@@ -424,18 +386,16 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   // above stay as they are for the drafter's pass): a later lane starts as a next call would, with nothing pending to
   // replay and the GDN parity the lanes before it flipped.
   const size_t lane_words_at = pf_words_.size();
-  if (mg) {
-    for (const pfm::SliceRec &sr : pfm::lane_records(*mg)) {
-      pf_words_.resize(pf_words_.size() + k::kSegRec, 0);
-      int32_t *w = pf_words_.data() + pf_words_.size() - k::kSegRec;
-      w[k::kSegPos] = static_cast<int32_t>(sr.pos);
-      w[k::kSegRope] = static_cast<int32_t>(sr.rope);
-      w[k::kSegAccept] = sr.accept;
-      w[k::kSegParity] = sr.parity;
-      w[k::kSegSlot] = sr.slot;
-    }
-  } else
-  for (const PfRun::Lane &ln : R.lanes)
+  for (const pf_merge::SliceRecord &r : pf_merge::records(members)) {
+    pf_words_.resize(pf_words_.size() + k::kSegRec, 0);
+    int32_t *w = pf_words_.data() + pf_words_.size() - k::kSegRec;
+    w[k::kSegPos] = static_cast<int32_t>(r.pos);
+    w[k::kSegRope] = static_cast<int32_t>(r.rope);
+    w[k::kSegAccept] = r.accept;
+    w[k::kSegParity] = r.parity;
+    w[k::kSegSlot] = r.slot;
+  }
+  for (const PfRun::Lane &ln : members.empty() ? std::span<const PfRun::Lane>(R.lanes) : std::span<const PfRun::Lane>())
     for (int s = 0; s < (ln.m + 3) / 4; ++s) {
       pf_words_.resize(pf_words_.size() + k::kSegRec, 0);
       int32_t *w = pf_words_.data() + pf_words_.size() - k::kSegRec;
@@ -461,7 +421,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Card &K = *cards_[static_cast<size_t>(c)];
-    if (lane_words_at) q.memcpy(K.pf.words, pf_words_.data(), lane_words_at * 4);
+    q.memcpy(K.pf.words, pf_words_.data(), lane_words_at * 4);
     if (pf_words_.size() > lane_words_at) q.memcpy(K.pf.lane_words, pf_words_.data() + lane_words_at, (pf_words_.size() - lane_words_at) * 4);
     q.memcpy(K.pf.ids, dev_ids, static_cast<size_t>(m) * 4);
     if (R.mr_rows) {  // the call's composed rope rows: from kMrLead - lead (the rows before pos0 that open its first block)
@@ -636,16 +596,11 @@ void Model::pf_ple_rows() {
   if (!R.ple_rows_due) return;
   R.ple_rows_due = false;
   const int m = R.m;
-  Seq &sq = seqs_[static_cast<size_t>(R.slot)];
   std::vector<int64_t> ids;
-  if (R.merged) {  // each member's rows read and advance its own slot's n-gram context
-    ids.reserve(static_cast<size_t>(m) * ple_tab_->heads());
-    for (const pfm::Lane &pl : R.plan.lanes) {
-      const std::vector<int64_t> part = ple_row_ids(R.tokens.data() + pl.row0, pl.m, seqs_[static_cast<size_t>(pl.slot)].ple_ctx);
-      ids.insert(ids.end(), part.begin(), part.end());
-    }
-  } else {
-    ids = ple_row_ids(R.tokens.data(), m, sq.ple_ctx);
+  if (R.members.empty()) ids = ple_row_ids(R.tokens.data(), m, seqs_[static_cast<size_t>(R.slot)].ple_ctx);
+  for (const pf_merge::Member &mb : R.members) {  // each member's rows in its own slot's context
+    const std::vector<int64_t> own = ple_row_ids(R.tokens.data() + mb.row0, mb.rows, seqs_[static_cast<size_t>(mb.slot)].ple_ctx);
+    ids.insert(ids.end(), own.begin(), own.end());
   }
   std::vector<uint8_t> codes(ids.size() * ple_tab_->row_bytes());
   // the rows the previous call's hint read ahead (prefill_ahead), when they are this call's; else read now
@@ -687,7 +642,8 @@ std::vector<int64_t> Model::ple_row_ids(const int32_t *tokens, int n, kernels::P
 int Model::pf_lane_count(int m) const {
   // the diagnostics that read a card's whole chunk state mid-call keep every row on every card
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
-  if (!pf_owner_cards() || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
+  const bool by_owner = nc_ == kMaxCards || (nc_ == 2 && opt_.prefill_owner_rows_tp2);  // (two cards may hold the buffers for shared calls alone)
+  if (!by_owner || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
   const int lanes = m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
   return nc_ == 2 ? std::min(lanes, kPfOwnerLanesTp2) : lanes;
 }
@@ -696,7 +652,8 @@ bool Model::pf_owner_cards() const {
   // Four cards always. Two cards run the same path with the same bits behind ModelOptions::prefill_owner_rows_tp2: each
   // card mixes, routes and quantises only its own half of the rows (a TP2 card otherwise repeats every mixer row of its
   // peer), the shares replace the split sums' back copies byte for byte, and a lane's sum and shares run on the copy
-  // engine while the next lane computes.
+  // engine while the next lane computes. ModelOptions::prefill_merge holds the buffers on two cards for the calls of several
+  // sequences; a call of one keeps every row on both (pf_lane_count).
   return prefill_owner_rows(opt_, nc_);
 }
 
@@ -915,10 +872,9 @@ std::array<Model::PfShared, 4> Model::pf_moe_route_sets() {
 
 void Model::pf_lane_attention(int lane, int layer) {
   PfRun &R = *pf_run_;
-  if (R.fused) return pf_group_attention(lane, layer);
   PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane)];
   const int H = cfg_.hidden;
-  const size_t at = static_cast<size_t>(ln.r0) * H, slot = static_cast<size_t>(ln.slot);  // (the lane's own slot and position)
+  const size_t at = static_cast<size_t>(ln.r0) * H, slot = static_cast<size_t>(R.slot);
   pf_lane_wait(lane, cfg_.full_attention[layer] ? PfReader::qsa : PfReader::gdn);
   if (dflash_ && df_feat_at_[static_cast<size_t>(layer)] >= 0)  // each card's columns of every row's feature
     for (int c = 0; c < nc_; ++c) {
@@ -933,7 +889,7 @@ void Model::pf_lane_attention(int lane, int layer) {
   // (sel, sel_n), instead of every card selecting every row (the same bits: a row's top-512 depends only on its own
   // scores). Only where a select runs: the lane's last row past 512 complete blocks. (The lanes are the rows-by-owner
   // path: four cards, or two with ModelOptions::prefill_owner_rows_tp2.)
-  const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (ln.pos + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
+  const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
   const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
   uint64_t *sel_span[kMaxCards] = {};  // the selection wait's stamp words
   if (sel_owner && pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord) {
@@ -957,7 +913,7 @@ void Model::pf_lane_attention(int lane, int layer) {
     const int32_t *words = K.pf.lane_words + static_cast<size_t>(ln.w0) * k::kSegRec;  // the lane's first slice record
     qscs[c].call_part = part;
     k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
-                ln.pos, K.qsc, qscs[c], wire_of(pws[c]), pf_pair_parity_, K.pf.ya + at);
+                R.pos0 + ln.r0, K.qsc, qscs[c], wire_of(pws[c]), pf_pair_parity_, K.pf.ya + at);
   };
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -977,7 +933,7 @@ void Model::pf_lane_attention(int lane, int layer) {
       rs.log_y = g.y[ln.gp0 ^ 1] + slot * g.slot_y;
       rs.log_ab = g.ab[ln.gp0 ^ 1] + slot * g.slot_ab;
       rs.accept = words + k::kSegAccept;
-      rs.pos = opt_.gdn_scan ? static_cast<int>(ln.pos) : -1;
+      rs.pos = opt_.gdn_scan ? static_cast<int>(R.pos0 + ln.r0) : -1;
       k::GdnRowsScratch sc = K.pf.gdn;
       sc.partial += at;  // the lane's own rows of the partial: its sum runs after the other lanes' modules
       sc.trace = stage_trace(fab_, c, R.gdn_trace);
@@ -1052,9 +1008,9 @@ void Model::pf_lanes_moe(int lane0, int count, int layer) {
     ln.pend_kind = 2;
     m += ln.m;
   }
-  k::PairSplitSend send[kMaxCards][kPfLaneBufs];
-  k::PairSplit fp32_split[kMaxCards][kPfLaneBufs];
-  k::MoeSplitPart parts[kMaxCards][kPfLaneBufs];
+  k::PairSplitSend send[kMaxCards][kPfLanesMax];
+  k::PairSplit fp32_split[kMaxCards][kPfLanesMax];
+  k::MoeSplitPart parts[kMaxCards][kPfLanesMax];
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     k::MoeWeights w = ms_.w[c][layer];
@@ -1096,28 +1052,7 @@ static_assert(k::kPleRing >= k::kPleDil * (k::kPleTaps - 1) && k::kPleRing * kMa
 
 void Model::pf_owner_ple(int layer) {
   PfRun &R = *pf_run_;
-  if (R.merged) {  // a merged call keeps the every-card PLE block below (one member per slot's ring and position)
-    // Every member's rows on every card, each on its own slot's ring and position (the conv reads the rows BEFORE a
-    // row: never a neighbour member's), so every card needs every row's streams first: before the first layer the
-    // embeddings (every card has them), later the owners share the chunk's state.
-    if (layer > 0) pf_owner_state();
-    pf_ple_rows();
-    const size_t Wr = static_cast<size_t>(hs_.shape.width());
-    for (int c = 0; c < nc_; ++c) {
-      auto &q = fab_.compute(c);
-      Card &K = *cards_[static_cast<size_t>(c)];
-      k::HcState &st = R.cs[static_cast<size_t>(c)];
-      if (layer > 0) k::hc_combine(q, hs_.shape, R.m, st, K.pf.ym);
-      for (const PfRun::Lane &ln : R.members) {  // (every member: a fused group's lane spans several)
-        k::PleState pl = K.ple_st;
-        pl.ring += static_cast<size_t>(ln.slot) * pl.slot_elems;
-        k::ple_rows(q, ps_.shape, ln.m, ln.pos, reinterpret_cast<const bf16 *>(pf_ple_) + static_cast<size_t>(ln.r0) * ps_.shape.emb, ps_.w[c], pl, K.pf.ple,
-                    st.residual() + static_cast<size_t>(ln.r0) * Wr);
-      }
-    }
-    pf_mark(1);
-    return;
-  }
+  if (!R.members.empty()) return pf_members_ple(layer);
   // Each row on its owner, as the mixers: the pending combine and the block's kv GEMM and gate on the card's own rows
   // (the rows' residual streams live there), then each owner's last rows of conv inputs to every card (a row's conv
   // reads the 9 inputs before it, and the ring takes the chunk's last kPleRing), then the conv on the own rows. The same
@@ -1195,7 +1130,11 @@ void Model::pf_layers_owner(int count) {
     if (l == ps_.layer) pf_owner_ple(l);
     pf_lane_mixers(l, PfMixer::attention);
     pf_mark(0);
-    for (int j = 0; j < lanes; ++j) pf_lane_attention(j, l);
+    if (R.members.empty()) {
+      for (int j = 0; j < lanes; ++j) pf_lane_attention(j, l);
+    } else {
+      pf_members_attention(l);
+    }
     pf_mark(cfg_.full_attention[l] ? 2 : 5);
     pf_lane_mixers(l, PfMixer::mlp);
     pf_mark(0);
@@ -1660,7 +1599,7 @@ void Model::pf_replay_graph(const PfGraphKey &key) {
 }
 
 void Model::pf_finish() {
-  if (pf_run_->merged) return pf_finish_merged();
+  if (!pf_run_->members.empty()) return pf_finish_members();
   PfRun &R = *pf_run_;
   slot_ = R.slot;  // the drafter's pass 1 names it (decode steps between the parts do not move it)
   const int H = cfg_.hidden, W = hs_.shape.width();
@@ -1975,213 +1914,226 @@ void Model::pf_finish() {
   pf_run_.reset();
 }
 
-// PF_FUSED: the attention module of one GROUP lane: the group's members' rows (contiguous) go through the module's
-// row-wise stages once (the GDN qkvz GEMM, the out GEMM and its split send; the QSA qkv / idx projections, the pair combine and
-// the o stage) and through the per-sequence stages one member after the other, each on its own slot's state and position, with
-// the member's own slice records. One comm lane per group: a sum, a share and a wait per module instead of one per prompt.
-// The bits are a member's lone call's: nothing in a member's stages reads another member's rows (the scratch the members share is
-// rewritten in order on the card's queue; what the group's out stage reads, the y / attn rows, sits at the member's offset).
-void Model::pf_group_attention(int lane, int layer) {
+// ---- one prompt call for several sequences --------------------------------------------------------------------------
+// pf_merge.hpp: the members' rows one after the other in one lane of the rows-by-owner path. Everything that treats a row
+// by itself (the mixers, the projections, the MoE, the sums and shares between the cards) runs once over the lane; what
+// carries a sequence's state runs per member below, on its slot, its position and its records, in order on each card's
+// queue. So a member's rows, its slot's state and its first token are those of its own call.
+// The design and its measured shape (one lane for the call, not one per sequence) are nxtlvltech's (b-line; see NOTICE).
+
+int Model::prefill_merge_rows() const {
+  const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();  // (as pf_lane_count)
+  if (!pf_owner_cards() || !ms_.shape.tp || !opt_.gdn_scan || mtp_ || whole_state) return 0;
+  const int cap = pf_merge::rows_cap(opt_.prefill_chunk);
+  return cap >= kPfOwnerMinRows ? cap : 0;
+}
+
+int Model::prefill_merge_max() const { return prefill_merge_rows() > 0 ? std::min(pf_merge::kMaxMembers, step_cap_) : 1; }
+
+bool Model::prefill_mergeable(int slot, std::span<const int32_t> tokens) const {
+  if (prefill_merge_rows() == 0 || slot < 0 || slot >= slots()) return false;
+  const Seq &sq = seqs_[static_cast<size_t>(slot)];
+  bool text = std::ranges::all_of(tokens, [&](int32_t t) { return t >= 0 && t < cfg_.vocab; });
+  for (int64_t j = 1; mrope_on_ && j <= sq.pos % k::kQsaCompress; ++j) {  // the rows that open the call's first block
+    const MropeState::Thw at = sq.mrope.before(sq.pos - j);
+    text = text && at[1] == at[0] && at[2] == at[0];
+  }
+  return pf_merge::refusal({.n = static_cast<int>(tokens.size()),
+                            .pos = sq.pos,
+                            .capacity = cap_,
+                            .text_only = text,
+                            .broken = sq.broken,
+                            .pending = sq.pending,
+                            .pf_committed = sq.pf_committed,
+                            .last_rows = sq.last_rows,
+                            .replay_rows = k::kGdnRows,
+                            .tree_path = sq.path != 0})
+      .empty();
+}
+
+void Model::prefill_begin(std::span<const PrefillSeg> segs) {
+  if (pf_run_) throw std::logic_error("qwen38 model: prefill_begin while a split prefill call is pending");
+  if (static_cast<int>(segs.size()) > prefill_merge_max())
+    throw std::invalid_argument("qwen38 model: a prefill call carries at most " + std::to_string(prefill_merge_max()) + " sequences, not " + std::to_string(segs.size()));
+  std::vector<pf_merge::Member> members;
+  std::vector<int32_t> tokens;
+  for (const PrefillSeg &seg : segs) {
+    if (!prefill_mergeable(seg.slot, seg.tokens))
+      throw std::invalid_argument("qwen38 model: slot " + std::to_string(seg.slot) + "'s " + std::to_string(seg.tokens.size()) + " rows cannot share a prefill call (prefill_mergeable)");
+    const Seq &sq = seqs_[static_cast<size_t>(seg.slot)];
+    members.push_back({.slot = seg.slot, .rows = static_cast<int>(seg.tokens.size()), .pos = sq.pos, .last_rows = sq.last_rows, .rope = seg_rope(sq), .gdn_par = sq.gdn_par});
+    tokens.insert(tokens.end(), seg.tokens.begin(), seg.tokens.end());
+  }
+  if (const std::string why = pf_merge::plan(members, prefill_merge_rows()); !why.empty()) throw std::invalid_argument("qwen38 model: prefill_begin: " + why);
+  use_slot(members.front().slot);
+  pf_start(tokens.data(), static_cast<int>(tokens.size()), 0, {}, -1, members);
+}
+
+void Model::pf_members_ple(int layer) {
   PfRun &R = *pf_run_;
-  PfRun::Lane &ln = R.lanes[static_cast<size_t>(lane)];
-  const pfm::Group &G = R.groups[static_cast<size_t>(lane)];
-  const int H = cfg_.hidden;
-  const size_t at = static_cast<size_t>(ln.r0) * H;
-  pf_lane_wait(lane, cfg_.full_attention[layer] ? PfReader::qsa : PfReader::gdn);
-  if (dflash_ && df_feat_at_[static_cast<size_t>(layer)] >= 0)
+  PfRun::Lane &ln = R.lanes.front();
+  if (layer > 0) pf_lane_sum(0);
+  pf_ple_rows();
+  const int C = ps_.shape.width();
+  sycl::event gated[kMaxCards];
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(c);
+    Card &K = *cards_[static_cast<size_t>(c)];
+    const RowRange own = lane_own_rows(K.pf.lane[0], c, ln.r0, ln.m);
+    k::HcState &st = R.cs[static_cast<size_t>(c)];
+    if (layer > 0) k::hc_combine_at(q, hs_.shape, k::RowRange{own.lo, own.hi}, st, K.pf.ym);
+    gated[c] = k::ple_rows_gate(q, ps_.shape, own.lo, own.hi, reinterpret_cast<const bf16 *>(pf_ple_), ps_.w[c], K.pf.ple, st.residual()).gate;
+  }
+  // every row's conv inputs: a member's last rows, which its slot's ring takes, may sit anywhere in the call
+  const PfShared x = pf_shared([](Card &K) { return K.pf.ple.x; }, static_cast<size_t>(C) * sizeof(bf16));
+  pf_lane_share(0, std::span<const PfShared>(&x, 1), std::span<const sycl::event>(gated, static_cast<size_t>(nc_)));
+  pf_lane_wait(0, PfReader::ple);
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    const RowRange own = lane_own_rows(K.pf.lane[0], c, ln.r0, ln.m);
+    bf16 *res = R.cs[static_cast<size_t>(c)].residual();
+    for (const pf_merge::Member &mb : R.members) {
+      const size_t at = static_cast<size_t>(mb.row0) * C;
+      k::PleState ring = K.ple_st;
+      ring.ring += static_cast<size_t>(mb.slot) * ring.slot_elems;
+      k::PleRowsScratch rows = K.pf.ple;  // the member's rows of it
+      rows.gated += at;
+      rows.x += at;
+      // the card's own rows of the member; a card that owns none still writes the slot's ring (the row it adds to is its
+      // owner's, and the owners' share at the call's end replaces it)
+      int lo = std::clamp(own.lo - mb.row0, 0, mb.rows), hi = std::clamp(own.hi - mb.row0, 0, mb.rows);
+      if (lo == hi) lo = 0, hi = 1;
+      k::ple_rows_conv(fab_.compute(c), ps_.shape, lo, hi, mb.rows, mb.pos, ps_.w[c], ring, rows, res + at, true);
+    }
+  }
+  pf_mark(1);
+}
+
+void Model::pf_members_attention(int layer) {
+  PfRun &R = *pf_run_;
+  PfRun::Lane &ln = R.lanes.front();
+  const bool full = cfg_.full_attention[layer];
+  const size_t H = static_cast<size_t>(cfg_.hidden);
+  pf_lane_wait(0, full ? PfReader::qsa : PfReader::gdn);
+  if (dflash_ && df_feat_at_[static_cast<size_t>(layer)] >= 0)  // each card's columns of every row's feature
     for (int c = 0; c < nc_; ++c) {
       const Card &K = *cards_[static_cast<size_t>(c)];
-      const bf16 *rows = df_feature_xa() ? K.pf.xa : K.pf.ya;  // attention input, or the mean pf_lane_mixers shared
-      dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], rows + at, ln.m,
-                       dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
+      dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], df_feature_xa() ? K.pf.xa : K.pf.ya, ln.m, dflash_->prefill_features(c));
     }
   ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
-  ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
+  ln.pend_kind = full ? 1 : 0;
   k::PairSplitSend send[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab_.compute(c);
     k::PairRowsWire pw = K.pf.pw;
     pw.split = true;
-    send[c] = {&*K.pf.side, &K.pf.lane[lane], ln.pend_seq};
+    send[c] = {&*K.pf.side, &K.pf.lane[0], ln.pend_seq};
     pw.send = &send[c];
-    if (!cfg_.full_attention[layer]) {
-      const k::GdnState &g = K.gst[static_cast<size_t>(layer)];
-      const k::GdnShape gsh = gs_.shape_of(c);
-      const k::GdnWeights &gw = gs_.w[c][layer];
-      k::GdnRowsScratch sc = K.pf.gdn;
-      sc.partial += at;
-      sc.trace = stage_trace(fab_, c, R.gdn_trace);
-      k::gdn_rows_qkvz(q, gsh, ln.m, K.pf.xa + at, gw, sc);  // the group's rows once
-      const size_t ldy = static_cast<size_t>(gw.qkvz.n), VW = static_cast<size_t>(gsh.val_w());
-      for (int i = G.mem0; i < G.mem1; ++i) {
-        const PfRun::Lane &mb = R.members[static_cast<size_t>(i)];
-        const size_t rel = static_cast<size_t>(mb.r0 - ln.r0), slot = static_cast<size_t>(mb.slot);
-        const int32_t *words = K.pf.lane_words + static_cast<size_t>(mb.w0) * k::kSegRec;
-        k::GdnRowsState rs;
-        rs.S = g.S + slot * g.slot_S;
-        rs.win_in = g.win[mb.gp0 ^ 1] + slot * g.slot_win;
-        rs.win_out = g.win[mb.gp0] + slot * g.slot_win;
-        rs.log_y = g.y[mb.gp0 ^ 1] + slot * g.slot_y;
-        rs.log_ab = g.ab[mb.gp0 ^ 1] + slot * g.slot_ab;
-        rs.accept = words + k::kSegAccept;
-        rs.pos = static_cast<int>(mb.pos);
-        k::GdnRowsScratch ms = sc;
-        ms.yq += rel * ldy;  // the member's rows of the group's qkvz
-        ms.y += rel * VW;    // and of the gated rows the group's out stage reads
-        ms.qkvz_ready = true;
-        ms.out_later = true;
-        k::gdn_rows(q, gsh, mb.m, K.pf.xa + at + rel * H, gw, rs, ms, wire_of(pw), pf_pair_parity_, K.pf.ya + at + rel * H);
-      }
-      k::gdn_rows_out(q, gsh, ln.m, gw, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
-    } else {
+    auto words_of = [&](const pf_merge::Member &mb) { return K.pf.lane_words + static_cast<size_t>(mb.slice0) * k::kSegRec; };
+    if (full) {
       k::QsaRowsScratch sc = K.pf.qsa;
-      sc.partial += at;
       sc.trace = stage_trace(fab_, c, R.qsa_trace);
-      if (sc.pair.inbox) {
-        const size_t pw0 = static_cast<size_t>(ln.r0) * qs_.shape.hq() * k::kQsaPairWords;
-        sc.pend += pw0;
-        sc.pair.inbox += pw0;
-        sc.pair.peer_inbox += pw0;
-        sc.pair_parity = pf_kv_parity_;
-      }
-      std::vector<k::QsaMember> mem;
-      for (int i = G.mem0; i < G.mem1; ++i) {
-        const PfRun::Lane &mb = R.members[static_cast<size_t>(i)];
-        mem.push_back({mb.r0 - ln.r0, mb.m, K.pf.lane_words + static_cast<size_t>(mb.w0) * k::kSegRec, mb.pos});
-      }
-      k::qsa_rows(q, qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, mem[0].words, k::kSegRec, mem[0].pos0,
-                  K.qsc, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at, std::nullopt, mem);
+      if (sc.pair.inbox) sc.pair_parity = pf_kv_parity_;
+      std::vector<k::QsaMember> members;
+      for (const pf_merge::Member &mb : R.members) members.push_back({.row0 = mb.row0, .rows = mb.rows, .words = words_of(mb), .pos0 = mb.pos});
+      k::qsa_rows(q, qs_.shape_of(c), ln.m, K.pf.xa, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, members.front().words, k::kSegRec, 0, K.qsc, sc,
+                  wire_of(pw), pf_pair_parity_, K.pf.ya, std::nullopt, members);
+      continue;
     }
+    const k::GdnState &g = K.gst[static_cast<size_t>(layer)];
+    const k::GdnShape shape = gs_.shape_of(c);
+    const k::GdnWeights &w = gs_.w[c][layer];
+    k::GdnRowsScratch sc = K.pf.gdn;
+    sc.trace = stage_trace(fab_, c, R.gdn_trace);
+    if (R.gdn_owner) sc.x8 = k::PfA8{K.pf.gx_q, K.pf.gx_s, true, true};  // the rows as their owners made them (pf_gdn_owner_inputs)
+    k::gdn_rows_qkvz(q, shape, ln.m, K.pf.xa, w, sc);
+    sc.x8 = {};
+    for (const pf_merge::Member &mb : R.members) {
+      const size_t slot = static_cast<size_t>(mb.slot), row0 = static_cast<size_t>(mb.row0);
+      k::GdnRowsState rs;
+      rs.S = g.S + slot * g.slot_S;
+      rs.win_in = g.win[mb.gdn_par ^ 1] + slot * g.slot_win;
+      rs.win_out = g.win[mb.gdn_par] + slot * g.slot_win;  // what the slot's next parity reads
+      rs.log_y = g.y[mb.gdn_par ^ 1] + slot * g.slot_y;
+      rs.log_ab = g.ab[mb.gdn_par ^ 1] + slot * g.slot_ab;
+      rs.accept = words_of(mb) + k::kSegAccept;
+      rs.pos = static_cast<int>(mb.pos);
+      k::GdnRowsScratch own = sc;  // the member's rows of the call's projection and gated rows; the rest is rewritten by each
+      own.yq += row0 * w.qkvz.n;
+      own.y += row0 * shape.val_w();
+      own.qkvz_ready = true;
+      own.out_later = true;
+      if (R.gdn_owner) {
+        const int abn = shape.ab_n();
+        own.ab_in = K.pf.gx_ab + (row0 * nc_ + static_cast<size_t>(c)) * abn;
+        own.ab_ld = nc_ * abn;
+      }
+      k::gdn_rows(q, shape, mb.rows, K.pf.xa + row0 * H, w, rs, own, wire_of(pw), pf_pair_parity_, K.pf.ya + row0 * H);
+    }
+    k::gdn_rows_out(q, shape, ln.m, w, sc, wire_of(pw), pf_pair_parity_, K.pf.ya);
   }
   pf_pair_parity_ ^= 1;
-  if (cfg_.full_attention[layer]) pf_kv_parity_ ^= 1;
+  if (full) pf_kv_parity_ ^= 1;
 }
 
-// ---- one call for several sequences (pf_merge.hpp) -----------------------------------------------------------------
-// Provenance: nxtlvltech's b-line, the Qwen4-35B-A3B / Arc Pro B70 port of Xenithium (Apache-2.0), commit 8c9e28b0 (the
-// superset's copy; b-line's ca440bcf), ported file by file onto this line's structures.
-int Model::prefill_merge_rows() const {
-  // the diagnostics that read a card's whole chunk state mid-call keep their one-sequence calls; the MTP layer's pass 1
-  // is per call (its own rows), and prompt logprobs run their own head
-  if (!pf_merge_ || mtp_ || pf_lp_ || pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof() || pf_skip_ple_) return 0;
-  return std::min(opt_.prefill_chunk, pfm::kMaxLanes * pfm::kSegMax);
-}
-
-int Model::prefill_merge_max() const { return prefill_merge_rows() > 0 ? std::min<int>(pfm::kMaxLanes, Head::kRows) : 1; }
-
-bool Model::prefill_mergeable(int slot, const int32_t *ids, int n) const {
-  if (prefill_merge_rows() == 0 || slot < 0 || slot >= slots() || !ids) return false;
-  const Seq &sq = seqs_[static_cast<size_t>(slot)];
-  pfm::Check c;
-  c.n = n;
-  c.pos = sq.pos;
-  c.cap = cap_;
-  c.broken = sq.broken;
-  c.pending = sq.pending;
-  c.pf_committed = sq.pf_committed;
-  c.last_rows = sq.last_rows;
-  c.path = sq.path != 0 ? 1 : 0;  // (the planner only asks chain or branch)
-  c.gdn_rows = k::kGdnRows;
-  for (int r = 0; r < n; ++r)
-    if (ids[r] < 0 || ids[r] >= cfg_.vocab) c.text_only = false;  // an image's rows carry their own rope: not merged
-  return pfm::mergeable(c);
-}
-
-int Model::prefill_member_row(int slot) const {
-  for (size_t i = 0; i < pf_members_.size(); ++i)
-    if (pf_members_[i] == slot) return static_cast<int>(i);
-  throw std::logic_error("qwen38 model: the slot was not in the last prefill call");
-}
-
-void Model::prefill_begin(const PrefillSeg *in, int count) {
-  if (!in || count < 1) throw std::invalid_argument("qwen38 model: prefill_begin takes at least one sequence");
-  if (count == 1) {
-    use_slot(in[0].slot);
-    prefill_begin(in[0].tokens, in[0].n, in[0].next);
-    pf_members_ = {in[0].slot};
-    return;
-  }
-  if (pf_run_) throw std::logic_error("qwen38 model: prefill_begin while a split prefill call is pending");
-  if (count > prefill_merge_max()) throw std::invalid_argument("qwen38 model: a prefill call carries at most " + std::to_string(prefill_merge_max()) + " sequences");
-  std::vector<pfm::SegIn> si;
-  std::vector<int32_t> ids;
-  for (int i = 0; i < count; ++i) {
-    if (!prefill_mergeable(in[i].slot, in[i].tokens, in[i].n)) throw std::invalid_argument("qwen38 model: a prompt that may not share a prefill call");
-    const Seq &sq = seqs_[static_cast<size_t>(in[i].slot)];
-    si.push_back({in[i].slot, in[i].n, sq.pos, sq.last_rows, sq.rope_delta, sq.gdn_par});  // (text only)
-    ids.insert(ids.end(), in[i].tokens, in[i].tokens + in[i].n);
-  }
-  pfm::Plan plan;
-  std::string why;
-  if (!pfm::plan(si, prefill_merge_rows(), plan, &why)) throw std::invalid_argument("qwen38 model: prefill_begin: " + why);
-  for (const pfm::Lane &l : plan.lanes) kv_need(l.slot, l.pos + l.m);  // every member's KV pages (target + drafter)
-  use_slot(in[0].slot);
-  pf_start(ids.data(), plan.rows, 0, {}, -1, &plan);
-  pf_members_.clear();
-  for (const pfm::Lane &l : plan.lanes) pf_members_.push_back(l.slot);
-}
-
-// A merged call's finish: every member's last row goes into one head pass (row i = member i), the DFlash context takes
-// each member's rows (its own position and slot), and each slot's state advances as after a call of its own.
-void Model::pf_finish_merged() {
+// Every member's last row into one head pass (row i = member i), each member's rows into the drafter's context, then each
+// slot's state as pf_finish leaves it.
+void Model::pf_finish_members() {
   PfRun &R = *pf_run_;
   slot_ = R.slot;
-  const int H = cfg_.hidden, W = hs_.shape.width();
-  const int K = static_cast<int>(R.members.size());
-  auto &cs = R.cs;
-  int shift_cur[kMaxCards], shift_lcur[kMaxCards];
-  for (int c = 0; c < nc_; ++c) {
-    shift_cur[c] = head_->state(c).cur ^ R.start_cur[c];
-    shift_lcur[c] = head_->state(c).lcur ^ R.start_lcur[c];
-  }
+  const size_t H = static_cast<size_t>(cfg_.hidden), W = static_cast<size_t>(hs_.shape.width());
+  const int count = static_cast<int>(R.members.size());
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
-    Card &Kc = *cards_[static_cast<size_t>(c)];
-    k::HcState &hst = head_->state(c);
-    const k::HcState &v = cs[static_cast<size_t>(c)];
-    hst.cur = v.cur ^ shift_cur[c];
-    hst.lcur = v.lcur ^ shift_lcur[c];
-    hst.lora_ld = v.lora_ld;
-    for (int i = 0; i < K; ++i) {
-      const size_t row = static_cast<size_t>(R.members[static_cast<size_t>(i)].r0 + R.members[static_cast<size_t>(i)].m - 1);
-      k::copy_by_kernel(q, hst.res[hst.cur] + static_cast<size_t>(i) * W, v.res[v.cur] + row * W, static_cast<size_t>(W) * 2);  // final_mix reads these right behind
-      k::copy_by_kernel(q, hst.lora[hst.lcur] + static_cast<size_t>(i) * v.lora_ld, v.lora[v.lcur] + row * v.lora_ld, static_cast<size_t>(v.lora_ld) * 4);
-      k::copy_by_kernel(q, Kc.pf.xa + static_cast<size_t>(i) * H, Kc.pf.ym + row * H, static_cast<size_t>(H) * 2);  // the last layer's pending sum (shared by pf_owner_state)
+    Card &K = *cards_[static_cast<size_t>(c)];
+    k::HcState &head = head_->state(c);
+    const k::HcState &v = R.cs[static_cast<size_t>(c)];
+    // the head's indices: the call's, shifted by what decode steps between its parts flipped (as pf_finish)
+    head.cur = v.cur ^ head.cur ^ R.start_cur[c];
+    head.lcur = v.lcur ^ head.lcur ^ R.start_lcur[c];
+    head.lora_ld = v.lora_ld;
+    const size_t ld = static_cast<size_t>(v.lora_ld);
+    for (int i = 0; i < count; ++i) {  // final_mix reads the rows right behind
+      const size_t to = static_cast<size_t>(i), from = static_cast<size_t>(R.members[to].last_row());
+      k::copy_by_kernel(q, head.res[head.cur] + to * W, v.res[v.cur] + from * W, W * sizeof(bf16));
+      k::copy_by_kernel(q, head.lora[head.lcur] + to * ld, v.lora[v.lcur] + from * ld, ld * sizeof(float));
+      k::copy_by_kernel(q, K.pf.xa + to * H, K.pf.ym + from * H, H * sizeof(bf16));  // the last layer's sum
     }
   }
-  head_->final_mix(K, per_card([&](int c) { return cards_[static_cast<size_t>(c)]->pf.xa; }));
+  head_->final_mix(count, per_card([&](int c) { return cards_[static_cast<size_t>(c)]->pf.xa; }));
   if (head_->han_mask_on()) {  // row i is member i's first token: its slot's Han flag
-    uint8_t han_rows[pfm::kMaxLanes] = {};
-    for (int i = 0; i < K; ++i) han_rows[i] = han_of(R.members[static_cast<size_t>(i)].slot);
-    head_->set_han_rows(han_rows, K);
+    uint8_t han_rows[pf_merge::kMaxMembers] = {};
+    for (int i = 0; i < count; ++i) han_rows[i] = han_of(R.members[static_cast<size_t>(i)].slot);
+    head_->set_han_rows(han_rows, count);
   }
-  head_->lm_pick(K);
+  head_->lm_pick(count);
   head_->wait();
   pf_mark(4);
-  if (dflash_) {  // every member's rows into the drafter's context (the rows' features were captured per lane)
+  if (dflash_) {
     std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
     k::PairRowsWire pw[kMaxCards];
     for (int c = 0; c < nc_; ++c) {
-      Card &Kc = *cards_[static_cast<size_t>(c)];
-      pw[c] = Kc.pf.pw;
+      Card &K = *cards_[static_cast<size_t>(c)];
+      pw[c] = K.pf.pw;
       pw[c].split = false;
       pw[c].send = nullptr;
-      lend[static_cast<size_t>(c)] = {Kc.pf.xa, Kc.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
+      lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
     }
-    for (const PfRun::Lane &ln : R.members) {
-      dflash_->prefill_ctx(ln.m, ln.pos, ln.slot, lend, pf_pair_parity_, ln.r0);
+    for (const pf_merge::Member &mb : R.members) {
+      dflash_->prefill_ctx(mb.rows, mb.pos, mb.slot, lend, pf_pair_parity_, mb.row0);
       pf_pair_parity_ ^= 1;
     }
     pf_mark(6);
   }
-  step_parity_ ^= 1;  // the call flipped the HC state indices as one step does
-  for (const PfRun::Lane &ln : R.members) {
-    Seq &s = seqs_[static_cast<size_t>(ln.slot)];
-    s.gdn_par = ln.gp0 ^ 1;  // one commit per member
-    s.pos += ln.m;
-    s.last_rows = 0;
-    s.pf_committed = true;
+  step_parity_ ^= 1;  // the call flipped the HC indices as one step does
+  for (const pf_merge::Member &mb : R.members) {
+    Seq &sq = seqs_[static_cast<size_t>(mb.slot)];
+    sq.gdn_par = mb.gdn_par ^ 1;
+    if (mrope_on_) sq.mrope.advance_text(mb.pos, mb.rows);
+    sq.pos += mb.rows;
+    sq.last_rows = 0;
+    sq.pf_committed = true;
   }
   pf_run_.reset();
 }

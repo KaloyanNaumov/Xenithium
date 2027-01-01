@@ -204,6 +204,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+  mo.prefill_merge = o.prefill_merge > 1;
   mo.dec_owner_rows_tp2 = o.decode_owner_rows;
   mo.decode_overlap = o.decode_overlap;
   mo.ple_read_ahead = o.ple_read_ahead;

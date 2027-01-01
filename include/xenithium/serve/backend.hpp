@@ -71,6 +71,8 @@ class Backend {
   virtual double prefill_part_ms() const = 0;
   // The arch's decode gap while a prompt is read (--max-decode-gap-ms -1), ms; 0 = off (the token budget's calls).
   virtual double max_decode_gap_ms() const { return 0; }
+  // The arch's prompts per prefill call (--prefill-merge 0); 1 = a call each.
+  virtual int prefill_merge() const { return 1; }
   // Everything between the batch engine's creation and listening: the warm-up when `warmup, and what depends on it.
   virtual void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) = 0;
   // A clean stop, after the engine stopped: waits until every queue on every card is idle, so that nothing the model

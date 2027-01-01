@@ -69,12 +69,9 @@ inline constexpr size_t kMoeCpuStateBytes = 4096;
 // The MoE shape a load runs (MoeSet's, with the options' numerics, the step's rows and, under moe_tp, the options'
 // expert spans: ModelDims::moe and every size function's shape carry the load's own table).
 [[nodiscard]] kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, int cards);
-// This card count runs prompt calls by owner rows (Model::pf_owner_cards): four cards, or two with
-// ModelOptions::prefill_owner_rows_tp2.
+// This load holds what prompt calls by owner rows take (Model::pf_owner_cards): four cards, or two with
+// ModelOptions::prefill_owner_rows_tp2 or prefill_merge.
 [[nodiscard]] bool prefill_owner_rows(const ModelOptions &opt, int cards);
-// One prompt call may carry several sequences (XEN_QWEN38_PF_MERGE=1, four cards, expert TP; Model::prefill_begin(PrefillSeg *,
-// count)): the split sums are wired for kPfLaneBufs lanes, the ones past kPfLanesMax sized for pfm::kSegMax rows.
-[[nodiscard]] bool prefill_merge_lanes(const ModelOptions &opt, int cards);
 // The GDN in_proj_qkv matrices load as int8 under these options (no bf16_tensors, gdn_w4 or w4_tensors override
 // reaches them: dense_plan_of).
 [[nodiscard]] bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt);
@@ -189,7 +186,6 @@ struct PrefillBytes {
   // the sums' sequence table, the prompt-call graphs' flag sets; four cards: per lane the QSA selection's flag lines
   int lanes{};
   size_t split_recv{}, split_flags{}, split_stage{}, split_seq_tab{}, graph_flag_sets{};
-  size_t merge_recv{}, merge_stage{};  // the lanes past kPfLanesMax (merged calls: one short prompt each)
   int sel_lanes{};
   size_t sel_flags{};
   size_t qsa_y{}, qsa_yi{}, qsa_attn{}, qsa_partial{}, qsa_q{}, qsa_iq{}, qsa_nblk{}, qsa_sel{}, qsa_sel_n{};

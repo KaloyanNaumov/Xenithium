@@ -79,7 +79,7 @@ struct Options {
   int long_prefill_token_threshold = 0;  // vLLM's name: a prompt longer than this takes at most this many rows per call; 0 = off
   double prefill_part_ms = -1;  // -1 = the arch's
   double max_decode_gap_ms = -1;  // ours: the longest gap between the streams' steps while a prompt is read; whole-chunk calls in parts; -1 = the arch's, 0 = off
-  int prefill_merge = 16;  // qwen35: the waiting prompts one prefill call may carry; 1 = one each
+  int prefill_merge = 0;  // qwen35 / qwen38: the waiting prompts one prefill call may carry; 1 = one each, 0 = the arch's
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8
   int attn_tail = 2;  // qwen35 / llama prefill attention context splits: 1 = the last wave's work-groups, 2 = + calls under one wave, 0 = none

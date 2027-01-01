@@ -143,9 +143,6 @@ inline constexpr int kPfFourLaneRows = 2048;
 inline constexpr int kPfMoeTwoCallRows = 2560;
 inline constexpr int kPfLaneAlign = 64;
 inline constexpr int kPfLanesMax = 4;  // (a card's split buffers are wired per lane)
-// the lanes a MERGED call (one lane per sequence, pf_merge.hpp) is wired for; lanes past kPfLanesMax get split
-// buffers sized for pfm::kSegMax rows and exist only with XEN_QWEN38_PF_MERGE=1 (prefill_merge_lanes, runtime_vram.hpp).
-inline constexpr int kPfLaneBufs = pfm::kMaxLanes;
 // Two cards' prompt calls by owner rows (ModelOptions::prefill_owner_rows_tp2) run at most this many lanes: each lane's
 // sums and shares cross the one link between the two cards, so more lanes add copies without more overlap.
 inline constexpr int kPfOwnerLanesTp2 = 2;
@@ -260,6 +257,10 @@ struct ModelOptions {
   // Two cards: prompt calls by owner rows in lanes, as four cards always run them (Model::pf_owner_cards; server
   // --prefill-owner-rows). The same bits; each card mixes, routes and quantises only its own rows.
   bool prefill_owner_rows_tp2 = false;
+  // One prompt call may carry several sequences (Model::prefill_begin over PrefillSegs; server --prefill-merge above 1).
+  // Such a call always runs by owner rows: on two cards this makes room for it (four cards have it), and the calls of one
+  // sequence stay as prefill_owner_rows_tp2 says.
+  bool prefill_merge = false;
   // Two cards: decode steps of kDecOwnerMinRows rows and more by owner rows, as four cards always run them (dec_owner_rows;
   // server --decode-owner-rows). The same bits as every card running every row; the mixers and sums' copies are halved.
   bool dec_owner_rows_tp2 = false;
@@ -968,23 +969,17 @@ class Model {
   // OTHER slots may run; nothing else may (no other prefill, no step on this slot). prefill_abort()
   // drops a pending call (the slot's state is then undefined: begin_sequence before reuse).
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
-  // ONE call for several sequences (core::StepModel::prefill_begin_many), behind XEN_QWEN38_PF_MERGE=1 (off:
-  // prefill_merge_max() == 1 and the engine never merges). One lane per sequence on the rows-by-owner path (pf_merge.hpp):
-  // GDN / QSA / PLE state stays per slot, the MoE reads the experts once for every lane's rows. Text only, 4 cards (TP4),
-  // DFlash or no drafter (not the MTP layer), 64..128 rows a sequence. After the call prefill_member_row(slot) = the
-  // slot's row of the call's one head (tokens(n)[row] / logits(n)).
+  // One call for several slots (core::StepModel::prefill_begin_many; pf_merge.hpp): each slot's rows, state and first token
+  // as its own prefill_begin leaves them. The call runs by owner rows: four cards, or two with prefill_merge (or
+  // prefill_owner_rows_tp2). Not with the MTP layer, whose prompt pass reads one sequence. After the call member i's row of the head is row i.
   struct PrefillSeg {
     int slot = 0;
-    const int32_t *tokens = nullptr;
-    int n = 0;
-    int32_t next = -1;
+    std::span<const int32_t> tokens;
   };
-  int prefill_merge_rows() const;  // 0: this load's calls take one sequence
-  int prefill_merge_max() const;
-  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const;
-  void prefill_begin(const PrefillSeg *segs, int count);
-  int prefill_member_row(int slot) const;
-  int prefill_members() const { return static_cast<int>(pf_members_.size()); }  // the last call's sequences
+  [[nodiscard]] int prefill_merge_rows() const;  // a shared call's most rows; 0: this load's calls take one sequence
+  [[nodiscard]] int prefill_merge_max() const;   // its most sequences
+  [[nodiscard]] bool prefill_mergeable(int slot, std::span<const int32_t> tokens) const;
+  void prefill_begin(std::span<const PrefillSeg> segs);
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
   void prefill_abort();
@@ -1315,8 +1310,9 @@ class Model {
   void dec_feature(int c, int rows, int feature);  // a drafter feature (dflash_feature) into the step's features
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
-  void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after, const pfm::Plan *merged = nullptr);
-  void pf_finish_merged();    // the head over one row per member, the DFlash context per member, each slot's state
+  void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after,
+                std::span<const pf_merge::Member> members = {});
+  void pf_finish_members();   // pf_finish of a call for several sequences
   void pf_layers(int count);  // the next `count` layers of the pending call
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
@@ -1356,7 +1352,7 @@ class Model {
   template <class BufOf>
   PfShared pf_shared(BufOf buf_of, size_t row_bytes);  // buf_of(Card &) = that card's buffer
   int pf_lane_count(int m) const;                // the lanes of a call of m rows; 0 = not by owner
-  bool pf_owner_cards() const;                   // this card count runs prompt calls by owner rows
+  bool pf_owner_cards() const;                   // this load can run prompt calls by owner rows
   void pf_layers_owner(int count);
   void pf_owner_ple(int layer);                  // the PLE layer's block, each row on its owner
   void pf_ple_rows();                            // the pending call's PLE rows on the host, once (as the PLE layer is next)
@@ -1366,8 +1362,9 @@ class Model {
   void pf_owner_state();                         // every card gets the rows of the chunk's state that are read at the call's end
   bool pf_reads_every_row() const;               // the call's end reads every row (logprobs, on_rows, the MTP pass), not the last slice
   void pf_lane_mixers(int layer, PfMixer which); // per lane: its pending sum, the mixer on each card's own rows, the output shared
-  void pf_group_attention(int lane, int layer);  // a fused group's GDN / QSA (the group's members one after the other)
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
+  void pf_members_attention(int layer);           // pf_lane_attention of a call for several sequences
+  void pf_members_ple(int layer);                 // pf_owner_ple of one
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending
   // The lane's pending sum, each card's own rows (false: none pending). into null: its two launches a card
   // (pair_split_finish); else into[c] = card c's sum for the next mixer's first launch to wait for and make itself.
@@ -1706,6 +1703,11 @@ class Model {
       return {P + delta, P + delta, P + delta};
     }
     void keep(int64_t P, const Thw &v) { thw[static_cast<size_t>(P % kernels::kQsaCompress)] = v; }
+    // the state after a call of `rows` text rows (at least kQsaCompress of them) from position P0
+    void advance_text(int64_t P0, int rows) {
+      end = P0 + rows;
+      for (int64_t P = end - kernels::kQsaCompress; P < end; ++P) keep(P, {P + delta, P + delta, P + delta});
+    }
   };
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's
   // page pairs per card.
@@ -1781,7 +1783,7 @@ class Model {
   core::KvOffloadIo spill_io_;
   std::string model_dir_;  // the checkpoint's folder (the offload index's model tag)
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
-  bool pf_uses_slot(int slot) const;  // prefill.cpp: the pending call holds this slot (its own, a lane's or a member's)
+  bool pf_uses_slot(int slot) const;  // prefill.cpp: the pending call holds this slot (its own or a member's)
   bool pf_overlap_ok() const;         // prefill.cpp: the pending call's next part may run beside a decode step
   bool dec_overlap_ = false;          // ModelOptions::decode_overlap with the fabric's decode queues
   bool pf_part_pending_ = false;      // a part was submitted by prefill_advance_async and not waited yet
@@ -1813,10 +1815,6 @@ class Model {
   size_t calib_stride_ = 0;
   uint8_t *calib_region_[kMaxCards] = {};
   bool pf_skip_ple_ = false;                 // pf_start: skip the host PLE rows (a calib layer that is not the PLE layer)
-  bool pf_fused_ = false;                    // XEN_QWEN38_PF_FUSED=1 (with PF_MERGE): a merged call runs in a few group lanes
-  int pf_fused_lanes_ = 0;                   // XEN_QWEN38_PF_FUSED_LANES (1..4): the group count (0 = by the call's rows)
-  bool pf_merge_ = false;                    // XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
-  std::vector<int> pf_members_;              // the last call's slots in head-row order
   // image input (set_vision). The mapped ids' host buffers: a chunk's (pf_start), the drafter's next tokens
   // (mtp_prefill_rows), the slice drafter's; each is rewritten only after the copies from it ran (pf_finish waits)
   VisionStore *vis_ = nullptr;

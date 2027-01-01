@@ -563,6 +563,7 @@ class Backend final : public serve::Backend {
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 25; }
   void drain() override { model_->drain(); }
+  int prefill_merge() const override { return 16; }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     be.prepin();  // every snapshot's host buffers pinned before the listener opens or a request runs

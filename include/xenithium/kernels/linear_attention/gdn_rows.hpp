@@ -113,9 +113,9 @@ struct GdnRowsState {
 };
 GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const gdn_bf16 *x, const GdnWeights &w, const GdnRowsState &st, const GdnRowsScratch &sc,
                    const PairRowsWire *wire, int wire_parity, gdn_bf16 *out);
-// gdn_rows' first stage alone (PF_FUSED): the qkvz projection of m rows into sc.yq (fp32, as sc.qkvz_ready's caller leaves it). A
-// fused group runs it once over its members' rows, then gdn_rows per member with sc.qkvz_ready (yq offset to the member's rows)
-// and sc.out_later.
+// gdn_rows' first stage alone: the qkvz projection of m rows into sc.yq (fp32; from sc.x8 when the owners quantised the
+// rows). A call that carries several sequences runs it once over all rows, then gdn_rows per sequence with sc.qkvz_ready.
+// Not with an in_proj_qkv adapter.
 sycl::event gdn_rows_qkvz(sycl::queue &q, const GdnShape &s, int m, const gdn_bf16 *x, const GdnWeights &w, const GdnRowsScratch &sc);
 // gdn_rows' last stage alone: the out projection of sc.y's m rows into sc.partial and the
 // two-card sum (or, wire->split, the partial left for the caller). One prefill call that carries the rows of several
