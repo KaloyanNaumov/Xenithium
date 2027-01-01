@@ -913,6 +913,8 @@ class FakeModel final : public core::StepModel {
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
   LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
+  bool long_parts = false;  // prefill_long_parts: whole-chunk calls in parts beside decoding, long prompts too
+  bool prefill_long_parts() const override { return long_parts; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0 || in_pend_) ++errors;
     pend_ = true;
@@ -8867,6 +8869,73 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// Long prompts beside a decoding stream, read by a model whose calls cost far more than their rows. The stall budget
+// cannot buy more than its fewest rows per call (the fixed cost alone is over it), and seeing only such calls its cost
+// fit never learns that longer ones are cheaper per row. With StepModel::prefill_long_parts the calls stay whole chunks,
+// run in parts of whole layers with a decode step between them, and the tokens are the same.
+void test_long_prompt_parts() {
+  constexpr int kChunk = 256, kPrompt = 1000, kFloorRows = 64;
+  constexpr double kStallMs = 10;
+  struct Reading {
+    std::vector<int> calls{};  // the long prompts' rows per call
+    std::vector<int32_t> first{}, second{};
+    int begins = 0, parts = 0, steps_between = 0, errors = 0;
+  };
+  auto read = [&](bool long_parts) {
+    FakeModel fm(3, 8192, kChunk, kVocab);
+    fm.split_layers = 8;
+    fm.step_us = 1000;
+    fm.pf_us_fixed = 30000;  // three times the stall budget before the first row
+    fm.pf_us_row = 20;
+    fm.long_parts = long_parts;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = kStallMs;
+    bc.prefill_part_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.ignore_eos = true;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along, on slot 0
+    for (int w = 0; w < 5000; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 4;
+    e.submit(2, prompt_of(21, kPrompt), p);
+    e.submit(3, prompt_of(22, kPrompt), p);
+    c.wait(2, 30);
+    e.cancel(1);
+    c.wait(3, 30);
+    e.stop();
+    Reading r{.first = c.toks[2], .second = c.toks[3], .begins = fm.split_begins, .parts = fm.split_parts, .steps_between = fm.steps_between_parts, .errors = fm.errors};
+    for (const auto &call : fm.pf_log)
+      if (call.slot != 0) r.calls.push_back(call.n);
+    return r;
+  };
+  const Reading budget = read(false), whole = read(true);
+  const auto most = [](const Reading &r) { return r.calls.empty() ? 0 : *std::max_element(r.calls.begin(), r.calls.end()); };
+  const auto rows = [](const Reading &r) { return std::accumulate(r.calls.begin(), r.calls.end(), 0); };
+  std::printf("  long prompts beside a stream: stall budget %zu calls of up to %d rows; in parts %zu calls of up to %d rows, %d parts, %d steps between\n", budget.calls.size(),
+              most(budget), whole.calls.size(), most(whole), whole.parts, whole.steps_between);
+  expect(budget.errors == 0 && whole.errors == 0 && rows(budget) == 2 * kPrompt && rows(whole) == 2 * kPrompt, "long prompts: every row is read once, no slot misuse");
+  expect(most(budget) == kFloorRows && budget.begins == 0, "long prompts: a fixed cost over the stall budget keeps every call at its fewest rows");
+  expect(most(whole) == kChunk && whole.calls.size() == 2 * ((kPrompt + kChunk - 1) / kChunk), "long prompts: with long parts every call is a whole chunk or the prompt's rest");
+  expect(whole.parts >= 2 * whole.begins && whole.steps_between >= whole.parts - whole.begins, "long prompts: a decode step between the parts of every call");
+  expect(budget.first.size() == 4 && whole.first == budget.first && whole.second == budget.second, "long prompts: the same tokens either way");
+}
+
 // A short prompt's call beside decoding streams: parts of prefill_part_ms while the steps are shorter, parts of about
 // one decode step once the steps are longer (each part costs the new request a step; the decoders lose the call's
 // time either way).
@@ -10252,6 +10321,7 @@ int main() {
   test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();
+  test_long_prompt_parts();
   test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);
