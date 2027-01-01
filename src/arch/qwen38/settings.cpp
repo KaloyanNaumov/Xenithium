@@ -18,6 +18,8 @@ namespace {
 
 // A prefill chunk the int8 trunk's oneDNN route runs in (its calls of >= 1,024 rows, in chunks of twice that).
 constexpr double kOneDnnMinChunk = 2048;
+// Above 0 for a number of milliseconds.
+constexpr double kTinyMs = 1e-6;
 
 // The setting's whole number (0: unset or not one); the cards default to two as the setup's own default does.
 int whole(std::string_view s, int fallback = 0) {
@@ -36,15 +38,30 @@ std::string step_rows_exceed_text(const st::View &v) {
 }
 
 std::vector<st::Rule> option_rules() {
-  const st::Condition any_drafter = st::any_of({st::set("XEN_MTP"), st::set("XEN_DRAFTER_MODEL")});
-  const st::Condition dflash = st::set("XEN_DRAFTER_MODEL");
+  const st::Condition dflash = st::all_of({st::set("XEN_DRAFTER_MODEL"), st::is_not("XEN_DRAFTER", "0")});  // (XEN_DRAFTER 0 leaves the MTP layer)
+  const st::Condition any_drafter = st::any_of({st::set("XEN_MTP"), dflash});
+  // How a prompt beside running answers is cut (core/batch_engine.cpp: lp_long, part_target). The gap comes first: as given,
+  // or the model's own (-1: on with one and two cards, off with four). Without it four cards run whole calls in parts of
+  // XEN_PREFILL_PART_MS; the token budget sizes the calls of what is left, the stall budget only without the token budget.
+  const st::Condition four = st::is("XEN_Q38_TP", "4");
+  const st::Condition gap_own = st::below("XEN_MAX_DECODE_GAP_MS", 0);
+  const st::Condition gap_zero = st::none_of({gap_own, st::at_least("XEN_MAX_DECODE_GAP_MS", kTinyMs)});
+  const st::Condition gap_off = st::any_of({gap_zero, st::all_of({gap_own, four})});
+  const st::Condition parts_zero = st::none_of({st::below("XEN_PREFILL_PART_MS", 0), st::at_least("XEN_PREFILL_PART_MS", kTinyMs)});
+  const st::Condition budget_sizes_calls = st::all_of({gap_off, st::any_of({st::none_of({four}), parts_zero})});
   return {
       // ---- needs ----
+      {.id = "prefill-part.replaced-by-gap", .keys = {"XEN_PREFILL_PART_MS"}, .when = gap_off,
+       .why = "XEN_MAX_DECODE_GAP_MS sets the part length (0 = off; on one and two cards it is on by default)"},
+      {.id = "prefill-stall.replaced-by-parts", .keys = {"XEN_PREFILL_STALL_MS"}, .when = budget_sizes_calls,
+       .why = "prompts are read in whole calls cut into parts (XEN_MAX_DECODE_GAP_MS, or XEN_PREFILL_PART_MS on four cards)"},
+      {.id = "prefill-stall.replaced-by-token-budget", .keys = {"XEN_PREFILL_STALL_MS"}, .when = st::is("XEN_MAX_NUM_BATCHED_TOKENS", "0"),
+       .why = "XEN_MAX_NUM_BATCHED_TOKENS sizes the calls (0 = by this time budget)"},
       {.id = "drafting.needs-drafter", .keys = {"XEN_DRAFT_VOCAB", "XEN_ADAPTIVE_DEPTH", "XEN_LOOKUP", "XEN_LOOKUP_DEEP"}, .when = any_drafter,
        .why = "needs a drafter (XEN_MTP or XEN_DRAFTER_MODEL)"},
       {.id = "mtp.replaced-by-block-drafter", .keys = {"XEN_MTP"}, .when = st::none_of({st::all_of({dflash, st::is("XEN_DRAFTER_MTP_FROM", "0")})}),
        .why = "the DFlash drafter (XEN_DRAFTER_MODEL) replaces MTP (XEN_DRAFTER_MTP_FROM 0)"},
-      {.id = "mtp-depth.block-drafter-sets-it", .keys = {"XEN_MTP_DEPTH"}, .when = st::empty("XEN_DRAFTER_MODEL"),
+      {.id = "mtp-depth.block-drafter-sets-it", .keys = {"XEN_MTP_DEPTH"}, .when = st::none_of({dflash}),
        .why = "the DFlash drafter (XEN_DRAFTER_MODEL) sets the depth"},
       {.id = "drafter-mtp-from.needs-both", .keys = {"XEN_DRAFTER_MTP_FROM"}, .when = st::all_of({dflash, st::set("XEN_MTP")}),
        .why = "needs both drafters (XEN_DRAFTER_MODEL and XEN_MTP)"},
@@ -77,7 +94,7 @@ std::vector<st::Rule> option_rules() {
       {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
        .why = "centres the int8-v4 KV's values: needs XEN_KV int8-v4"},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
-       .when = st::all_of({st::is("XEN_DRAFTER", "1"), dflash}), .why = "needs the DFlash drafter"},
+       .when = dflash, .why = "needs the DFlash drafter"},
       {.id = "draft-trees.chains-beside-mtp", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
        .when = st::none_of({st::all_of({st::set("XEN_MTP"), st::set("XEN_DRAFTER_MTP_FROM"), st::is_not("XEN_DRAFTER_MTP_FROM", "0")})}),
        .why = "chains beside the MTP layer (XEN_DRAFTER_MTP_FROM)"},
@@ -144,7 +161,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::kv_offload, C::yarn, C::step_graphs, C::han_mask,
            C::lm_head_formats, C::int4_prefill_numerics, C::tower_placement};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_INT8", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_PREFILL_MERGE", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER", "XEN_KV_COMMIT_DEBUG", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_INT8", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_PREFILL_MERGE", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

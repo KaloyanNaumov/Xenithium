@@ -64,7 +64,6 @@ struct MoeRowsScratch {
   // Null = the segment kernels.
   int32_t *blk = nullptr;  // [moe_rows_max_blks][4]: expert, first list position, rows, -
   int32_t *blk_n = nullptr;  // [16]: [0] = blocks
-  bool gu_pair = true;  // the block gate_up at 512 columns: true = the pair kernel (the default), false = the split one (XEN_MOE_GU_SPLIT=1)
   moe_bf16 *h = nullptr;  // [rows_max * topk][inter_local]
   moe_bf16 *y = nullptr;  // [rows_max * topk][hidden]: each expert's down output rounded to bf16.
                              // Under tp it is this card's partial of y_e (MoeShape:down_bf16 in moe_decode rounds
@@ -98,9 +97,6 @@ struct MoeRowsScratch {
   int stage_cap = 0, stage_min_segs = 2, stage_min_rows = 64;
   size_t stage_stride = 0;
 };
-// Group picks in expert order. rows maps list position to token. slots maps (token, rank) to list position.
-sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
-                             int32_t *rows, int32_t *slots, int32_t *blocks, int32_t *count);
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries
 // Element counts of the scratch buffers for rows_max rows.
@@ -192,10 +188,6 @@ sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, cons
 // moe_rows_blk_shape: this card's columns and k take them (16-column tile pairs per card 8, 10, 16 or 20; hidden % 32;
 // down pieces of at most 10 per card).
 bool moe_rows_blk_shape(const MoeShape &s);
-// The block gate_up at 512 columns per card (Qwen4-35B-A3B on one card; any model with 512 per card) with the gate and up tiles on separate threads
-// (moe_rows_gu_split.cpp, 128 GRF): the same bits as moe_rows_gate_up_blk. W4A16 without w4_bias.
-bool moe_rows_gate_up_split_shape(const MoeShape &s);
-sycl::event moe_rows_gate_up_blk_split(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 // The work-group-per-block W4A8 gate_up and down at 160 (TP4), 256 or 320 (TP2) columns per card (moe_rows_gu.cpp, 256 GRF): s8 x s4 DPAS

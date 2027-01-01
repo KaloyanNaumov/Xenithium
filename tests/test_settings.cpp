@@ -522,6 +522,51 @@ void test_moe_gguf_launch() {
   expect(tp && tp->severity == st::Severity::error, "qwen35: --tp 4 is refused (the dense runtime runs on one or two cards)");
 }
 
+// A switch of one model's runtime set on another: said at the start, and read by the models that have it.
+void test_model_switches() {
+  for (const char *key : {"XEN_HOT_GIB", "XEN_PROMPT_STREAM", "XEN_DS_PROMPT_GROUP", "XEN_IQ_ROW2", "XEN_EXCHANGE_LIMIT"}) {
+    const st::Finding *f = nullptr;
+    const st::Report r = st::check({.values = {{key, "1"}}, .profile = xenithium::model::arch_settings("qwen38")});
+    f = finding_on(r, key);
+    expect(f && f->severity == st::Severity::unused, std::string("qwen38: ") + key + " is said to be unused");
+  }
+  expect(unused_on("glm53", "XEN_PROMPT_STREAM", {}).empty() && !unused_on("deepseek41", "XEN_PROMPT_STREAM", {}).empty() &&
+             unused_on("deepseek41", "XEN_DS_PROMPT_GROUP", {}).empty() && !unused_on("glm53", "XEN_DS_PROMPT_GROUP", {}).empty(),
+         "glm53 and deepseek41 each read their own prompt switches");
+  const std::vector<std::string> given = {"XEN_EXPERT_STORE_CONFIG"};
+  const st::Values stripes = {{"XEN_EXPERT_STORE_CONFIG", "{\"dirs\":[\"/a\",\"/b\"]}"}};
+  for (const char *arch : {"glm53", "deepseek41"}) {
+    const st::Report r = st::check({.values = stripes, .profile = xenithium::model::arch_settings(arch), .command_line = given});
+    expect(!finding_on(r, "XEN_EXPERT_STORE_CONFIG"), std::string(arch) + ": --expert-store-config passes on the command line");
+  }
+  const st::Report q = st::check({.values = stripes, .profile = xenithium::model::arch_settings("qwen38"), .command_line = given});
+  const st::Finding *f = finding_on(q, "XEN_EXPERT_STORE_CONFIG");
+  expect(f && f->severity == st::Severity::error, "qwen38: --expert-store-config is refused");
+}
+
+// --drafter 0 on qwen38 switches the DFlash drafter off (serve.cpp); the settings that need it follow.
+void test_qwen38_drafter_switch() {
+  const st::Values off = {{"XEN_DRAFTER", "0"}, {"XEN_DRAFTER_MODEL", "/m/dflash2"}};
+  const std::vector<std::string> given = {"XEN_DRAFTER", "XEN_DRAFTER_MODEL"};
+  const st::Report r = st::check({.values = off, .profile = xenithium::model::arch_settings("qwen38"), .command_line = given});
+  expect(!finding_on(r, "XEN_DRAFTER"), "qwen38: --drafter 0 passes on the command line");
+  expect(!unused_on("qwen38", "XEN_DRAFTER_CUT", off).empty() && !unused_on("qwen38", "XEN_LOOKUP", off).empty(),
+         "qwen38: with --drafter 0 and no MTP layer the drafting settings are unused");
+  expect(unused_on("qwen38", "XEN_DRAFTER_CUT", {{"XEN_DRAFTER_MODEL", "/m/dflash2"}}).empty(), "qwen38: the drafter is on by default");
+}
+
+// Which of the prompt's pacing settings counts on qwen38 (option_rules: the gap, the parts, the budgets).
+void test_qwen38_prompt_pacing() {
+  const auto used = [](std::string_view key, st::Values v) { return unused_on("qwen38", key, std::move(v)).empty(); };
+  constexpr const char *kPart = "XEN_PREFILL_PART_MS", *kStall = "XEN_PREFILL_STALL_MS", *kGap = "XEN_MAX_DECODE_GAP_MS", *kTokens = "XEN_MAX_NUM_BATCHED_TOKENS",
+                        *kTp = "XEN_Q38_TP";
+  expect(!used(kPart, {{kTp, "2"}}) && used(kPart, {{kTp, "4"}}), "the gap is on by itself on two cards, off on four");
+  expect(!used(kPart, {{kTp, "4"}, {kGap, "55"}}) && used(kPart, {{kTp, "2"}, {kGap, "0"}}), "the gap replaces the part length");
+  expect(!used(kStall, {{kTp, "2"}, {kGap, "0"}}) && used(kStall, {{kTp, "2"}, {kGap, "0"}, {kTokens, "0"}}), "the stall budget needs the token budget off");
+  expect(!used(kStall, {{kTp, "2"}, {kTokens, "0"}}), "and the gap off");
+  expect(!used(kStall, {{kTp, "4"}, {kTokens, "0"}}) && used(kStall, {{kTp, "4"}, {kTokens, "0"}, {kPart, "0"}}), "and, on four cards, no parts");
+}
+
 void test_flag_spelling() {
   const st::Report r = st::check({.values = {{"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "9"}},
                                   .profile = xenithium::model::arch_settings("qwen38"),
@@ -869,6 +914,9 @@ int main() {
   test_unread_flags();
   test_qwen38_lm_head();
   test_moe_gguf_launch();
+  test_model_switches();
+  test_qwen38_drafter_switch();
+  test_qwen38_prompt_pacing();
   test_flag_spelling();
   test_snapshot();
   test_docs();

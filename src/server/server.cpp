@@ -883,9 +883,8 @@ struct Server::Impl final : core::EventSink {
     think_begin = tok.token_id("<think>");
     if (think_begin < 0) think_begin = tok.token_id("[THINK]");
     if (think_end < 0) think_end = tok.token_id("[/THINK]");
-    // special in Qwen4's vocabulary; Inkling 2's reply parts (Inkling2Parser splits reasoning from content on them); Mistral v15's
-    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
-                          "<|end_message|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
+    // special in Qwen4's vocabulary; Mistral v15's
+    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
