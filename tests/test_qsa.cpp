@@ -14,7 +14,9 @@
 // pos + c" == "c rows" (speculative rows need no accept word); two cards: both cards' out
 // bit-identical, each card's attn == the one-card attn of its heads, same selection. Draft-tree steps
 // == chain steps of their paths, and qsa_kv_move (test_trees).
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -2183,6 +2185,138 @@ void test_rows_mrope(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, 
   free_card(f, d);
 }
 
+// A prompt call of several sequences (qsa_rows' members) against each sequence's own call, on one cache of several slots:
+// the o_proj input, out, and every byte of the pool (K / V / scales / compressed keys) and the rings. The sequences start
+// fresh, inside a block and deep enough that the last one ends at the last position that needs no selection; row counts
+// with short last slices. Calls past that position, and rows that do not fill the call, are refused.
+void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool xmx, const char *tag) {
+  struct Seq {
+    int slot, pos, rows;
+  };
+  const std::vector<Seq> seqs = {{2, 0, 70}, {0, 6, 64}, {3, 64, 129}, {1, 1950, 98}};
+  const int kSlots = 4, M = 70 + 64 + 129 + 98, B = k::kQsaRowsBatch;
+  Card d = make_card(f, 0, m, 1, kv, kSlots, false, 0);
+  const auto &s = d.s;
+  const int H = s.hidden, lp = kCap / k::kQsaPage;
+  const size_t P = d.pool_pages, rings = static_cast<size_t>(kSlots) * k::kQsaRing * 128;
+  auto dev = [&](size_t bytes) { return d.dev(f, 0, bytes); };
+  std::vector<int32_t> table(static_cast<size_t>(kSlots) * lp);
+  std::iota(table.begin(), table.end(), 0);
+  std::shuffle(table.begin(), table.end(), std::mt19937(91));
+  k::QsaCache all = d.c;
+  all.pages = up(f, 0, table, d.mem);
+  all.ring = static_cast<bf16 *>(dev(rings * 2));
+  all.slot_pages = lp;
+  const size_t R = static_cast<size_t>(M);
+  k::QsaRowsScratch rs;
+  rs.y = static_cast<float *>(dev(R * d.w.qkv.n * 4));
+  rs.yi = static_cast<float *>(dev(R * d.w.idx.n * 4));
+  rs.attn = static_cast<bf16 *>(dev(R * s.o_k() * 2));
+  rs.partial = static_cast<float *>(dev(R * H * 4));
+  rs.q = static_cast<bf16 *>(dev(R * s.attn_hq() * 256 * 2));
+  rs.iq = static_cast<bf16 *>(dev(R * 4 * 128 * 2));
+  rs.nblk = static_cast<int32_t *>(dev(R * 4));
+  rs.sel = static_cast<int32_t *>(dev(R * 512 * 4));
+  rs.sel_n = static_cast<int32_t *>(dev(R * 4));
+  rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(kCap) / 4 * B * 4));
+  rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
+  if (xmx) {
+    if (!k::qsa_pf_xmx_fits(s)) throw std::runtime_error("test_rows_members: the xmx kernel has no instance for this shape");
+    rs.xmx_qcodes = static_cast<uint8_t *>(dev(k::qsa_pf_xmx_qcode_bytes(s, B)));
+    rs.prefill_attn = k::QsaPrefillAttn::xmx;
+  }
+  std::mt19937 rng(9700);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<uint16_t> X(R * H);
+  for (auto &v : X) v = k::bf16_bits(bfr(nd(rng)));
+  const bf16 *x = reinterpret_cast<const bf16 *>(up(f, 0, X, d.mem));
+  auto *out = static_cast<bf16 *>(dev(R * H * 2));
+  auto *pos = static_cast<int32_t *>(dev(k::kSegRec * 4));
+  std::vector<int32_t> words;
+  std::vector<k::QsaMember> members;
+  std::vector<size_t> word0;
+  int row = 0;
+  for (const Seq &q : seqs) {
+    word0.push_back(words.size());
+    for (int sl = 0; sl < (q.rows + 3) / 4; ++sl) {
+      std::array<int32_t, k::kSegRec> rec{};
+      rec[k::kSegPos] = q.pos + 4 * sl;
+      rec[k::kSegSlot] = q.slot;
+      words.insert(words.end(), rec.begin(), rec.end());
+    }
+    members.push_back({.row0 = row, .rows = q.rows, .pos0 = q.pos});
+    row += q.rows;
+  }
+  const int32_t *wd = up(f, 0, words, d.mem);
+  for (size_t i = 0; i < members.size(); ++i) members[i].words = wd + word0[i];
+  struct Got {
+    std::vector<uint8_t> k, v, kc, ring;
+    std::vector<float> ks, vs;
+    std::vector<uint16_t> attn, out;
+    bool operator==(const Got &) const = default;
+  };
+  auto run = [&](bool shared) {
+    d.q->memset(d.c.k, 0xA5, P * k::qsa_page_kv_bytes(s));
+    d.q->memset(d.c.v, 0xA5, P * k::qsa_page_v_bytes(s));
+    d.q->memset(d.c.ks, 0xA5, P * k::qsa_page_scale_floats(s) * 4);
+    d.q->memset(d.c.vs, 0xA5, P * k::qsa_page_vscale_floats(s) * 4);
+    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+    d.q->memset(all.ring, 0xA5, rings * 2);
+    d.q->memset(rs.attn, 0xA5, R * s.o_k() * 2);
+    d.q->memset(out, 0xA5, R * H * 2).wait();
+    for (const Seq &q : seqs)  // what each sequence holds before the call
+      for (int p = 0; p < q.pos; p += 4) {
+        const int n = std::min(4, q.pos - p);
+        std::array<int32_t, k::kSegRec> rec{};
+        rec[k::kSegPos] = p;
+        rec[k::kSegSlot] = q.slot;
+        const auto xb = bits(make_x(H, 52000u + 5000u * static_cast<uint32_t>(q.slot) + static_cast<uint32_t>(p)));
+        d.q->memcpy(pos, rec.data(), sizeof rec).wait();
+        d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+        k::qsa_decode(*d.q, s, n, d.x, d.w, all, d.rope, k::QsaStep{pos, p + n, k::kSegRec, n}, d.sc, nullptr, 0, d.out);
+        d.q->wait_and_throw();
+      }
+    if (shared) {
+      k::qsa_rows(*d.q, s, M, x, d.w, all, d.rope, wd, k::kSegRec, 0, d.sc, rs, nullptr, 0, out, std::nullopt, members);
+    } else {
+      for (const k::QsaMember &mb : members) {
+        const size_t r0 = static_cast<size_t>(mb.row0);
+        k::QsaRowsScratch own = rs;
+        own.attn += r0 * s.o_k();
+        k::qsa_rows(*d.q, s, mb.rows, x + r0 * H, d.w, all, d.rope, mb.words, k::kSegRec, mb.pos0, d.sc, own, nullptr, 0, out + r0 * H);
+      }
+    }
+    d.q->wait_and_throw();
+    return Got{.k = rd(*d.q, d.c.k, P * k::qsa_page_kv_bytes(s)),
+               .v = rd(*d.q, d.c.v, P * k::qsa_page_v_bytes(s)),
+               .kc = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems() * 2),
+               .ring = rd(*d.q, reinterpret_cast<const uint8_t *>(all.ring), rings * 2),
+               .ks = rd(*d.q, d.c.ks, P * k::qsa_page_scale_floats(s)),
+               .vs = rd(*d.q, d.c.vs, P * k::qsa_page_vscale_floats(s)),
+               .attn = rd(*d.q, reinterpret_cast<const uint16_t *>(rs.attn), R * s.o_k()),
+               .out = rd(*d.q, reinterpret_cast<const uint16_t *>(out), R * H)};
+  };
+  const Got alone = run(false), shared = run(true);
+  const auto bytes = [](const std::vector<float> &a, const std::vector<float> &b) { return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0; };
+  const std::string who = std::string(tag) + " " + kv_name(kv) + " KV" + (xmx ? ", xmx" : "") + ", qsa_rows of " + std::to_string(seqs.size()) + " sequences, " + std::to_string(M) + " rows: ";
+  expect(shared.attn == alone.attn && shared.out == alone.out, who + "the o_proj input and out == each sequence's own call, bit for bit");
+  expect(shared.k == alone.k && shared.v == alone.v && bytes(shared.ks, alone.ks) && bytes(shared.vs, alone.vs) && shared.kc == alone.kc && shared.ring == alone.ring,
+         who + "the cache of every slot == after each sequence's own call");
+  auto refused = [&](std::vector<k::QsaMember> mem) {
+    try {
+      k::qsa_rows(*d.q, s, M, x, d.w, all, d.rope, wd, k::kSegRec, 0, d.sc, rs, nullptr, 0, out, std::nullopt, mem);
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  auto deep = members, gap = members;
+  deep.back().pos0 += 4;
+  gap.back().row0 += 1;
+  expect(refused(deep) && refused(gap), who + "a sequence that would need the selection, and a gap between the rows, are refused");
+  free_card(f, d);
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -2240,6 +2374,14 @@ int main() {
         test_rows_cards(f4, kv, 2000, 300, true, true);
       }
       test_rows_cards(f4, k::QsaKv::i8v4, 0, 300, true, true);
+    }
+    if (section("members")) {  // one prompt call for several sequences
+      const Model m12 = make_model(2560, 21, 12), m16 = make_model(2048, 31, 16);  // 6 and 8 q heads per kv head
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows_members(f, model, kv, false, "model dims,");
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+        test_rows_members(f, m12, kv, true, "group 6,");
+        test_rows_members(f, m16, kv, true, "group 8,");
+      }
     }
     if (section("rows")) {
       const Model im = make_int_model(2560, 23);

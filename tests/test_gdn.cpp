@@ -1730,6 +1730,147 @@ void test_tree8_save_paths(xenithium::Fabric &f, const Model &m, const char *tag
 
 }  // namespace
 
+// A prompt call of several sequences: gdn_rows_qkvz over all rows, gdn_rows per sequence on its own state with its rows of
+// the projection (qkvz_ready) and out_later, gdn_rows_out over all rows, against each sequence's own gdn_rows: out, y, the
+// committed S and window, bit for bit. Sequences: fresh, with three pending rows, in the middle of a 64-row chunk.
+// owners: on W8A8 per row with x quantised and a | b dotted beforehand, as the rows' owner cards make them.
+void test_rows_members(xenithium::Fabric &f, const Model &m, const char *tag, bool owners) {
+  struct Seq {
+    int rows, accept, pos;  // pos: its first new row's position
+  };
+  const std::vector<Seq> seqs = {{70, 0, 0}, {64, 3, 3}, {129, 0, 40}, {98, 2, 130}};
+  const int M = 70 + 64 + 129 + 98;
+  Card d = make_card(f, 0, m, 1);
+  auto &q = *d.q;
+  const size_t H = static_cast<size_t>(d.s.hidden), VW = static_cast<size_t>(d.s.val_w()), R = static_cast<size_t>(M), ldy = static_cast<size_t>(d.w.qkvz.n),
+               abn = static_cast<size_t>(d.s.ab_n());
+  auto dev = [&](size_t bytes) {
+    void *p = f.alloc(0, std::max<size_t>(bytes, 64));
+    d.mem.push_back(p);
+    return p;
+  };
+  k::GdnRowsScratch rs;
+  const auto z = k::gdn_rows_sizes(d.s, d.w.qkvz.n, M);
+  rs.yq = static_cast<float *>(dev(z.yq * 4));
+  rs.ab = static_cast<float *>(dev(z.ab * 4));
+  rs.cv = static_cast<float *>(dev(z.cv * 4));
+  rs.qn = static_cast<float *>(dev(z.qk * 4));
+  rs.kn = static_cast<float *>(dev(z.qk * 4));
+  rs.gate = static_cast<float *>(dev(z.gate * 4));
+  rs.lgate = static_cast<float *>(dev(z.lgate * 4));
+  const auto zs = k::gdn_scan_sizes(d.s, M);
+  for (bf16 **p : {&rs.scan.wk, &rs.scan.qg, &rs.scan.kt, &rs.scan.kt_lo}) *p = static_cast<bf16 *>(dev(zs.wk * 2));
+  rs.scan.mt = static_cast<bf16 *>(dev(zs.mt * 2));
+  rs.scan.uv = static_cast<float *>(dev(zs.uv * 4));
+  rs.scan.gc = static_cast<float *>(dev(zs.gc * 4));
+  rs.o = static_cast<bf16 *>(dev(z.o * 2));
+  rs.y = static_cast<bf16 *>(dev(z.o * 2));
+  rs.partial = static_cast<float *>(dev(z.partial * 4));
+  const int widest = static_cast<int>(std::max(H, VW));
+  k::PfA8 given{};
+  float *ab = nullptr;
+  if (owners) {
+    rs.a8 = {.q = static_cast<int8_t *>(dev(R * static_cast<size_t>(widest))), .s = static_cast<float *>(dev(k::pf_a8_scales(M, widest) * 4)), .row = true};
+    given = {.q = static_cast<int8_t *>(dev(R * H)), .s = static_cast<float *>(dev(k::pf_a8_scales(M, d.s.hidden) * 4)), .row = true, .ready = true};
+    ab = static_cast<float *>(dev(R * abn * 4));
+  }
+  std::mt19937 rng(7900);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> xv(R * H);
+  for (float &v : xv) v = bfr(nd(rng));
+  const bf16 *x = reinterpret_cast<const bf16 *>(up(f, 0, bits(xv), d.mem));
+  auto *out = static_cast<bf16 *>(dev(R * H * 2));
+  // each sequence's state after one 4-row step of its own: S, both windows, the pending logs
+  const size_t nS = k::gdn_S_elems(d.s), nW = k::gdn_win_elems(d.s);
+  struct State {
+    k::GdnState st;
+    std::vector<float> S, y, ab;
+    std::vector<uint16_t> win;
+  };
+  std::vector<State> states;
+  for (size_t i = 0; i < seqs.size(); ++i) {
+    State &t = states.emplace_back();
+    t.st.S = static_cast<float *>(dev(nS * 4));
+    for (int p = 0; p < 2; ++p) {
+      t.st.win[p] = static_cast<bf16 *>(dev(nW * 2));
+      t.st.y[p] = static_cast<float *>(dev(4 * ldy * 4));
+      t.st.ab[p] = static_cast<float *>(dev(4 * abn * 4));
+    }
+    t.st.accept = up(f, 0, std::vector<int32_t>{0}, d.mem);
+    k::gdn_state_reset(q, d.s, t.st).wait();
+    const auto h = bits(make_x(d.s.hidden, 8800u + static_cast<uint32_t>(i)));
+    q.memcpy(d.x, h.data(), h.size() * 2).wait();
+    k::gdn_decode(q, d.s, 4, d.x, d.w, t.st, 0, d.sc, nullptr, 0, d.out);
+    q.wait_and_throw();
+    t.S = rd(q, t.st.S, nS);
+    t.win = rd(q, reinterpret_cast<const uint16_t *>(t.st.win[0]), nW);
+    q.memcpy(const_cast<int32_t *>(t.st.accept), &seqs[i].accept, 4).wait();
+  }
+  struct Got {
+    std::vector<float> out, y;
+    std::vector<std::vector<float>> S, win;
+    bool operator==(const Got &) const = default;
+  };
+  auto run = [&](bool shared) {
+    for (State &t : states) {
+      q.memcpy(t.st.S, t.S.data(), nS * 4);
+      q.memcpy(t.st.win[0], t.win.data(), nW * 2);
+      q.memset(t.st.win[1], 0xA5, nW * 2).wait();
+    }
+    q.memset(out, 0xA5, R * H * 2);
+    q.memset(rs.y, 0xA5, R * VW * 2).wait();
+    k::GdnRowsScratch call = rs;
+    if (owners) {
+      k::pf_a8_quantize(q, M, x, d.s.hidden, d.s.hidden, given);
+      k::gdn_rows_ab(q, d.s, M, x, d.w, ab, d.s.ab_n());
+    }
+    if (shared) {
+      if (owners) call.x8 = given;
+      k::gdn_rows_qkvz(q, d.s, M, x, d.w, call);
+      call.x8 = {};
+    }
+    size_t r0 = 0;
+    for (size_t i = 0; i < seqs.size(); ++i) {
+      const k::GdnState &t = states[i].st;
+      k::GdnRowsState st;
+      st.S = t.S;
+      st.win_in = t.win[0], st.win_out = t.win[1];
+      st.log_y = t.y[0], st.log_ab = t.ab[0];
+      st.accept = t.accept;
+      st.pos = seqs[i].pos;
+      k::GdnRowsScratch own = call;
+      own.y += r0 * VW;
+      if (owners) {
+        own.ab_in = ab + r0 * abn;
+        own.ab_ld = d.s.ab_n();
+      }
+      if (shared) {
+        own.yq += r0 * ldy;
+        own.qkvz_ready = own.out_later = true;
+      } else {
+        own.out_later = true;  // (y stays readable: one card's norm otherwise ends in the out GEMM's codes)
+        if (owners) own.x8 = {.q = given.q + r0 * H, .s = given.s + r0, .row = true, .ready = true};
+      }
+      k::gdn_rows(q, d.s, seqs[i].rows, x + r0 * H, d.w, st, own, nullptr, 0, out + r0 * H);
+      if (!shared) k::gdn_rows_out(q, d.s, seqs[i].rows, d.w, own, nullptr, 0, out + r0 * H);
+      r0 += static_cast<size_t>(seqs[i].rows);
+    }
+    if (shared) k::gdn_rows_out(q, d.s, M, d.w, call, nullptr, 0, out);
+    q.wait_and_throw();
+    Got g{.out = rd16(q, out, R * H), .y = rd16(q, rs.y, R * VW), .S = {}, .win = {}};
+    for (const State &t : states) {
+      g.S.push_back(rd(q, t.st.S, nS));
+      g.win.push_back(rd16(q, t.st.win[1], nW));
+    }
+    return g;
+  };
+  const Got alone = run(false), shared = run(true);
+  const std::string who = std::string(tag) + (owners ? ", W8A8 rows made by their owners" : "") + ": one call of " + std::to_string(seqs.size()) + " sequences, " + std::to_string(M) + " rows: ";
+  expect(shared.out == alone.out && shared.y == alone.y, who + "out and y == each sequence's own gdn_rows, bit for bit");
+  expect(shared.S == alone.S && shared.win == alone.win, who + "every sequence's S and window == after its own call");
+  free_card(f, d);
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -1793,6 +1934,11 @@ int main() {
     test_tree8(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)");
     test_tree8(f, make_model(2560, 4, 12, 32), "qwen38 TP4 card dims (h 2560, 4 key / 12 value heads)");
     test_tree8(f, make_model(2560, 4, 12, 32), "qwen38 TP4 card dims, every step's tree words", true);
+    for (const bool owners : {false, true}) {  // one prompt call for several sequences
+      test_rows_members(f, small, "small", owners);
+      test_rows_members(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)", owners);
+      test_rows_members(f, make_model(2560, 4, 12, 32), "qwen38 TP4 card dims (h 2560, 4 key / 12 value heads)", owners);
+    }
     for (int M : {1, 37, 300}) test_rows(f, small, "small", M);
     test_rows(f, model, "model dims", 64);
     test_rows(f, model, "model dims", 1030);  // the 8 x 8 a | b blocks (24 v heads a card) on every card
