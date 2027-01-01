@@ -58,7 +58,9 @@ constexpr Setting kEntries[] = {
          "`0`  whole chunks: the longest pauses, the fastest first token\n"
          "\n"
          "Gives (lower, above 0): + smoothness of the running streams.\n"
-         "Takes (lower, above 0): - time to first token of the new request."},
+         "Takes (lower, above 0): - time to first token of the new request.\n"
+         "Note: used only with `XEN_MAX_NUM_BATCHED_TOKENS` 0. qwen38: also not while `XEN_MAX_DECODE_GAP_MS` is on, nor on four cards with parts "
+         "(`XEN_PREFILL_PART_MS`)."},
     {.key = "XEN_MAX_NUM_BATCHED_TOKENS", .flag = "--max-num-batched-tokens", .label = "Prefill tokens per loop", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kMaxNumBatchedTokensChoices}, .bind = bind<&serve::Options::max_num_batched_tokens>(), .unit = "tokens", .value_hint = "N",
      .brief = "While other streams are generating, a prompt is read in calls of this many tokens less the rows the streams' own step carries (a token "
@@ -72,7 +74,8 @@ constexpr Setting kEntries[] = {
          "Gives (bigger): + prompt reading speed beside running streams.\n"
          "Takes (bigger): - smoothness of the running streams (they step once between calls).\n"
          "Note: replaces `--prefill-stall-ms` while above 0. Calls of a prompt read with nothing decoding stay whole chunks. The call stays a multiple of "
-         "64 tokens and within `--prefill-chunk`. Not used while `--max-decode-gap-ms` is above 0 (qwen38 on one and two cards: the default); set that to 0 for this budget."},
+         "64 tokens and within `--prefill-chunk`. Not used while `--max-decode-gap-ms` is above 0 (qwen38 on one and two cards: the default); set that to 0 for this budget. qwen38 on four cards: not used while `--prefill-part-ms` cuts the calls. "
+         "A request for prompt logprobs is the exception: its calls keep this budget."},
     {.key = "XEN_MAX_NUM_PARTIAL_PREFILLS", .flag = "--max-num-partial-prefills", .label = "Prompts in flight", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 64, .choices = kMaxNumPartialPrefillsChoices}, .bind = bind<&serve::Options::max_num_partial_prefills>(), .unit = "prompts",
      .value_hint = "N",
@@ -110,6 +113,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (shorter parts): + smoothness and speed of the running streams.\n"
          "Takes (shorter parts): - time to first token of the new request, growing with the number of running streams.\n"
+         "Note: `XEN_MAX_DECODE_GAP_MS` above 0 replaces it.\n"
          "Output: identical."},
     {.key = "XEN_MAX_DECODE_GAP_MS", .flag = "--max-decode-gap-ms", .label = "Longest pause of running streams", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = -1, .choices = kMaxDecodeGapMsChoices}, .bind = bind<&serve::Options::max_decode_gap_ms>(), .unit = "ms", .value_hint = "MS",
