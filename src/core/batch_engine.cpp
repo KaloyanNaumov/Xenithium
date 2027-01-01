@@ -2675,6 +2675,7 @@ void BatchEngine::loop() {
           if (active_[i]->id == id) {
             inputs_drop(id);
             if (pf_group_leave(id)) {
+              active_[i]->aborted = true;  // the call moved its slot on by rows the request does not count: no live state to continue
             } else if (pf_pend_.active && pf_pend_.id == id) {  // its split prefill call ends here
               m_.prefill_abort();
               pf_pend_.active = false;
