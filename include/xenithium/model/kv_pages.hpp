@@ -74,11 +74,17 @@ class KvPages {
   int64_t free_tokens() const { return shared_ ? static_cast<int64_t>(free_.size()) * kPageTokens : 0; }
   // the lend limit: free pages below it, the lowest page from which every page up is free
   int limit() const { return limit_; }
-  int free_below_limit() const {
+  int free_below_limit() const { return free_below(limit_); }
+  int free_below(int page) const {
     if (!shared_) return 0;
-    if (limit_ >= pool_pages_) return static_cast<int>(free_.size());
-    // free_ is sorted descending (unscrambled): the pages < limit are its tail
-    return static_cast<int>(free_.end() - std::upper_bound(free_.begin(), free_.end(), limit_, std::greater<int32_t>()));
+    if (page >= pool_pages_) return static_cast<int>(free_.size());
+    // free_ is sorted descending (unscrambled): the pages < page are its tail
+    return static_cast<int>(free_.end() - std::upper_bound(free_.begin(), free_.end(), page, std::greater<int32_t>()));
+  }
+  bool holds_from(int slot, int page_from) const {  // a page at or above page_from
+    for (int i = 0; i < held_pages(slot); ++i)
+      if (page(slot, i) >= page_from) return true;
+    return false;
   }
   int high_water() const {
     if (!shared_) return pool_pages_;

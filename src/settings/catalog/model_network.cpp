@@ -11,6 +11,7 @@ constexpr Choice kChatTemplateChoices[] = {{"auto", "auto (checkpoint template)"
     {"jinja", "checkpoint template only"}};
 constexpr Choice kHostChoices[] = {{"0.0.0.0", "0.0.0.0 (LAN)"}, {"127.0.0.1", "127.0.0.1 (this host)"}};
 constexpr Choice kVisionMaxPixelsChoices[] = {{"262144"}, {"1048576"}, {"4194304"}};
+constexpr Choice kVisionTowerChoices[] = {{"card", "on the cards"}, {"dynamic", "in host memory until an image comes"}};
 constexpr Choice kVisionImagesChoices[] = {{"4"}, {"16"}, {"64"}};
 constexpr Choice kMediaDomainsNames[] = {{"", "any host"}};
 constexpr Choice kVisionFfmpegNames[] = {{"", "off (no video)"}};
@@ -87,6 +88,20 @@ constexpr Setting kEntries[] = {
          "Gives (larger): + detail the model can read in an image.\n"
          "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.9-1.0 GiB per card at 1,048,576, 1.0-1.2 GiB "
          "at 4,194,304, less with more cards (on the 27B from the auto KV pool)."},
+    {.key = "XEN_VISION_TOWER", .flag = "--vision-tower", .label = "Image encoder waits", .group = Group::model_network, .kind = Kind::choice,
+     .bounds = {.choices = kVisionTowerChoices}, .bind = bind<&serve::Options::vision_tower>(), .value_hint = "card|dynamic",
+     .needs = {Capability::vision_tower_place}, .moves_memory = true, .file = FileScope::model,
+     .brief = "With image input on: where the image encoder is while no image needs it.\n"
+         "\n"
+         "`card`  on the cards, in VRAM of its own\n"
+         "`dynamic`  in host memory. For an image it goes onto the cards, into free pages of the KV pool, and leaves 30 s after the last one\n"
+         "\n"
+         "Gives (dynamic): + the encoder's VRAM on every card, for more hot experts or a larger auto KV pool.\n"
+         "Takes (dynamic): - the copy onto the cards for the first of a run of images. - while it is there, the experts KV lending keeps in those pages are read "
+         "from host memory. - an image waits while running requests fill the pool up to its place; cached conversations there are dropped for it. - host RAM "
+         "for its weights.\n"
+         "Output: identical: the same kernels run on the cards.\n"
+         "Needs: a shared KV pool large enough to hold the encoder beside the conversations; the start refuses a smaller one with the sizes."},
     {.key = "XEN_VISION_IMAGES", .flag = "--vision-images", .label = "Images kept encoded", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 256, .choices = kVisionImagesChoices}, .bind = bind<&serve::Options::vision_images>(), .value_hint = "N",
      .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,

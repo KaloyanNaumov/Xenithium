@@ -1897,6 +1897,18 @@ void BatchEngine::inputs_part(double budget_ms) {
   in_pend_.reset();
 }
 
+bool BatchEngine::inputs_room(const std::vector<int32_t> &T) {
+  while (!m_.prefill_inputs_room(T.data(), static_cast<int>(T.size()))) {
+    if (std::any_of(active_.begin(), active_.end(), [&](const auto &r) { return m_.kv_blocks_inputs(r->slot); })) return false;
+    int victim = -1;
+    for (int s : free_slots_)
+      if (m_.kv_blocks_inputs(s) && (victim < 0 || pc_[static_cast<size_t>(s)].tick < pc_[static_cast<size_t>(victim)].tick)) victim = s;
+    if (victim < 0) return false;
+    pc_evict(victim);
+  }
+  return true;
+}
+
 void BatchEngine::inputs_drop(uint64_t id) {
   if (!in_pend_ || in_pend_->id != id) return;
   m_.prefill_inputs_abort();
@@ -2460,7 +2472,7 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
 
 int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cache, int64_t &start, int tier) {
   start = 0;
-  if (free_slots_.empty()) return -1;
+  if (free_slots_.empty() || !inputs_room(T)) return -1;
   if (!pc_on_) {  // the last free slot, a fresh sequence
     const int slot = free_slots_.back();
     if (kv_shared_ && !m_.kv_reserve(slot, need)) return -1;
@@ -2640,7 +2652,8 @@ void BatchEngine::loop() {
             std::lock_guard<std::mutex> l2(mu_);
             if (stop_ || !submits_.empty() || !cancels_.empty()) break;
           } while (n > 0);
-          const double w = lend_park_wait_s();
+          double w = lend_park_wait_s();
+          if (const double due = m_.idle_work_in_s(); due >= 0) w = w < 0 ? due : std::min(w, due);
           lk.lock();
           auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
           if (w < 0) {

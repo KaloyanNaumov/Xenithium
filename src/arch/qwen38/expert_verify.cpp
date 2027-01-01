@@ -32,6 +32,7 @@ Model::RelocatedBlobs Model::verify_relocated_blobs() {
   for (int c = 0; c < nc_; ++c) {
     const Card &K = *cards_[static_cast<size_t>(c)];
     for (int k = 0; k < lend_n_; ++k) {  // the lent slots in use
+      if (!lent(k)) continue;
       const auto &slot = lend_.slots()[static_cast<size_t>(k)];
       const auto [layer, e] = lend_cand_[static_cast<size_t>(k)];
       r.mismatches += same(c, lend_buf_[c][static_cast<size_t>(slot.buf)] + slot.off, layer, e) ? 0 : 1;

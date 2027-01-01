@@ -266,6 +266,17 @@ class ImageStore {
     ahead_log_.reset();
   }
 
+  Tower &tower() { return *tower_; }
+
+  // Any thread: whether tokens[0, m) name an image that is not encoded yet.
+  bool names_unencoded(const int32_t *tokens, int m) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return std::any_of(tokens, tokens + m, [&](int32_t t) {
+      const Entry *e = entry_of(t);
+      return e && !e->encoded;
+    });
+  }
+
   // Any thread: the image a virtual id names (its first id, tokens and merged grid: the M-RoPE geometry); false = none.
   bool image(int64_t id, model::MropeImage &out) const {
     std::lock_guard<std::mutex> lk(mu_);

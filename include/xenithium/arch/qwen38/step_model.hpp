@@ -207,8 +207,13 @@ class StepModelAdapter final : public core::StepModel {
   void kv_release(int slot) override { m_.kv_release(slot); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     const int p = m_.snap_prepin(1);
-    return p ? p : m_.lend_idle(budget);
+    if (p) return p;
+    if (const int v = m_.vision_tend(budget)) return v;  // then the image encoder's time in the pool
+    return m_.lend_idle(budget);
   }
+  double idle_work_in_s() const override { return m_.vision_due_s(); }
+  bool prefill_inputs_room(const int32_t *tokens, int n) override { return m_.vision_room(tokens, n); }
+  bool kv_blocks_inputs(int slot) const override { return m_.blocks_vision(slot); }
   bool kv_blocks_lend(int slot) const override { return m_.kv_blocks_lend(slot); }
   bool kv_reserve_lends(int slot, int64_t tokens) const override { return m_.kv_reserve_lends(slot, tokens); }
   int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }

@@ -105,11 +105,13 @@ struct VisionPlan {
   int64_t rows = 0;
   std::vector<double> gib;     // per card
   std::vector<size_t> bytes;   // per card (the same, in bytes: what ModelOptions::later_bytes keeps free)
+  double host_gib = 0;  // --vision-tower dynamic: the encoder's weights in host memory; `gib` is then the image rows alone
   double max_gib() const { return gib.empty() ? 0.0 : *std::max_element(gib.begin(), gib.end()); }
 };
 VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards);
 // The tower + store of a plan on the fabric (after the model loaded), the store's cap set, the load line logged.
-std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab);
+// lent: VisionTowerOptions::lent (--vision-tower dynamic).
+std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab, std::vector<std::vector<void *>> lent = {});
 
 // The MediaHook over an arch's VisionStore: the image processor (model:preprocess at the store's max_pixels)
 // on the server's prepare thread, then the store's registration (400 for an image the rows can never hold, 503 while

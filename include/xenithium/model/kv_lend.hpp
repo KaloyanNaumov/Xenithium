@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -94,7 +95,26 @@ class KvLendRegions {
     }
   }
 
+  // The same in the caller's order, but cut largest item first: the small ones then fill the buffers the large ones leave.
+  static KvLendRegions largest_first(const std::vector<size_t> &page_bytes, int pool_pages, const std::vector<size_t> &sizes, size_t align) {
+    std::vector<size_t> order(sizes.size()), sorted;
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return sizes[a] > sizes[b]; });
+    for (const size_t i : order) sorted.push_back(sizes[i]);
+    const KvLendRegions cut(page_bytes, pool_pages, sorted, align);
+    KvLendRegions out;
+    out.regions_.resize(sizes.size());
+    for (size_t i = 0; i < order.size(); ++i) out.regions_[order[i]] = cut.regions_[i];
+    return out;
+  }
+
   const std::vector<Region> &regions() const { return regions_; }
+  // the page from which every region is free of KV; 0: an item has none
+  int first_page() const {
+    int w = regions_.empty() ? 0 : regions_[0].min_page;
+    for (const Region &r : regions_) w = std::min(w, r.min_page);
+    return w;
+  }
   size_t size() const { return regions_.size(); }
   bool usable(size_t i, int limit) const { return regions_[i].buf >= 0 && regions_[i].min_page >= limit; }
   int lent(int limit) const {

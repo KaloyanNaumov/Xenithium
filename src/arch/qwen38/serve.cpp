@@ -372,7 +372,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
                                           .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
-                   .process_gib = util::kLoadHostOverheadGib,
+                   .process_gib = util::kLoadHostOverheadGib + vision_plan(o, cfg).host_gib,
                    .keep_gib = util::kHostKeepGib,
                    // the reader holds at most kExpertReadAhead layers (fewer on a host with less than four times that free)
                    .load_peak_gib = (reads_experts_ahead(o.model_dir, c, mo.moe_tp, mo.expert_spans)
@@ -550,7 +550,9 @@ class Backend final : public serve::Backend {
     serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), m.cards() > 1 ? static_cast<double>(m.snap_bytes(1)) : 0.0, o_, false,
                             std::max(0, m.cards() - 2));  // TP4
     if (const serve::VisionPlan vp = vision_plan(o_, cfg); vp.on) {  // the tower in the VRAM the reserve kept
-      vis_ = serve::load_vision(*fab_, o_, vp, m.config().vocab);
+      std::vector<std::vector<void *>> lent;
+      if (o_.vision_tower == "dynamic") lent = model_->lend_vision(arch::VisionTower::buffers(vp.vc, vp.max_patches, m.cards()));
+      vis_ = serve::load_vision(*fab_, o_, vp, m.config().vocab, std::move(lent));
       model_->set_vision(vis_.get());
       hook_ = serve::make_vision_hook(*vis_, o_);
     }

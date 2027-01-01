@@ -1,9 +1,11 @@
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <thread>
 #include <filesystem>
+#include <format>
 #include <future>
 #include <chrono>
 #include <cmath>
@@ -1260,14 +1262,39 @@ bool Model::kv_reserve(int slot, int64_t tokens) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   if (tokens > cap_) return false;
   if (!kvp_.reserve(slot, tokens)) {
+    if (vt_in_ && kvp_.free_below(vt_page_) < kvp_.pages_short(slot, tokens)) vision_leave();
     // pages past the lend limit come back from the lent experts first
-    if (!lend_st_.on || !lend_raise(kvp_.pages_short(slot, tokens)) || !kvp_.reserve(slot, tokens)) return false;
+    if ((lend_st_.on && !lend_raise(kvp_.pages_short(slot, tokens))) || !kvp_.reserve(slot, tokens)) return false;
   }
   kv_upload();
   return true;
 }
 
 // ---- KV lending ----
+
+std::vector<Model::PoolBuffer> Model::pool_buffers(int c) const {
+  std::vector<PoolBuffer> out;
+  const auto add = [&](void *p, size_t page_bytes) {
+    if (!p || page_bytes == 0) return;
+    if (reinterpret_cast<uintptr_t>(p) % 1024) throw std::logic_error("qwen38 model: a KV pool buffer is not 1 KiB aligned");
+    out.push_back({static_cast<uint8_t *>(p), page_bytes});
+  };
+  const auto add_cache = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
+    add(cc.k, k::qsa_page_kv_bytes(sh));
+    add(cc.v, k::qsa_page_v_bytes(sh));
+    add(cc.ks, k::qsa_page_scale_floats(sh) * 4);
+    add(cc.vs, k::qsa_page_vscale_floats(sh) * 4);
+    add(cc.kc, k::qsa_page_kc_elems() * 2);
+  };
+  const Card &K = *cards_[static_cast<size_t>(c)];
+  for (int l : qs_.layers) add_cache(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
+  if (mtp_) {
+    auto sh = qs_.shape_of(c);
+    sh.kv = opt_.mtp_kv;
+    add_cache(mtp_->cards[static_cast<size_t>(c)].qc, sh);
+  }
+  return out;
+}
 
 void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank) {
   ls_.kv_lend = "off";
@@ -1281,26 +1308,7 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   std::vector<size_t> pb;
   for (int c = 0; c < nc_; ++c) {
     std::vector<size_t> bytes;
-    auto add = [&](void *p, size_t b) {
-      if (!p || b == 0) return;
-      if (reinterpret_cast<uintptr_t>(p) % 1024) throw std::logic_error("qwen38 model: a KV pool buffer is not 1 KiB aligned");
-      lend_buf_[c].push_back(static_cast<uint8_t *>(p));
-      bytes.push_back(b);
-    };
-    auto add_cache = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
-      add(cc.k, k::qsa_page_kv_bytes(sh));
-      add(cc.v, k::qsa_page_v_bytes(sh));
-      add(cc.ks, k::qsa_page_scale_floats(sh) * 4);
-      add(cc.vs, k::qsa_page_vscale_floats(sh) * 4);
-      add(cc.kc, k::qsa_page_kc_elems() * 2);
-    };
-    const Card &K = *cards_[static_cast<size_t>(c)];
-    for (int l : qs_.layers) add_cache(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
-    if (mtp_) {
-      auto sh = qs_.shape_of(c);
-      sh.kv = opt_.mtp_kv;
-      add_cache(mtp_->cards[static_cast<size_t>(c)].qc, sh);
-    }
+    for (const PoolBuffer &b : pool_buffers(c)) lend_buf_[c].push_back(b.base), bytes.push_back(b.page_bytes);
     if (c == 0) pb = bytes;
     else if (bytes != pb) return refuse("the cards' pools differ");
   }
@@ -1351,20 +1359,40 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
 }
 
 void Model::lend_copy(int from, int to) {
-  const int per = experts_->per_card();
   for (int k = from; k < to; ++k) {
-    const auto &sl = lend_.slots()[static_cast<size_t>(k)];
-    const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
-    const size_t e = static_cast<size_t>(l) * per + i;
-    for (int c = 0; c < nc_; ++c) {
-      uint8_t *dst = lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
-      fab_.compute(c).memcpy(dst, experts_->blob(l, i, nullptr, c), experts_->stride(c));  // pinned host copy -> the free pages
-      tab_host_[c][e] = dst;
-      if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
-    }
-    cache_release(e);
+    if (vt_in_ && lend_way_[static_cast<size_t>(k)]) lend_out_[static_cast<size_t>(k)] = 1, ++lend_out_n_;  // the encoder lies there
+    else lend_put(k);
   }
   lend_st_.filled += static_cast<uint64_t>(std::max(0, to - from));
+}
+
+void Model::lend_put(int k) {
+  const auto &sl = lend_.slots()[static_cast<size_t>(k)];
+  const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
+  const size_t e = static_cast<size_t>(l) * experts_->per_card() + i;
+  for (int c = 0; c < nc_; ++c) {
+    uint8_t *dst = lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
+    fab_.compute(c).memcpy(dst, experts_->blob(l, i, nullptr, c), experts_->stride(c));  // pinned host copy -> the free pages
+    tab_host_[c][e] = dst;
+    if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
+  }
+  cache_release(e);
+}
+
+void Model::lend_take(int k) {
+  const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
+  const size_t e = static_cast<size_t>(l) * experts_->per_card() + i;
+  for (int c = 0; c < nc_; ++c) {
+    tab_host_[c][e] = experts_->blob(l, i, nullptr, c);  // the host copy (pinned, kept)
+    if (!cold_host_[c].empty()) cold_host_[c][e] = cold_orig_[c][e];
+  }
+}
+
+void Model::lend_drain() {
+  for (int c = 0; c < nc_; ++c) {
+    fab_.compute(c).wait();
+    if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+  }
 }
 
 void Model::lend_upload() {
@@ -1380,29 +1408,19 @@ void Model::lend_upload() {
 bool Model::lend_raise(int short_pages) {
   if (short_pages <= 0) return true;
   const auto t0 = std::chrono::steady_clock::now();
-  const int PP = kvp_.pool_pages();
+  const int PP = lend_top();
   if (kvp_.limit() >= PP) return false;
   // pages [limit, want) are all free (no KV past the limit): they cover the shortfall
   const int want = std::min(PP, kvp_.limit() + (short_pages - kvp_.free_below_limit()) + lend_keep_pages_);
   const int keep = std::min(lend_n_, lend_.usable(want));
-  // every kernel that may read a blob being evicted runs before the KV writes into its slot: drain both cards
-  for (int c = 0; c < nc_; ++c) {
-    fab_.compute(c).wait();
-    if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
-  }
-  const int per = experts_->per_card();
-  for (int k = keep; k < lend_n_; ++k) {
-    const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
-    const size_t e = static_cast<size_t>(l) * per + i;
-    for (int c = 0; c < nc_; ++c) {
-      tab_host_[c][e] = experts_->blob(l, i, nullptr, c);  // the host copy (pinned, kept)
-      if (!cold_host_[c].empty()) cold_host_[c][e] = cold_orig_[c][e];
-    }
-  }
+  lend_drain();  // every kernel that may read a blob being evicted runs before the KV writes into its slot
+  for (int k = keep; k < lend_n_; ++k)
+    if (lent(k)) lend_take(k);
+    else lend_out_[static_cast<size_t>(k)] = 0, --lend_out_n_;
   lend_st_.evicted += static_cast<uint64_t>(lend_n_ - keep);
   lend_n_ = keep;
   lend_upload();
-  kvp_.set_limit(std::max(want, lend_.limit_for(keep, PP)));
+  kvp_.set_limit(std::min(PP, std::max(want, lend_.limit_for(keep, PP))));
   lend_st_.raises++;
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   lend_st_.raise_ms += ms;
@@ -1424,7 +1442,7 @@ int Model::lend_idle(int max_blobs) {
   const auto t0 = std::chrono::steady_clock::now();
   // the limit first (above the held pages: no KV there now; kernels still in flight on freed pages run before the copies
   // on the same in-order queues), then the copies, then the table
-  if (!kvp_.set_limit(std::max(lend_keep_pages_, lend_.limit_for(lend_n_ + n, kvp_.pool_pages())))) return 0;
+  if (!kvp_.set_limit(std::min(lend_top(), std::max(lend_keep_pages_, lend_.limit_for(lend_n_ + n, kvp_.pool_pages()))))) return 0;
   lend_copy(lend_n_, lend_n_ + n);
   lend_n_ += n;
   lend_upload();
@@ -1450,9 +1468,106 @@ bool Model::kv_reserve_lends(int slot, int64_t tokens) const {
   return kvp_.pages_short(slot, tokens) > kvp_.free_below_limit();
 }
 
+// ---- the image encoder's place in the pool (--vision-tower dynamic) ----
+
+std::vector<std::vector<void *>> Model::lend_vision(const std::vector<size_t> &sizes) {
+  const auto refuse = [](const std::string &why) { throw std::runtime_error("--vision-tower dynamic: " + why + "; use --vision-tower card"); };
+  if (!kvp_.shared() || opt_.kv_pool_scramble) refuse("the image encoder goes into the free pages of a shared KV pool (--kv-pool-tokens), and this pool is not one");
+  std::vector<size_t> page_bytes;
+  const auto first = pool_buffers(0);
+  for (const PoolBuffer &b : first) page_bytes.push_back(b.page_bytes);
+  constexpr size_t kAlign = 4096;  // as an allocation of its own
+  const int PP = kvp_.pool_pages();
+  const auto lay = model::KvLendRegions::largest_first(page_bytes, PP, sizes, kAlign);
+  const int least = std::max(1, std::max(lend_keep_pages_, model::KvPages::pages_for(2 * static_cast<int64_t>(opt_.prefill_chunk))));
+  const size_t all = std::accumulate(sizes.begin(), sizes.end(), size_t{0}), pool = static_cast<size_t>(PP) * std::accumulate(page_bytes.begin(), page_bytes.end(), size_t{0});
+  if (lay.first_page() < least)
+    refuse(std::format("the image encoder takes {:.2f} GiB per card, and the KV pool of {} tokens ({:.2f} GiB per card) has to keep {} tokens beside it", static_cast<double>(all) / kGiB,
+                       kvp_.pool_tokens(), static_cast<double>(pool) / kGiB, static_cast<int64_t>(least) * model::KvPages::kPageTokens));
+  std::vector<std::vector<void *>> at;
+  for (int c = 0; c < nc_; ++c) {
+    const auto bufs = pool_buffers(c);
+    if (bufs.size() != first.size()) refuse("the cards' KV pools differ");
+    auto &row = at.emplace_back();
+    for (const auto &g : lay.regions()) {
+      if (reinterpret_cast<uintptr_t>(bufs[static_cast<size_t>(g.buf)].base) % kAlign) throw std::logic_error("qwen38 model: a KV pool buffer is not page aligned");
+      row.push_back(bufs[static_cast<size_t>(g.buf)].base + g.off);
+    }
+  }
+  vt_page_ = lay.first_page();
+  int way = 0;
+  if (lend_st_.on) {
+    lend_way_.assign(lend_cand_.size(), 0), lend_out_.assign(lend_cand_.size(), 0);
+    const size_t stride = experts_->stride_max();
+    for (size_t k = 0; k < lend_cand_.size(); ++k) {
+      const auto &s = lend_.slots()[k];
+      for (const auto &g : lay.regions())
+        if (g.buf == s.buf && s.off < g.off + g.bytes && g.off < s.off + stride) lend_way_[k] = 1;
+      way += lend_way_[k];
+    }
+  }
+  std::fprintf(stderr, "qwen38: the image encoder's place is the KV pool from %lld tokens up (%.2f GiB per card); %d of %zu lent experts make way for it\n",
+               static_cast<long long>(vt_page_) * model::KvPages::kPageTokens, static_cast<double>(all) / kGiB, way, lend_cand_.size());
+  return at;
+}
+
+bool Model::vision_room(const int32_t *tokens, int n) {
+  if (vt_page_ == 0 || !vis_ || !vis_->names_unencoded(tokens, n)) return true;
+  if (!vt_in_) {
+    if (kvp_.high_water() > vt_page_) return false;
+    lend_drain();
+    vt_in_ = true;
+    if (lend_st_.on) {
+      for (int k = 0; k < lend_n_; ++k)
+        if (lend_way_[static_cast<size_t>(k)] && lent(k)) lend_take(k), lend_out_[static_cast<size_t>(k)] = 1, ++lend_out_n_;
+      lend_upload();
+    }
+    kvp_.set_limit(std::min(kvp_.limit(), vt_page_));
+    vis_->tower().enter();
+    std::fprintf(stderr, "qwen38: the image encoder takes its place: %d lent experts make way\n", lend_out_n_);
+  }
+  vt_used_ = std::chrono::steady_clock::now();
+  const int64_t V = vis_->vocab();
+  for (int i = 0; i < n; ++i)
+    if (tokens[i] >= V && (i == 0 || tokens[i] != tokens[i - 1] + 1) && std::ranges::find(vt_promised_, tokens[i]) == vt_promised_.end())
+      vt_promised_.push_back(tokens[i]);  // an image by its first token here
+  return true;
+}
+
+void Model::vision_leave() {
+  (void)vis_->encode_ahead(vt_promised_.data(), static_cast<int>(vt_promised_.size()));
+  if (!vis_->encode_advance(0)) throw std::logic_error("qwen38 model: an encode run whole stopped early");
+  vt_promised_.clear();
+  lend_drain();
+  vis_->tower().leave();
+  vt_in_ = false;
+  if (!lend_st_.on) kvp_.set_limit(kvp_.pool_pages());
+  std::fprintf(stderr, "qwen38: the image encoder left the KV pool\n");
+}
+
+int Model::vision_tend(int max_blobs) {
+  if (vt_in_) {
+    if (since_ms(vt_used_) < kVisionStayS * 1e3) return 0;
+    vision_leave();
+    return 1;
+  }
+  if (lend_out_n_ == 0) return 0;
+  lend_drain();
+  int n = 0;
+  for (int k = 0; k < lend_n_ && n < max_blobs; ++k)
+    if (lend_out_[static_cast<size_t>(k)]) lend_put(k), lend_out_[static_cast<size_t>(k)] = 0, --lend_out_n_, ++n;
+  lend_upload();
+  return n;
+}
+
+double Model::vision_due_s() const {
+  if (!vt_in_) return lend_out_n_ > 0 ? 0 : -1;
+  return std::max(0.0, kVisionStayS - since_ms(vt_used_) * 1e-3);
+}
+
 Model::LendStats Model::lend_stats() const {
   LendStats s = lend_st_;
-  s.lent = lend_n_;
+  s.lent = lend_n_ - lend_out_n_;
   s.limit_tokens = static_cast<int64_t>(kvp_.limit()) * model::KvPages::kPageTokens;
   return s;
 }
@@ -1823,6 +1938,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.wait = since_ms(t2);
   const HitsShare share(*this);  // one copy of the reads histogram for every tick below
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
+  if (vt_page_ > 0) (void)vision_tend(kVisionRefill);  // the image encoder leaves when its time is over, the experts it displaced return
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
   cache_tick();     // the decode expert cache's next stage (the same boundary)
   if (xs_on_) {     // XEN_EXPERT_STATS: the reads histogram classed every few steps
@@ -2972,7 +3088,7 @@ void Model::exchange_tick() {
         lend_pos_[ec] = -1;
       }
       for (int c = 0; c < nc_; ++c) {
-        if (k >= 0 && k < lend_n_) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], blob_bytes(c));
+        if (k >= 0 && lent(k)) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], blob_bytes(c));
         back[static_cast<size_t>(c)].push_back({x.host[c], x.vram[c], blob_bytes(c)});
       }
     }
@@ -2990,11 +3106,11 @@ void Model::exchange_tick() {
       for (const XSwap &x : xr_) {
         const size_t e = static_cast<size_t>(x.layer) * per + x.hot;
         const int k = lend_pos_[e];
-        const bool lent = k >= 0 && k < lend_n_;
-        uint8_t *at = lent ? lent_at(k, c) : x.host[c];
-        u[m++] = {at, static_cast<uint32_t>(e), lent ? 0u : 1u};
+        const bool in_pool = k >= 0 && lent(k);
+        uint8_t *at = in_pool ? lent_at(k, c) : x.host[c];
+        u[m++] = {at, static_cast<uint32_t>(e), in_pool ? 0u : 1u};
         experts_->relocate(c, x.layer, x.hot, x.host[c], false);
-        mirror_entry(c, e, at, lent ? 0 : 1);
+        mirror_entry(c, e, at, in_pool ? 0 : 1);
         if (!cold_orig_[c].empty()) cold_orig_[c][e] = 1;
         x_spare_[c].push_back(x.vram[c]);
       }
@@ -3017,10 +3133,10 @@ bool Model::copy_queues_idle() {
 std::vector<uint8_t> Model::lent_mask() const {
   if (lend_n_ <= 0) return {};
   const int per = experts_->per_card();
-  std::vector<uint8_t> lent(static_cast<size_t>(cfg_.layers) * per, 0);
+  std::vector<uint8_t> mask(static_cast<size_t>(cfg_.layers) * per, 0);
   for (int k = 0; k < lend_n_ && k < static_cast<int>(lend_cand_.size()); ++k)
-    lent[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
-  return lent;
+    if (lent(k)) mask[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
+  return mask;
 }
 
 // The host mirrors exist while lending is on (lend_setup): lending uploads them whole, so every entry another place

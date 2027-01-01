@@ -842,6 +842,71 @@ void video_cases(const std::string &gold, const std::string &model_dir, const st
   }
 }
 
+// A tower in lent buffers (VisionTowerOptions::lent, --vision-tower dynamic): the rows of one with buffers of its own, bit for bit,
+// whole and in parts, also after the buffers were overwritten while it was out.
+void lent_cases(const std::string &model_dir) {
+  const m::VisionConfig vc = m::VisionConfig::parse(m::ModelConfig::load(model_dir));
+  if (!vc.present) return;
+  const auto ck = m::Checkpoint::open(model_dir);
+  const xenithium::l0::Loader loader = xenithium::l0::Loader::open();
+  for (const size_t cards : {size_t{1}, size_t{2}, size_t{4}}) {
+    if (cards > loader.size()) break;
+    std::vector<size_t> ids(cards);
+    std::iota(ids.begin(), ids.end(), size_t{0});
+    xenithium::Fabric fab(loader, ids, false);
+    constexpr int kMaxPatches = 1024;
+    xenithium::arch::VisionTowerOptions o{.min_patches_per_card = 64};
+    xenithium::arch::VisionTower own(fab, ck, vc, kMaxPatches, o);
+    const auto sizes = xenithium::arch::VisionTower::buffers(vc, kMaxPatches, static_cast<int>(cards), o);
+    for (size_t c = 0; c < cards; ++c) {
+      auto &at = o.lent.emplace_back();
+      for (const size_t n : sizes) at.push_back(fab.alloc(c, std::max<size_t>(n, 4096)));
+    }
+    const auto lent = o.lent;
+    xenithium::arch::VisionTower tower(fab, ck, vc, kMaxPatches, std::move(o));
+    std::mt19937 rng(3);
+    xenithium::util::Image im;
+    im.w = 640, im.h = 384;
+    im.rgb.resize(static_cast<size_t>(im.w) * im.h * 3);
+    for (auto &v : im.rgb) v = static_cast<uint8_t>(rng());
+    m::VisionInput in;
+    std::string err;
+    CHECK(m::preprocess(vc, im, 0, in, err), "%s", err.c_str());
+    const size_t bytes = static_cast<size_t>(in.tokens(vc.merge)) * vc.out_hidden * 2;
+    std::vector<void *> dst;
+    for (size_t c = 0; c < cards; ++c) dst.push_back(fab.alloc(c, bytes + 4096));
+    const auto rows = [&] {
+      std::vector<uint8_t> r(bytes);
+      fab.compute(0).memcpy(r.data(), dst[0], bytes).wait();
+      fab.compute(0).memset(dst[0], 0, bytes).wait();
+      return r;
+    };
+    own.encode(in, dst);
+    const auto want = rows();
+    for (const double part_ms : {0.0, 2.0}) {
+      for (size_t c = 0; c < cards; ++c)
+        for (size_t i = 0; i < sizes.size(); ++i) fab.compute(c).memset(lent[c][i], 0xA5, sizes[i]).wait();
+      tower.enter();
+      tower.encode_begin(in, dst);
+      while (!tower.encode_advance(part_ms)) {
+      }
+      (void)tower.take_finished();
+      CHECK(rows() == want, "%zu card(s), %s: a tower in lent buffers gives other rows than one with its own", cards, part_ms > 0 ? "in parts" : "whole");
+      tower.leave();
+    }
+    bool refused = false;
+    try {
+      tower.encode_begin(in, dst);
+    } catch (const std::logic_error &) {
+      refused = true;
+    }
+    CHECK(refused, "an encode while the buffers are lent to others is refused");
+    for (void *p : dst) fab.release(p);
+    for (const auto &at : lent)
+      for (void *p : at) fab.release(p);
+  }
+}
+
 // The image store on every card of the fabric (up to four, as many as the host has): each card's embedding gather of
 // an image's ids reads the rows the tower wrote, the same rows on every card, and a card past the store is refused
 // (a pointer read past the store's list would fault on the card).
@@ -1096,6 +1161,7 @@ int main(int argc, char **argv) {
   if (std::filesystem::exists(model_dir + "/config.json")) {
     tower_cases(gold, model_dir, tag);
     store_cases(model_dir);
+    lent_cases(model_dir);
     concurrent_cases(model_dir);
     video_cases(argc > 4 ? argv[4] : XENITHIUM_SOURCE_DIR "/.spike/r168/golden/out", model_dir, tag);
   } else {

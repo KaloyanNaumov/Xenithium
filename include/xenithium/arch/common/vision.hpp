@@ -49,6 +49,10 @@ struct VisionTowerOptions {
   // take 14.6 ms on one card, 17.9 ms on two; 4,096 patches 67.0 ms on one, 42.5 ms on four). Tests lower it to split
   // small images.
   int min_patches_per_card = 1024;
+  // --vision-tower dynamic: where each of VisionTower::buffers() lies on each card, memory the tower has only while its owner
+  // says so (a lender: the KV pool's free pages). The weights then wait in pinned host memory, go up with the first encode
+  // and stay until leave(). Empty: buffers of its own.
+  std::vector<std::vector<void *>> lent{};  // [card][buffer]
 };
 
 class VisionTower {
@@ -68,6 +72,14 @@ class VisionTower {
   // backend reserves them before the hot experts fill the VRAM. The same on every card the tower runs on; 0 past them.
   static size_t bytes_on(const model::VisionConfig &vc, int max_patches, int cards, int c, const VisionTowerOptions &opts = {});
   size_t bytes(int c) const;
+  // The sizes of the device buffers a tower card holds, in the order the tower takes them, and the weights' share of bytes_on
+  // (VisionTowerOptions::lent).
+  static std::vector<size_t> buffers(const model::VisionConfig &vc, int max_patches, int cards, const VisionTowerOptions &opts = {});
+  static size_t host_bytes(const model::VisionConfig &vc);
+  // Lent buffers: the tower has them from enter() to leave() (no encode under way then), and encodes in between only. The first
+  // encode after enter() brings the weights up.
+  void enter() { in_ = true; }
+  void leave() { in_ = false, up_ = 0; }
   int max_patches() const { return max_patches_; }
   size_t values_per_patch() const { return static_cast<size_t>(vc_.patch_dim()); }
   int out_dim() const { return vc_.out_hidden; }  // a projected row's width
@@ -118,6 +130,9 @@ class VisionTower {
   void alloc_scratch();
   void prepare_linears();
   void *device_alloc(int c, size_t bytes);
+  // `bytes` of host data to its buffer on every tower card, now or (lent buffers) with the first encode
+  void put(const std::vector<void *> &to, const void *from, size_t bytes);
+  bool bring(double budget_ms);  // the next part of the weights up; true: all are
   void wait_cards(size_t used);
   void wait_job(const Job &j);
   [[nodiscard]] std::vector<size_t> free_cards() const;  // tower card indices no encode under way runs on, lowest first
@@ -149,6 +164,18 @@ class VisionTower {
   bool xmx_attention_ = false;
   std::vector<std::unique_ptr<Card>> cards_;  // the cards the tower runs on: the fabric's first ones
   std::vector<void *> owned_;  // device allocations (released in the destructor)
+  // Lent buffers (VisionTowerOptions::lent)
+  struct Parked {
+    std::vector<void *> to;  // [tower card]
+    size_t at = 0, bytes = 0;  // in parked_
+  };
+  uint8_t *parked_ = nullptr;  // the weights, pinned
+  size_t parked_bytes_ = 0;
+  std::vector<Parked> weights_;
+  std::vector<size_t> sizes_, next_;  // buffers(); [card] the next one to take
+  bool in_ = true;       // lent buffers: false until enter()
+  size_t up_ = 0;        // weights_ on the cards now
+  double up_ms_ = 0;     // this time up
   std::vector<std::unique_ptr<Job>> jobs_;  // the encodes under way, in the order they began
   std::vector<Finished> finished_;          // ended since the last take_finished()
   EncodeTimes last_{};

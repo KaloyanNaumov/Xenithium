@@ -22,6 +22,7 @@
 // leaves after them and the reserve. Cold experts stay in pinned host memory, read in place.
 #pragma once
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -640,6 +641,21 @@ class Model {
   bool kv_blocks_lend(int slot) const;
   bool kv_reserve_lends(int slot, int64_t tokens) const;
   LendStats lend_stats() const;
+  // --vision-tower dynamic: the image encoder's buffers in the top pages of the KV pool, its weights in host memory while no
+  // image needs them. lend_vision, once after the load: where each of `sizes` lies on each card; throws for a pool that is
+  // too small or not shared. The place behaves like lent experts: free pages it gives back when a reservation needs them
+  // (the images promised to it are encoded first) and after kVisionStayS without an image.
+  //   vision_room(tokens, n): the encoder has its place, or needs none for these tokens: their images will be encoded.
+  //     False: sequences hold pages there (blocks_vision), nothing changed.
+  //   vision_tend: between steps or idle; takes the place back when its time is over, then refills up to max_blobs of the
+  //     lent experts that made way; the work done. vision_due_s: the seconds until it has some, < 0: none.
+  static constexpr double kVisionStayS = 30;
+  static constexpr int kVisionRefill = 16;  // experts back per decode step (a few ms)
+  std::vector<std::vector<void *>> lend_vision(const std::vector<size_t> &sizes);
+  bool vision_room(const int32_t *tokens, int n);
+  [[nodiscard]] bool blocks_vision(int slot) const { return vt_page_ > 0 && kvp_.holds_from(slot, vt_page_); }
+  int vision_tend(int max_blobs);
+  [[nodiscard]] double vision_due_s() const;
   // The live expert exchange (ModelOptions::exchange): rounds that moved experts, experts moved, rounds put off (a split
   // prompt call in flight or the copies not done at a step boundary), host time in the step tail.
   struct ExchangeStats {
@@ -1277,6 +1293,25 @@ class Model {
   bool lend_raise(int short_pages);      // evict until short_pages more pages fit below the limit; false: cannot
   void lend_upload();                    // the mirrors to both cards (compute queues, waits)
   void lend_copy(int from, int to);      // H2D of slots [from, to) + their mirror entries (no upload)
+  void lend_put(int k);                  // one slot of it
+  void lend_take(int k);                 // the slot's expert back to its host copy, in the mirrors (no upload)
+  void lend_drain();                     // every kernel that may read a lent blob or write a freed page is done
+  [[nodiscard]] bool lent(int k) const { return k < lend_n_ && (lend_out_.empty() || !lend_out_[static_cast<size_t>(k)]); }
+  [[nodiscard]] int lend_top() const { return vt_in_ ? vt_page_ : kvp_.pool_pages(); }  // the highest limit now
+  struct PoolBuffer {
+    uint8_t *base;
+    size_t page_bytes;
+  };
+  [[nodiscard]] std::vector<PoolBuffer> pool_buffers(int c) const;  // every paged KV buffer of card c
+  // The image encoder's place (lend_vision): pages [vt_page_, pool). lend_way_ = the lend slots that touch it; lend_out_ = those
+  // below lend_n_ whose expert made way and is not back yet.
+  void vision_leave();
+  int vt_page_ = 0;
+  bool vt_in_ = false;
+  std::chrono::steady_clock::time_point vt_used_{};
+  std::vector<int32_t> vt_promised_;  // image tokens vision_room said yes to
+  std::vector<uint8_t> lend_way_, lend_out_;
+  int lend_out_n_ = 0;
   model::KvLend lend_;
   std::vector<std::pair<int, int>> lend_cand_;
   std::vector<uint8_t *> lend_buf_[kMaxCards];

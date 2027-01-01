@@ -198,6 +198,7 @@ struct Options {
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
+  std::string vision_tower = "card";  // where the encoder waits: card (its own VRAM) | dynamic (host memory, the KV pool's free pages for an image)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)
   int vision_profile = 0;  // 1 = the encode's log line splits the tower's time by op kind (a host wait after every op)
   // media URLs (image_url / input_image / video_url): http(s) fetched by the server; data: always

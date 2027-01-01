@@ -1415,7 +1415,35 @@ void kv_pages() {
       threw = true;
     }
     expect(threw, "kv lend limit: a copy-on-write takes pages below the limit only");
+    m::KvPages q(2, 16, 32, true);
+    q.reserve(0, 6 * 64), q.reserve(1, 3 * 64);
+    expect(q.free_below(8) == 0 && q.free_below(12) == 3 && q.free_below(32) == 23 && !q.holds_from(0, 6) && q.holds_from(0, 5) && q.holds_from(1, 8), "kv pages: the free ones below a page, and who holds one from it up");
   }
+}
+
+// Regions cut largest item first (the image encoder's buffers in the KV pool): in the caller's order, apart, inside, and no lower
+// in the pool than in file order.
+void kv_lend_regions_largest_first() {
+  const std::vector<size_t> pb = {8192, 4096, 0, 256, 8192};
+  std::vector<size_t> sizes;
+  for (int i = 0; i < 4; ++i) sizes.insert(sizes.end(), {4608, 7962624, 6912, 2654208, 2304, 9916416, 8608});
+  sizes.push_back(18874368);
+  const int PP = 8192;
+  const auto lay = m::KvLendRegions::largest_first(pb, PP, sizes, 4096);
+  const m::KvLendRegions in_order(pb, PP, sizes, 4096);
+  bool good = lay.size() == sizes.size();
+  for (size_t i = 0; good && i < sizes.size(); ++i) {
+    const auto &a = lay.regions()[i];
+    good &= a.buf >= 0 && a.bytes >= sizes[i] && a.bytes < sizes[i] + 4096 && a.off % 4096 == 0 && a.off + a.bytes <= PP * pb[static_cast<size_t>(a.buf)] &&
+            a.off >= static_cast<size_t>(lay.first_page()) * pb[static_cast<size_t>(a.buf)];
+    for (size_t j = 0; good && j < i; ++j) {
+      const auto &b = lay.regions()[j];
+      good &= a.buf != b.buf || a.off + a.bytes <= b.off || b.off + b.bytes <= a.off;
+    }
+  }
+  expect(good, "kv lend regions, largest first: each item in its own place above the first page");
+  expect(lay.first_page() >= in_order.first_page() && lay.first_page() > 0, "kv lend regions, largest first: from page " + std::to_string(lay.first_page()) + " up, in the items' order from " + std::to_string(in_order.first_page()));
+  expect(m::KvLendRegions::largest_first(pb, 64, sizes, 4096).first_page() == 0, "kv lend regions: a pool too small for them says so");
 }
 
 // the lend slots (model/kv_lend.hpp) against a brute-force overlap check at every limit
@@ -1821,6 +1849,7 @@ int main() {
     select_share();
     kv_pages();
     kv_lend();
+    kv_lend_regions_largest_first();
     kv_lend_regions();
     seq_reader();
     row_reader();
