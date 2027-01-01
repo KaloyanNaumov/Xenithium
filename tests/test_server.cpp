@@ -5458,12 +5458,14 @@ struct RecEngine final : core::Engine {
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
   core::SteerParams steer;  // the last request's
   std::vector<int32_t> heads;  // prefix_head
+  std::vector<core::SamplingParams> sampling;  // each submit's
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
+      sampling.push_back(p);
       steer = p.steer;
       heads.push_back(p.prefix_head);
     }
@@ -6469,6 +6471,49 @@ void test_responses_codex_calls(const std::string &tokdir) {
   expect(res.status == 200 && calls_of(done) == want && custom_delta == "text(1)" && function_delta == "{\"ms\": 5}" && !ev.empty() &&
              ev.back().first == "response.completed",
          "server: /v1/responses stream: custom input and function arguments deltas, done items (" + calls_of(done) + ")");
+}
+
+// tool_choice required over tools that each define an "Item" (one in the older spelling), and one whose schema refers to itself:
+// every call is held to its own tool's schema.
+void test_required_defs(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  int st = 0;
+  post(r.base + "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"chat_template_kwargs":{"enable_thinking":false},"tool_choice":"required","tools":[
+    {"type":"function","function":{"name":"buy","parameters":{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],"$defs":{"Item":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]}}}}},
+    {"type":"function","function":{"name":"note","parameters":{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],"$defs":{"Item":{"type":"object","properties":{"text":{"type":"integer"}},"required":["text"]}}}}}]})", &st);
+  const auto constraint = [&] {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return rec.sampling.empty() ? nullptr : rec.sampling.back().constraint;
+  };
+  const auto takes = [&](const char *doc) {
+    const auto spec = constraint();
+    if (!spec) return false;
+    const auto w = text::walk_constraint(*spec, tok.encode(doc));
+    return w.first_rejected < 0 && w.complete;
+  };
+  expect(st == 200 && takes(R"([{"name":"buy","parameters":{"item":{"sku":"a"}}}])") && !takes(R"([{"name":"buy","parameters":{"item":{"text":1}}}])") &&
+             takes(R"([{"name":"note","parameters":{"item":{"text":1}}}])") && !takes(R"([{"name":"note","parameters":{"item":{"sku":"a"}}}])"),
+         "server: tool_choice required, two tools with a $defs of the same name: each call follows its own");
+  post(r.base + "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"chat_template_kwargs":{"enable_thinking":false},"tool_choice":"required","tools":[
+    {"type":"function","function":{"name":"old","parameters":{"type":"object","properties":{"item":{"$ref":"#/definitions/Item"}},"required":["item"],"definitions":{"Item":{"type":"boolean"}}}}},
+    {"type":"function","function":{"name":"tree","parameters":{"type":"object","properties":{"v":{"type":"integer"},"child":{"$ref":"#"}},"required":["v"]}}}]})", &st);
+  expect(st == 200 && takes(R"([{"name":"old","parameters":{"item":true}}])") && takes(R"([{"name":"tree","parameters":{"v":1,"child":{"v":2}}}])"),
+         "server: tool_choice required, definitions are found and \"#\" is the tool's own schema (" + std::to_string(st) + ")");
 }
 
 // POST /v1/messages (the Anthropic Messages API over the chat path) and /v1/messages/count_tokens. The block -> message
@@ -10267,6 +10312,7 @@ int main() {
   test_responses_tools(dir);
   test_responses_codex_translation();
   test_responses_codex_calls(dir);
+  test_required_defs(dir);
   test_messages_translation();
   test_messages(dir);
   test_messages_tools(dir);
