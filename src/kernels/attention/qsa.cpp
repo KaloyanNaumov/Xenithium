@@ -2093,6 +2093,8 @@ void sequence_rows(sycl::queue &q, const QsaShape &s, int m, const QsaWeights &w
     u.attn = rs.attn + static_cast<size_t>(b) * s.o_k();
     u.score = rs.score;
     u.part = rs.part;
+    u.prefill_attn = rs.prefill_attn;
+    u.xmx_qcodes = rs.xmx_qcodes;
     return u;
   };
   // score + select of rows [b, b + rows) (only when a row of them has more than 512 complete blocks: below that the
