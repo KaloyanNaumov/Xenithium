@@ -240,8 +240,9 @@ What can be changed while the server runs. Only with `XEN_RUNTIME_CONTROL=1`; wi
   "schedule": {"prefill_stall_ms": {"value": 50, "start": 100}, "prefill_part_ms": {"value": 12, "start": 12}},
   "speculation": {"enabled": true, "max_draft_tokens": 7, "limit": 7},
   "expert_exchange": null,
-  "kv_pool": null, "vision_tower": null, "kv_offload": null,
-  "unavailable": {"expert_exchange": "off (every expert is in VRAM)", "kv_pool": "not changeable while serving in this version"}
+  "kv_pool": {"tokens": {"value": 262144, "start": 524288}, "floor": 32768},
+  "vision_tower": null, "kv_offload": null,
+  "unavailable": {"expert_exchange": "off (--expert-exchange off)", "vision_tower": "not changeable while serving in this version"}
 }
 ```
 
@@ -256,14 +257,21 @@ A `POST` names what to change and leaves the rest: `{"speculation": {"enabled": 
 | `speculation.enabled` | `true`, `false` | the next decode step |
 | `speculation.max_draft_tokens` | 1 to `limit`, `null` = `limit`: the most drafts a request verifies per step | the next decode step |
 | `expert_exchange.paused` | `true`, `false` | the next round; one that started is finished |
+| `kv_pool.tokens` | `floor` to the start's size, `null` = that (rounded up to 64) | when no sequence holds a page past it and its memory holds experts |
 
 - The answer is 202 with the state above. The engine takes the change between two steps: it has, once `applied_revision`
-  reaches the `revision` of the answer. An idle engine takes it at once.
+  reaches the `revision` of the answer. An idle engine takes it at once. A smaller KV pool can take until running requests end.
 - A body that is not valid, a key the server does not know and a value out of range get 400; a section that is `null` gets
   409 with its reason. `param` names the key.
 - `enabled: false` stops every kind of draft (the drafter's, the lookup's, a grammar's). The drafter stays loaded and follows the
   requests, so `true` drafts again at once.
 - While the exchange is paused no expert moves, and the reads made meanwhile do not count when it goes on.
+- `kv_pool.tokens` (qwen38 with experts in host memory and `XEN_KV_LEND` on) gives the pool's memory past that size to experts, until it
+  is raised. KV lending does that with idle pages by itself, but gives them back to the next request that wants them and takes
+  them again only when the server is idle. Up to the start's size only: the load left nothing above it. `XEN_KV_LEND_KEEP` is the floor.
+- With a smaller pool fewer requests run at once: the others wait or are preempted, as with any pool of that size, and no
+  reply is cut. A request longer than the pool gets what it needs while it runs; `max_model_len` stays. Cached conversations past
+  the size are dropped first. `kv_cache_usage_perc`, `kv_pool_tokens` in `/metrics`, `/v1/models` and `stats` follow.
 - No change alters the tokens of a reply, and none outlives the process: the next start uses the settings.
 
 ## Additions to the OpenAI API

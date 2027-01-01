@@ -172,7 +172,13 @@ void BatchEngine::start(EventSink *sink) {
     ctl_ = Controls{};
     ctl_.draft_tokens_limit = std::max(m_.draft_depth(1), m_.wide_depth());
     ctl_.exchange_missing = m_.expert_exchange_missing();
-    ctl_.start = {.prefill_stall_ms = cfg_.prefill_stall_ms, .prefill_part_ms = cfg_.prefill_part_ms, .max_draft_tokens = ctl_.draft_tokens_limit};
+    ctl_.kv_pool_fixed = m_.kv_pool_fixed();
+    ctl_.kv_pool_floor = m_.kv_pool_floor();
+    taken_revision_ = 0;
+    pool_start_ = pool_asked_ = pool_now_ = ctl_.kv_pool_fixed.empty() ? m_.kv_pool_tokens() : 0;
+    pool_settled_ = true;
+    ctl_.start = {.prefill_stall_ms = cfg_.prefill_stall_ms, .prefill_part_ms = cfg_.prefill_part_ms, .max_draft_tokens = ctl_.draft_tokens_limit,
+                   .kv_pool_tokens = pool_start_};
     ctl_.asked = ctl_.start;
   }
   thread_ = std::thread([this] { loop(); });
@@ -234,6 +240,38 @@ void BatchEngine::take_control(const ControlValues &v) {
       r->lk_used = r->jf_used = false;
     }
   m_.pause_expert_exchange(v.exchange_paused);
+  pool_asked_ = v.kv_pool_tokens;
+  kv_pool_tend();
+}
+
+void BatchEngine::control_applied() {
+  if (!pool_settled_) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  ctl_.applied_revision = taken_revision_;
+}
+
+int64_t BatchEngine::kv_pool_want() const {
+  int64_t longest = 0;
+  for (const auto &r : active_) longest = std::max({longest, r->pos, static_cast<int64_t>(r->prompt.size())});
+  for (const auto &r : resume_) longest = std::max(longest, static_cast<int64_t>(r->prompt.size()));
+  for (const Submit &s : waiting_) longest = std::max(longest, static_cast<int64_t>(s.prompt.size()));
+  const int64_t ahead = std::max<int64_t>(m_.max_rows(), m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth())));
+  const int64_t need = std::min(m_.capacity(), longest + ahead);  // (for its next step: max_tokens is often the whole context)
+  if (longest == 0 || need <= pool_asked_) return pool_asked_;
+  constexpr int64_t kGrow = 32768;  // a growing request does not move experts every page
+  return std::min(pool_start_, (need + kGrow - 1) / kGrow * kGrow);
+}
+
+void BatchEngine::kv_pool_tend() {
+  if (pool_start_ == 0) return;
+  const int64_t want = kv_pool_want();
+  if (pool_settled_ && want == pool_now_ && want == pool_asked_) return;
+  if (want != pool_now_) m_.kv_pool_resize(want), pool_now_ = want;
+  if (pc_on_)
+    for (int s : free_slots_)
+      if (m_.kv_past_pool(s)) pc_evict(s);
+  pool_settled_ = m_.kv_pool_work(active_.empty() ? kIdleBudget : kPoolBudget) == 0 && want == pool_asked_;
+  kv_stats();
 }
 
 Stats BatchEngine::stats() const {
@@ -2659,6 +2697,7 @@ void BatchEngine::loop() {
   std::optional<ControlValues> change;
   log_at_ = clock::now();
   while (true) {
+    if (pool_asked_ != pool_start_ || !pool_settled_) kv_pool_tend(), control_applied();
     const bool idle = active_.empty() && waiting_.empty() && resume_.empty();
     if (idle) switch_phase(LoopClock::Phase::idle);
     {
@@ -2666,7 +2705,7 @@ void BatchEngine::loop() {
       if (idle) {
         // the model's idle work (KV lending's refills) until it is done or a request arrives;
         // parked sequences past lend_park_s are dropped first (their pages become lendable), and the wait wakes for the next
-        bool more = true;
+        bool more = pool_settled_;  // (a pool on its way to its size: no wait, the next loop goes on with it)
         while (more) {
           lk.unlock();
           lend_park_timeout();
@@ -2690,12 +2729,11 @@ void BatchEngine::loop() {
       if (stop_) return;
       submits.swap(submits_);
       cancels.swap(cancels_);
-      if (control_waits()) change = ctl_.asked;
+      if (control_waits()) change = ctl_.asked, taken_revision_ = ctl_.revision;
     }
     if (change) {
       take_control(*change);
-      std::lock_guard<std::mutex> lk(mu_);
-      if (ctl_.asked == *change) ctl_.applied_revision = ctl_.revision;  // else another was asked meanwhile: the next loop's
+      control_applied();
       change.reset();
     }
     if (idle) switch_phase(LoopClock::Phase::decode);

@@ -1377,19 +1377,22 @@ void Model::lend_upload() {
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // the mirrors are pageable and change again
 }
 
-bool Model::lend_raise(int short_pages) {
-  if (short_pages <= 0) return true;
-  const auto t0 = std::chrono::steady_clock::now();
-  const int PP = kvp_.pool_pages();
-  if (kvp_.limit() >= PP) return false;
-  // pages [limit, want) are all free (no KV past the limit): they cover the shortfall
-  const int want = std::min(PP, kvp_.limit() + (short_pages - kvp_.free_below_limit()) + lend_keep_pages_);
-  const int keep = std::min(lend_n_, lend_.usable(want));
-  // every kernel that may read a blob being evicted runs before the KV writes into its slot: drain both cards
+void Model::lend_drain() {
   for (int c = 0; c < nc_; ++c) {
     fab_.compute(c).wait();
     if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
   }
+}
+
+bool Model::lend_raise(int short_pages) {
+  if (short_pages <= 0) return true;
+  const auto t0 = std::chrono::steady_clock::now();
+  const int PP = kvp_.pool_pages(), cap = kvp_.cap();
+  if (kvp_.limit() >= cap) return false;
+  // pages [limit, want) are all free (no KV past the limit): they cover the shortfall
+  const int want = std::min(cap, kvp_.limit() + (short_pages - kvp_.free_below_limit()) + lend_keep_pages_);
+  const int keep = std::min(lend_n_, lend_.usable(want));
+  lend_drain();  // every kernel that may read a blob being evicted runs before the KV writes into its slot
   const int per = experts_->per_card();
   for (int k = keep; k < lend_n_; ++k) {
     const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
@@ -1414,21 +1417,28 @@ bool Model::lend_raise(int short_pages) {
 
 int Model::lend_pending() const {
   if (!lend_st_.on) return 0;
-  const int target = std::max(lend_keep_pages_, kvp_.high_water() + lend_keep_pages_);
-  return std::max(0, std::min(lend_.usable(target), static_cast<int>(lend_cand_.size())) - lend_n_);
+  return lend_unfilled(std::min(kvp_.cap(), kvp_.high_water() + lend_keep_pages_));
+}
+
+int Model::lend_unfilled(int limit_pages) const {
+  return std::max(0, std::min(lend_.usable(limit_pages), static_cast<int>(lend_cand_.size())) - lend_n_);
+}
+
+void Model::lend_fill(int n, int keep_pages) {
+  const auto t0 = std::chrono::steady_clock::now();
+  // the limit first (above the held pages: no KV there now; kernels still in flight on freed pages run before the copies
+  // on the same in-order queues), then the copies, then the table
+  if (!kvp_.set_limit(std::max(keep_pages, lend_.limit_for(lend_n_ + n, kvp_.pool_pages())))) throw std::logic_error("qwen38 model: the lend limit under held pages");
+  lend_copy(lend_n_, lend_n_ + n);
+  lend_n_ += n;
+  lend_upload();
+  lend_st_.fill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 int Model::lend_idle(int max_blobs) {
   const int n = std::min(lend_pending(), std::max(0, max_blobs));
   if (n <= 0) return 0;
-  const auto t0 = std::chrono::steady_clock::now();
-  // the limit first (above the held pages: no KV there now; kernels still in flight on freed pages run before the copies
-  // on the same in-order queues), then the copies, then the table
-  if (!kvp_.set_limit(std::max(lend_keep_pages_, lend_.limit_for(lend_n_ + n, kvp_.pool_pages())))) return 0;
-  lend_copy(lend_n_, lend_n_ + n);
-  lend_n_ += n;
-  lend_upload();
-  lend_st_.fill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  lend_fill(n, lend_keep_pages_);
   lend_refill_run_ += n;
   if (lend_pending() == 0) {
     std::fprintf(stderr, "qwen38: KV lending: %d experts lent again while idle (%d lent, KV limit %lld tokens)\n", lend_refill_run_, lend_n_,
@@ -1436,6 +1446,35 @@ int Model::lend_idle(int max_blobs) {
     lend_refill_run_ = 0;
   }
   return n;
+}
+
+std::string Model::kv_pool_fixed() const {
+  if (!lend_st_.on) return "its pages go to experts by KV lending, which is " + ls_.kv_lend;
+  return kv_pool_floor() < kvp_.pool_tokens() ? std::string() : "the pool has its least size already";
+}
+
+int64_t Model::kv_pool_floor() const {  // what lending leaves to KV anyway, and a prompt call with the next one's pages
+  return std::max<int64_t>(lend_keep_pages_, model::KvPages::pages_for(2 * static_cast<int64_t>(prefill_chunk()))) * model::KvPages::kPageTokens;
+}
+
+int64_t Model::kv_pool_tokens() const {
+  const int pages = kvp_.cap() < kvp_.pool_pages() ? std::max(kvp_.cap(), kvp_.high_water()) : kvp_.pool_pages();
+  return static_cast<int64_t>(pages) * model::KvPages::kPageTokens;
+}
+
+void Model::kv_pool_resize(int64_t tokens) {
+  if (!kvp_.set_cap(model::KvPages::pages_for(tokens))) throw std::logic_error("qwen38 model: this KV pool keeps its size");
+}
+
+int Model::kv_pool_work(int max_blobs) {
+  const int held = kvp_.high_water(), edge = std::max(kvp_.cap(), held), left = lend_unfilled(edge), n = std::min(left, max_blobs);
+  if (n > 0) {
+    lend_drain();
+    lend_fill(n, edge);
+    if (n == left)
+      std::fprintf(stderr, "qwen38: KV pool of %lld tokens: %d experts lent\n", static_cast<long long>(kvp_.cap()) * model::KvPages::kPageTokens, lend_n_);
+  }
+  return left - n + held - std::min(held, kvp_.cap());
 }
 
 bool Model::kv_blocks_lend(int slot) const {
@@ -1446,7 +1485,7 @@ bool Model::kv_blocks_lend(int slot) const {
 }
 
 bool Model::kv_reserve_lends(int slot, int64_t tokens) const {
-  if (!lend_st_.on || tokens > cap_ || kvp_.limit() >= kvp_.pool_pages()) return false;
+  if (!lend_st_.on || tokens > cap_ || kvp_.limit() >= kvp_.cap()) return false;
   return kvp_.pages_short(slot, tokens) > kvp_.free_below_limit();
 }
 

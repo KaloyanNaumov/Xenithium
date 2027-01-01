@@ -15,7 +15,7 @@ using json::Value;
 constexpr double kMaxMs = 60'000;  // a prompt call or part longer than this is no balance but a stall
 
 // What a server may change while it serves, but not in this version. They are null in the state.
-constexpr std::string_view kNotYet[] = {"kv_pool", "vision_tower", "kv_offload"};
+constexpr std::string_view kNotYet[] = {"vision_tower", "kv_offload"};
 
 Value now_and_start(double now, double start) {
   Value v = Value::object();
@@ -55,6 +55,14 @@ std::string set_max_drafts(const Value &v, const core::Controls &c, core::Contro
   return {};
 }
 
+std::string set_pool(const Value &v, const core::Controls &c, core::ControlValues &out) {
+  if (v.is_null()) return out.kv_pool_tokens = c.start.kv_pool_tokens, std::string();
+  if (!v.is_number() || v.num != std::floor(v.num) || v.num < static_cast<double>(c.kv_pool_floor) || v.num > static_cast<double>(c.start.kv_pool_tokens))
+    return "must be an integer in [" + std::to_string(c.kv_pool_floor) + ", " + std::to_string(c.start.kv_pool_tokens) + "]: from the floor to the size the pool was loaded with, or null for that";
+  out.kv_pool_tokens = static_cast<int64_t>(v.num);
+  return {};
+}
+
 struct Key {
   std::string_view name;
   Setter set;
@@ -70,6 +78,7 @@ const Section kSections[] = {
     {"speculation", [](const core::Controls &c) { return c.draft_tokens_limit > 0 ? std::string() : std::string("no drafter is loaded"); },
      {{"enabled", set_drafting}, {"max_draft_tokens", set_max_drafts}}},
     {"expert_exchange", [](const core::Controls &c) { return c.exchange_missing; }, {{"paused", set_paused}, {}}},
+    {"kv_pool", [](const core::Controls &c) { return c.kv_pool_fixed; }, {{"tokens", set_pool}, {}}},
 };
 
 }  // namespace
@@ -98,6 +107,16 @@ Value state_body(const core::Controls &c) {
     exchange.set("paused", Value::boolean(v.exchange_paused));
   }
   body.set("expert_exchange", std::move(exchange));
+  Value pool;
+  if (c.kv_pool_fixed.empty()) {
+    pool = Value::object();
+    Value tokens = Value::object();
+    tokens.set("value", Value::integer(v.kv_pool_tokens));
+    tokens.set("start", Value::integer(c.start.kv_pool_tokens));
+    pool.set("tokens", std::move(tokens));
+    pool.set("floor", Value::integer(c.kv_pool_floor));
+  }
+  body.set("kv_pool", std::move(pool));
   for (const std::string_view name : kNotYet) body.set(name, Value());
   Value unavailable = Value::object();  // the reason beside every null section
   for (const Section &s : kSections)

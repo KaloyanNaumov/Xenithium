@@ -93,7 +93,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_RUNTIME_CONTROL", .flag = "--runtime-control", .label = "Runtime controls", .group = Group::queue, .kind = Kind::toggle,
      .bind = bind<&serve::Options::runtime_control>(), .value_hint = "0|1",
      .brief = "Lets an admin change a few things while the server runs, without a restart: how prompt reading and the running streams share the time, "
-         "drafting on, off or shorter, and a pause of the expert exchange. The endpoint is `/xenithium/v1/control` (docs/engine-endpoints.md).\n"
+         "drafting on, off or shorter, a pause of the expert exchange, and the KV pool's size. The endpoint is `/xenithium/v1/control` (docs/engine-endpoints.md).\n"
          "\n"
          "`0`  off: the endpoint does not exist\n"
          "`1`  admins may read and change it: programs on this machine, or the admin token (`XEN_ADMIN_TOKEN`, `XEN_LOOPBACK_ADMIN`)\n"

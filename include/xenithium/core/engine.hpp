@@ -320,6 +320,7 @@ struct ControlValues {
   bool drafting = true;       // false: no drafts of any source; the drafter stays loaded and follows the requests
   int max_draft_tokens = 0;   // the most drafts a request verifies per step while drafting (0 without a drafter)
   bool exchange_paused = false;  // no new round of the expert exchange
+  int64_t kv_pool_tokens = 0;    // the shared KV pool's size (0 where it is fixed)
   bool operator==(const ControlValues &) const = default;
 };
 
@@ -328,9 +329,11 @@ struct ControlValues {
 struct Controls {
   ControlValues start;  // as start() found them
   ControlValues asked;  // after the last change asked for
-  uint64_t revision = 0, applied_revision = 0;  // that change, and the last one the step thread took
+  uint64_t revision = 0, applied_revision = 0;  // that change, and the last one in effect
   int draft_tokens_limit = 0;    // 0: no drafter
   std::string exchange_missing;  // why no expert exchange runs; empty: one does
+  std::string kv_pool_fixed;     // why the KV pool keeps its size; empty: it takes [kv_pool_floor, start's]
+  int64_t kv_pool_floor = 0;
 };
 
 class Engine {

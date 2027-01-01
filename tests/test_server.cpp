@@ -814,6 +814,9 @@ class FakeModel final : public core::StepModel {
   static constexpr int kPage = 8;
   int pool_pages = 0;
   int64_t kv_pool_tokens() const override { return static_cast<int64_t>(pool_pages) * kPage; }
+  std::string pool_fixed = "fixed in the test";
+  std::string kv_pool_fixed() const override { return pool_fixed; }
+  int64_t kv_pool_floor() const override { return 2 * kPage; }
   // StepModel:kv_fork_shares: a fork maps dst's pages below the snapshot onto the source's (shared_pages_: those
   // dst holds without taking them from the pool)
   bool fork_shares = false;
@@ -9769,6 +9772,22 @@ void test_controls_route(const std::string &tokdir) {
     Running r;
     start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
     expect(raw_call(r.srv->port(), "GET", path).status == 409, "control: an engine without controls says so");
+  }
+  {  // a pool that takes another size (tests/test_kv_pool_control.cpp has the engine's side)
+    FakeModel fm(2, 1024, 64, kVocab);
+    fm.pool_pages = 128, fm.pool_fixed.clear();
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Running r;
+    start_server(r, e, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
+    const auto post = [&](const char *tokens) { return raw_call(r.srv->port(), "POST", path, {}, std::string(R"({"kv_pool": {"tokens": )") + tokens + "}}"); };
+    const RawReply low = post("15"), high = post("1025"), part = post("20.5"), set = post("512");
+    expect(low.status == 400 && low.body.find("[16, 1024]") != std::string::npos && high.status == 400 && part.status == 400, "control: a pool size below the floor, above the start's or not whole is refused with the range: " + low.body);
+    json::Value v;
+    expect(set.status == 202 && json::parse(set.body, v) && v.get("kv_pool")->get("tokens")->get("value")->num == 512 && v.get("kv_pool")->get("tokens")->get("start")->num == 1024 &&
+               v.get("kv_pool")->get("floor")->num == 16 && post("null").body.find(R"("value":1024)") != std::string::npos,
+           "control: a pool size is taken, null is the start's");
   }
   FakeModel fm(2, 1024, 64, kVocab);
   fm.depth = 3;

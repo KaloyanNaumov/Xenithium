@@ -211,6 +211,11 @@ class StepModelAdapter final : public core::StepModel {
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(budget);
   }
+  std::string kv_pool_fixed() const override { return m_.kv_pool_fixed(); }
+  int64_t kv_pool_floor() const override { return m_.kv_pool_floor(); }
+  void kv_pool_resize(int64_t tokens) override { m_.kv_pool_resize(tokens); }
+  bool kv_past_pool(int slot) const override { return m_.kv_past_pool(slot); }
+  int kv_pool_work(int budget) override { return m_.kv_pool_work(budget); }
   bool kv_blocks_lend(int slot) const override { return m_.kv_blocks_lend(slot); }
   bool kv_reserve_lends(int slot, int64_t tokens) const override { return m_.kv_reserve_lends(slot, tokens); }
   int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }

@@ -360,6 +360,17 @@ class StepModel {
   // started is finished); the reads made meanwhile are not counted when it goes on. Called between steps.
   virtual std::string expert_exchange_missing() const { return "this model has no expert exchange"; }
   virtual void pause_expert_exchange(bool paused) { (void)paused; }
+  // The shared KV pool made smaller while serving, its memory put to other use, and up to its first size again. Between steps.
+  //   kv_pool_fixed: why it cannot (empty: it can); kv_pool_floor: the smallest size it takes;
+  //   kv_pool_resize: the pages past `tokens` are handed out no more. Slots keep the ones they hold there (kv_past_pool), and
+  //     kv_pool_tokens counts those until they are let go;
+  //   kv_pool_work: puts the freed memory to its use, at most `budget` units (a few ms); returns what is left, pages that
+  //     slots still hold past the size included (0: the size is in effect).
+  virtual std::string kv_pool_fixed() const { return "this model's KV pool keeps the size it was loaded with"; }
+  virtual int64_t kv_pool_floor() const { return 0; }
+  virtual void kv_pool_resize(int64_t tokens) { (void)tokens; }
+  virtual bool kv_past_pool(int slot) const { (void)slot; return false; }
+  virtual int kv_pool_work(int budget) { (void)budget; return 0; }
   // KV lending (qwen38). kv_blocks_lend(slot): the slot holds KV pages above the lend keep (they keep lent
   // experts out of VRAM); kv_reserve_lends(slot, tokens): that reservation would give lent experts back.
   virtual bool kv_blocks_lend(int slot) const { (void)slot; return false; }
@@ -543,6 +554,7 @@ struct WarmRequest {
 
 class BatchEngine final : public Engine {
  public:
+  static constexpr int kPoolBudget = 16;  // StepModel::kv_pool_work units between two steps of running requests
   static constexpr int kIdleBudget = 64;  // StepModel::idle_work units per call (qwen38: 64 lent experts)
   BatchEngine(StepModel &m, BatchConfig cfg);
   ~BatchEngine() override;
@@ -870,6 +882,7 @@ class BatchEngine final : public Engine {
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
   Controls ctl_;
+  uint64_t taken_revision_ = 0;  // the last change the step thread has; its pool size may still be on its way
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;
@@ -956,8 +969,15 @@ class BatchEngine final : public Engine {
   void pf_group_read();
   bool pf_group_leave(uint64_t id);
   // Runtime controls. take_control: the step thread, between two steps.
-  [[nodiscard]] bool control_waits() const { return ctl_.applied_revision != ctl_.revision; }  // under mu_
+  [[nodiscard]] bool control_waits() const { return taken_revision_ != ctl_.revision; }  // under mu_
   void take_control(const ControlValues &v);
+  void control_applied();  // the change taken is in effect, once the pool has its size
+  // The KV pool's size asked for (ControlValues::kv_pool_tokens; 0: not changeable). kv_pool_tend, once a loop: parked sequences
+  // past it leave, the model puts the memory to use. A request longer than the pool gets what it needs for as long as it runs.
+  void kv_pool_tend();
+  [[nodiscard]] int64_t kv_pool_want() const;
+  int64_t pool_start_ = 0, pool_asked_ = 0, pool_now_ = 0;
+  bool pool_settled_ = true;
   // The model's depths under draft_cap_.
   static constexpr int kNoDraftCap = std::numeric_limits<int>::max();
   int draft_cap_ = kNoDraftCap;  // the most drafts a request verifies per step (ControlValues)

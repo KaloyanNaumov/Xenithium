@@ -20,6 +20,8 @@
 // KV lending: a shared, unscrambled pool has a limit: pages >= limit are lent (their memory holds other
 // data, model/kv_lend.hpp) and never handed out. reserve / unshare take pages below it only; set_limit raises it, or
 // lowers it to no less than high_water (the pages from there up are free).
+// A smaller pool: set_cap leaves the pages from the cap up to the lender for good: none of them is handed out, whatever the
+// limit, and free_tokens does not count them. Pages held there when it is set stay their holders' until they let go.
 #pragma once
 
 #include <algorithm>
@@ -40,7 +42,7 @@ class KvPages {
   KvPages() = default;
   // shared = false: the identity layout (pool_pages must be slots x slot_pages)
   KvPages(int slots, int slot_pages, int pool_pages, bool shared, bool scramble = false)
-      : slots_(slots), slot_pages_(slot_pages), pool_pages_(pool_pages), limit_(pool_pages), shared_(shared), scramble_(scramble) {
+      : slots_(slots), slot_pages_(slot_pages), pool_pages_(pool_pages), limit_(pool_pages), cap_(pool_pages), shared_(shared), scramble_(scramble) {
     if (slots < 1 || slot_pages < 1 || pool_pages < 1) throw std::invalid_argument("kv pages: slots, slot pages and pool pages >= 1");
     if (!shared && static_cast<int64_t>(pool_pages) != static_cast<int64_t>(slots) * slot_pages)
       throw std::invalid_argument("kv pages: the fixed layout holds slots x slot_pages pages");
@@ -71,14 +73,22 @@ class KvPages {
   int slot_pages() const { return slot_pages_; }
   int pool_pages() const { return pool_pages_; }
   int64_t pool_tokens() const { return static_cast<int64_t>(pool_pages_) * kPageTokens; }
-  int64_t free_tokens() const { return shared_ ? static_cast<int64_t>(free_.size()) * kPageTokens : 0; }
+  int64_t free_tokens() const { return static_cast<int64_t>(free_below(cap_)) * kPageTokens; }
   // the lend limit: free pages below it, the lowest page from which every page up is free
   int limit() const { return limit_; }
-  int free_below_limit() const {
-    if (!shared_) return 0;
-    if (limit_ >= pool_pages_) return static_cast<int>(free_.size());
-    // free_ is sorted descending (unscrambled): the pages < limit are its tail
-    return static_cast<int>(free_.end() - std::upper_bound(free_.begin(), free_.end(), limit_, std::greater<int32_t>()));
+  int free_below_limit() const { return free_below(std::min(limit_, cap_)); }
+  // the pages KV may take: [0, cap)
+  int cap() const { return cap_; }
+  bool set_cap(int pages) {  // -> [1, pool_pages]; false (unchanged): a scrambled or fixed pool
+    pages = std::clamp(pages, 1, pool_pages_);
+    if (!shared_ || (scramble_ && pages < pool_pages_)) return false;
+    cap_ = pages;
+    return true;
+  }
+  bool holds_past_cap(int slot) const {
+    for (int i = 0; i < held_pages(slot); ++i)
+      if (page(slot, i) >= cap_) return true;
+    return false;
   }
   int high_water() const {
     if (!shared_) return pool_pages_;
@@ -197,7 +207,7 @@ class KvPages {
     for (int i = std::max(from, 0); i < held_[static_cast<size_t>(slot)]; ++i) {
       const int32_t p = table_[row + i];
       if (ref_[static_cast<size_t>(p)] < 2) continue;
-      if (free_.empty() || free_.back() >= limit_) throw std::runtime_error("kv pages: no free page for a copy-on-write");
+      if (free_.empty() || free_.back() >= std::min(limit_, cap_)) throw std::runtime_error("kv pages: no free page for a copy-on-write");
       const int32_t np = free_.back();
       free_.pop_back();
       ref_[static_cast<size_t>(np)] = 1;
@@ -222,6 +232,12 @@ class KvPages {
   void check(int slot) const {
     if (slot < 0 || slot >= slots_) throw std::invalid_argument("kv pages: no such slot");
   }
+  int free_below(int page) const {
+    if (!shared_) return 0;
+    if (page >= pool_pages_) return static_cast<int>(free_.size());
+    // free_ is sorted descending (unscrambled): the pages < page are its tail. upper_bound with greater finds the first below it
+    return static_cast<int>(free_.end() - std::upper_bound(free_.begin(), free_.end(), page, std::greater<int32_t>()));
+  }
   void drop(int32_t p) {  // one holder lets go of physical page p
     if (--ref_[static_cast<size_t>(p)] == 0) free_.push_back(p);
   }
@@ -234,7 +250,7 @@ class KvPages {
       dirty_hi_ = std::max(dirty_hi_, hi);
     }
   }
-  int slots_ = 0, slot_pages_ = 0, pool_pages_ = 0, limit_ = 0;
+  int slots_ = 0, slot_pages_ = 0, pool_pages_ = 0, limit_ = 0, cap_ = 0;
   bool shared_ = false, scramble_ = false;
   std::vector<int32_t> table_, free_;
   std::vector<int32_t> ref_;  // holders per physical page (shared pools)

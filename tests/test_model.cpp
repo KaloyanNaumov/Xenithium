@@ -1416,6 +1416,15 @@ void kv_pages() {
     }
     expect(threw, "kv lend limit: a copy-on-write takes pages below the limit only");
   }
+  {  // a smaller pool
+    m::KvPages p(2, 16, 32, true), sc(2, 16, 32, true, true);
+    p.reserve(0, 10 * 64), p.reserve(1, 4 * 64);
+    expect(p.cap() == 32 && !sc.set_cap(8) && p.set_cap(12) && p.free_tokens() == 0 && !p.reserve(0, 11 * 64), "kv pool size: no page from it up is handed out");
+    expect(p.holds_past_cap(1) && !p.holds_past_cap(0) && p.high_water() == 14 && p.used_tokens() == 14 * 64, "kv pool size: pages held past it stay their slot's");
+    p.release(1);
+    expect(p.free_tokens() == 2 * 64 && p.set_limit(32) && p.free_below_limit() == 2 && p.reserve(1, 2 * 64) && !p.reserve(1, 3 * 64), "kv pool size: whatever the lend limit");
+    expect(p.set_cap(32) && p.free_tokens() == 20 * 64 && p.reserve(1, 16 * 64), "kv pool size: up again");
+  }
 }
 
 // the lend slots (model/kv_lend.hpp) against a brute-force overlap check at every limit

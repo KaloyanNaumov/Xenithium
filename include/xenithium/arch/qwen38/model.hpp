@@ -601,7 +601,7 @@ class Model {
   bool kv_shared() const { return kvp_.shared(); }
   bool kv_reserve(int slot, int64_t tokens);
   void kv_release(int slot);
-  int64_t kv_pool_tokens() const { return kvp_.pool_tokens(); }
+  int64_t kv_pool_tokens() const;  // what KV may hold now (kv_pool_resize), and what it still holds past that
   int64_t kv_free_tokens() const { return kvp_.free_tokens(); }
   int64_t kv_used_tokens() const { return kvp_.used_tokens(); }
   int64_t kv_held_tokens(int slot) const { return static_cast<int64_t>(kvp_.held_pages(slot)) * model::KvPages::kPageTokens; }
@@ -640,6 +640,13 @@ class Model {
   bool kv_blocks_lend(int slot) const;
   bool kv_reserve_lends(int slot, int64_t tokens) const;
   LendStats lend_stats() const;
+  // A smaller KV pool while serving, on lending's pages: the ones past its size keep lent experts for good. These are
+  // core::StepModel's kv_pool_*. kv_pool_work lends up to max_blobs experts there, also between the steps of running requests.
+  [[nodiscard]] std::string kv_pool_fixed() const;
+  [[nodiscard]] int64_t kv_pool_floor() const;
+  void kv_pool_resize(int64_t tokens);
+  [[nodiscard]] bool kv_past_pool(int slot) const { return kvp_.holds_past_cap(slot); }
+  int kv_pool_work(int max_blobs);
   // The live expert exchange (ModelOptions::exchange): rounds that moved experts, experts moved, rounds put off (a split
   // prompt call in flight or the copies not done at a step boundary), host time in the step tail.
   struct ExchangeStats {
@@ -1278,6 +1285,9 @@ class Model {
   void lend_setup(const ModelOptions &opt, const std::vector<double> *rank);
   bool lend_raise(int short_pages);      // evict until short_pages more pages fit below the limit; false: cannot
   void lend_upload();                    // the mirrors to both cards (compute queues, waits)
+  void lend_drain();                     // every kernel that may read a lent blob or write a freed page is done
+  [[nodiscard]] int lend_unfilled(int limit_pages) const;  // lend slots free of KV at that limit that hold no expert yet
+  void lend_fill(int n, int keep_pages);  // the next n slots filled, the limit no lower than keep_pages
   void lend_copy(int from, int to);      // H2D of slots [from, to) + their mirror entries (no upload)
   model::KvLend lend_;
   std::vector<std::pair<int, int>> lend_cand_;
