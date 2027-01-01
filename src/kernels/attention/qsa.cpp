@@ -1813,7 +1813,8 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
                    int wire_parity, bf16 *out, std::optional<int64_t> bound, std::span<const QsaMember> members) {
   if (!members.empty()) check_members(members, m, c, rs, bound.has_value());
-  if (m < 1 || pos0 + m > c.max_tokens) throw std::invalid_argument("qsa_rows: rows / capacity");
+  // (the capacity is one slot's: the rows of a shared call may add up past it, each sequence was checked above)
+  if (m < 1 || (members.empty() && pos0 + m > c.max_tokens)) throw std::invalid_argument("qsa_rows: rows / capacity");
   if (bound && (*bound < pos0 + m || *bound > c.max_tokens)) throw std::invalid_argument("qsa_rows: the bound must hold the call's rows and fit the cache");
   check_heads(s, "qsa_rows");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("qsa_rows: a wire is needed exactly with more than one card");

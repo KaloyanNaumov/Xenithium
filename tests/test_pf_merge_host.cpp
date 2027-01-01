@@ -65,6 +65,10 @@ void test_refusals() {
   expect(!ok([](C &c) { c.text_only = false; }) && !ok([](C &c) { c.broken = true; }) && !ok([](C &c) { c.pending = true; }), "candidate: image rows, an aborted slot, a pending verify are refused");
   expect(ok([](C &c) { c.pos = pfm::kMaxEnd - 79; }) && !ok([](C &c) { c.pos = pfm::kMaxEnd - 78; }), "candidate: ends within the blocks that need no selection");
   expect(!ok([](C &c) { c.capacity = 78; }), "candidate: past the capacity is refused");
+  std::vector<pfm::Member> burst;  // the capacity is a slot's: it bounds each sequence, not the call
+  for (int i = 0; i < 10; ++i) burst.push_back({.slot = i, .rows = 390});
+  expect(ok([](C &c) { c.n = 390, c.capacity = 2048; }) && pfm::plan(burst, pfm::rows_cap(kChunk)).empty() && burst.back().last_row() + 1 == 3900,
+         "plan: ten sequences of slots of 2,048 tokens share a call of 3,900 rows");
   expect(ok([](C &c) { c.pf_committed = false, c.last_rows = 4; }) && !ok([](C &c) { c.pf_committed = false, c.last_rows = 5; }) &&
              !ok([](C &c) { c.pf_committed = false, c.last_rows = 2, c.tree_path = true; }),
          "candidate: pending rows the GDN replays are taken, more of them or a branch refused");

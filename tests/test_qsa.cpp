@@ -2189,15 +2189,19 @@ void test_rows_mrope(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, 
 // the o_proj input, out, and every byte of the pool (K / V / scales / compressed keys) and the rings. The sequences start
 // fresh, inside a block and deep enough that the last one ends at the last position that needs no selection; row counts
 // with short last slices. Calls past that position, and rows that do not fill the call, are refused.
-void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool xmx, const char *tag) {
-  struct Seq {
-    int slot, pos, rows;
-  };
-  const std::vector<Seq> seqs = {{2, 0, 70}, {0, 6, 64}, {3, 64, 129}, {1, 1950, 98}};
-  const int kSlots = 4, M = 70 + 64 + 129 + 98, B = k::kQsaRowsBatch;
-  Card d = make_card(f, 0, m, 1, kv, kSlots, false, 0);
+// cap: a slot's tokens. kOverCap's rows add up past its cap, while every sequence ends within it (one on its last position).
+struct MemberSeq {
+  int slot, pos, rows;
+};
+const std::vector<MemberSeq> kFourSeqs = {{2, 0, 70}, {0, 6, 64}, {3, 64, 129}, {1, 1950, 98}};
+const std::vector<MemberSeq> kOverCap = {{2, 0, 512}, {0, 6, 500}, {3, 64, 511}, {1, 1540, 508}, {4, 0, 390}};
+constexpr int kSmallCap = 2048;
+void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool xmx, const char *tag, const std::vector<MemberSeq> &seqs = kFourSeqs, int cap = kCap) {
+  const int kSlots = static_cast<int>(seqs.size()), B = k::kQsaRowsBatch;
+  const int M = std::accumulate(seqs.begin(), seqs.end(), 0, [](int n, const MemberSeq &q) { return n + q.rows; });
+  Card d = make_card(f, 0, m, 1, kv, kSlots, false, 0, cap);
   const auto &s = d.s;
-  const int H = s.hidden, lp = kCap / k::kQsaPage;
+  const int H = s.hidden, lp = cap / k::kQsaPage;
   const size_t P = d.pool_pages, rings = static_cast<size_t>(kSlots) * k::kQsaRing * 128;
   auto dev = [&](size_t bytes) { return d.dev(f, 0, bytes); };
   std::vector<int32_t> table(static_cast<size_t>(kSlots) * lp);
@@ -2218,7 +2222,7 @@ void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool x
   rs.nblk = static_cast<int32_t *>(dev(R * 4));
   rs.sel = static_cast<int32_t *>(dev(R * 512 * 4));
   rs.sel_n = static_cast<int32_t *>(dev(R * 4));
-  rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(kCap) / 4 * B * 4));
+  rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(cap) / 4 * B * 4));
   rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
   if (xmx) {
     if (!k::qsa_pf_xmx_fits(s)) throw std::runtime_error("test_rows_members: the xmx kernel has no instance for this shape");
@@ -2236,7 +2240,7 @@ void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool x
   std::vector<k::QsaMember> members;
   std::vector<size_t> word0;
   int row = 0;
-  for (const Seq &q : seqs) {
+  for (const MemberSeq &q : seqs) {
     word0.push_back(words.size());
     for (int sl = 0; sl < (q.rows + 3) / 4; ++sl) {
       std::array<int32_t, k::kSegRec> rec{};
@@ -2264,7 +2268,7 @@ void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool x
     d.q->memset(all.ring, 0xA5, rings * 2);
     d.q->memset(rs.attn, 0xA5, R * s.o_k() * 2);
     d.q->memset(out, 0xA5, R * H * 2).wait();
-    for (const Seq &q : seqs)  // what each sequence holds before the call
+    for (const MemberSeq &q : seqs)  // what each sequence holds before the call
       for (int p = 0; p < q.pos; p += 4) {
         const int n = std::min(4, q.pos - p);
         std::array<int32_t, k::kSegRec> rec{};
@@ -2298,7 +2302,7 @@ void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool x
   };
   const Got alone = run(false), shared = run(true);
   const auto bytes = [](const std::vector<float> &a, const std::vector<float> &b) { return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0; };
-  const std::string who = std::string(tag) + " " + kv_name(kv) + " KV" + (xmx ? ", xmx" : "") + ", qsa_rows of " + std::to_string(seqs.size()) + " sequences, " + std::to_string(M) + " rows: ";
+  const std::string who = std::string(tag) + " " + kv_name(kv) + " KV" + (xmx ? ", xmx" : "") + ", qsa_rows of " + std::to_string(seqs.size()) + " sequences, " + std::to_string(M) + " rows, " + std::to_string(cap) + " tokens a slot: ";
   expect(shared.attn == alone.attn && shared.out == alone.out, who + "the o_proj input and out == each sequence's own call, bit for bit");
   expect(shared.k == alone.k && shared.v == alone.v && bytes(shared.ks, alone.ks) && bytes(shared.vs, alone.vs) && shared.kc == alone.kc && shared.ring == alone.ring,
          who + "the cache of every slot == after each sequence's own call");
@@ -2382,6 +2386,8 @@ int main() {
         test_rows_members(f, m12, kv, true, "group 6,");
         test_rows_members(f, m16, kv, true, "group 8,");
       }
+      for (const bool xmx : {false, true}) test_rows_members(f, m16, k::QsaKv::i8v4, xmx, "group 8,", kOverCap, kSmallCap);
+      test_rows_members(f, model, k::QsaKv::i8, false, "model dims,", kOverCap, kSmallCap);
     }
     if (section("rows")) {
       const Model im = make_int_model(2560, 23);
