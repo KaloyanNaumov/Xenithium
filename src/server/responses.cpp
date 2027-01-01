@@ -570,6 +570,7 @@ void Stream::close(std::string &sse) {
     Value item = call_item(tool_, call_id_, input);
     item.set("id", Value::string(item_id_));
     item.set("status", Value::string("completed"));
+    calls_.emplace_back(call_id_, item_id_);
     Value od = Value::object();
     od.set("item", std::move(item));
     od.set("output_index", Value::integer(output_index_));
@@ -632,9 +633,17 @@ void Stream::tool_args(std::string_view args, std::string &sse) {
   emit("response.function_call_arguments.delta", std::move(d), sse);
 }
 
-void Stream::completed(const Meta &m, const char *status, const json::Value &output, const json::Value &usage_v,
+void Stream::completed(const Meta &m, const char *status, const json::Value &output_v, const json::Value &usage_v,
                        const json::Value *timings, std::string &sse) {
   close(sse);
+  Value output = output_v;  // its calls carry the ids the stream gave them: a client answers with either
+  size_t n = 0;
+  for (Value &it : output.arr)
+    if (const std::string *t = it.get_string("type"); t && (*t == "function_call" || *t == "custom_tool_call") && n < calls_.size()) {
+      it.set("call_id", Value::string(calls_[n].first));
+      it.set("id", Value::string(calls_[n].second));
+      ++n;
+    }
   Value ev = Value::object();
   Value resp;
   json::parse(response_json(m, status, &output, &usage_v, timings), resp);
