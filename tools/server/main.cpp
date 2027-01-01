@@ -149,15 +149,15 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
 }
 
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms) {
+                               const serve::Backend &backend) {
   core::BatchConfig bc;
   bc.model = info;
   bc.eos_ids = eos;
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
-  bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : arch_part_ms;
-  bc.prefill_merge = o.prefill_merge;  // (a model whose calls take one sequence runs as with 1)
+  bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : backend.prefill_part_ms();
+  bc.prefill_merge = o.prefill_merge > 0 ? o.prefill_merge : backend.prefill_merge();  // (a model whose calls take one sequence runs as with 1)
   bc.sample_threads = std::max(1, o.sample_threads);
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
   bc.prefix_mark_min = o.prefix_mark_min;
@@ -327,7 +327,7 @@ int server_main(int argc, char **argv) {
       return 2;
     }
     vocab = backend->vocab();
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
+    core::BatchConfig bc = batch_config(o, info, eos, adm, *backend);
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };

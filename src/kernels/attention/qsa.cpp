@@ -1679,36 +1679,31 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
   return e;
 }
 
-QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
-                   const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
-                   int wire_parity, bf16 *out, std::optional<int64_t> bound) {
-  if (m < 1 || pos0 + m > c.max_tokens) throw std::invalid_argument("qsa_rows: rows / capacity");
-  if (bound && (*bound < pos0 + m || *bound > c.max_tokens)) throw std::invalid_argument("qsa_rows: the bound must hold the call's rows and fit the cache");
-  check_heads(s, "qsa_rows");
-  if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("qsa_rows: a wire is needed exactly with more than one card");
-  if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("qsa_rows: the split sum is two- or four-card");
-  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards)
-    throw std::invalid_argument("qsa_rows: the split's cards differ from the shape's");
-  if (!rs.q || !rs.iq || !rs.nblk || !rs.sel || !rs.sel_n || !rs.score || !rs.part)
-    throw std::invalid_argument("qsa_rows: the stage-B scratch is not allocated");
-  static_assert(kQsaRowsBatch % kM == 0, "batches start on a 4-row slice");
-  if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
-  check_v_mean(s, w, "qsa_rows");
-  check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
-  // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
-  const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m)) / kM);
-  QsaEvents e;
-  // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
-  e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
-                        rs.a8.on());  // qkv on W8A8 when set, idx on bf16 weights
-  e.qkv = e.idx;
-  // prefill profiling (rs.trace): each launch's event under its stage
+namespace {
+// A call of several sequences: their rows fill the call in order, and none reaches the selection (its launches span one
+// sequence's batches, and the owners' share of it one call).
+void check_members(std::span<const QsaMember> members, int m, const QsaCache &c, const QsaRowsScratch &rs, bool bound) {
+  if (bound || rs.between || rs.rope_rows || rs.v_sum) throw std::invalid_argument("qsa_rows: a call of several sequences takes no bound, owner selection, rope rows or V sums");
+  int row = 0;
+  for (const QsaMember &mb : members) {
+    if (mb.row0 != row || mb.rows < 1 || !mb.words) throw std::invalid_argument("qsa_rows: the sequences' rows must fill the call in order");
+    if (mb.pos0 < 0 || mb.pos0 + mb.rows > c.max_tokens || (mb.pos0 + mb.rows) / kQsaCompress > kQsaTopBlocks)
+      throw std::invalid_argument("qsa_rows: a sequence of a shared call ends within the cache and its first " + std::to_string(kQsaTopBlocks) + " blocks");
+    row += mb.rows;
+  }
+  if (row != m) throw std::invalid_argument("qsa_rows: the sequences hold " + std::to_string(row) + " rows, the call " + std::to_string(m));
+}
+
+// One sequence's rows of a prompt call, their projections in rs.y / rs.yi: the cache writes, the selection, the attention
+// (into rs.attn; with the split by tokens, the states of the pair's combine).
+void sequence_rows(sycl::queue &q, const QsaShape &s, int m, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const int32_t *words, int word_stride,
+                   int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, std::optional<int64_t> bound, QsaEvents &e) {
   auto traced = [&](QsaStage stage, const sycl::event &ev) {
     if (rs.trace) rs.trace->add(static_cast<int>(stage), ev);
     return ev;
   };
-  traced(QsaStage::projections, e.idx);
-  if (rs.v_sum) traced(QsaStage::projections, v_sum_rows(q, s, m, rs.y, w.qkv.n, rs.v_sum));
+  // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
+  const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m)) / kM);
   // prep over the chunk: every row's K / V / compressed keys are in the cache before any row reads
   QsaScratch v = sc;
   v.y = rs.y;
@@ -1810,8 +1805,59 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;
     e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
   }
+}
+
+}  // namespace
+
+QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
+                   const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
+                   int wire_parity, bf16 *out, std::optional<int64_t> bound, std::span<const QsaMember> members) {
+  if (!members.empty()) check_members(members, m, c, rs, bound.has_value());
+  if (m < 1 || pos0 + m > c.max_tokens) throw std::invalid_argument("qsa_rows: rows / capacity");
+  if (bound && (*bound < pos0 + m || *bound > c.max_tokens)) throw std::invalid_argument("qsa_rows: the bound must hold the call's rows and fit the cache");
+  check_heads(s, "qsa_rows");
+  if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("qsa_rows: a wire is needed exactly with more than one card");
+  if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("qsa_rows: the split sum is two- or four-card");
+  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards)
+    throw std::invalid_argument("qsa_rows: the split's cards differ from the shape's");
+  if (!rs.q || !rs.iq || !rs.nblk || !rs.sel || !rs.sel_n || !rs.score || !rs.part)
+    throw std::invalid_argument("qsa_rows: the stage-B scratch is not allocated");
+  static_assert(kQsaRowsBatch % kM == 0, "batches start on a 4-row slice");
+  if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
+  check_v_mean(s, w, "qsa_rows");
+  check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
+  QsaEvents e;
+  // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
+  e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
+                        rs.a8.on());  // qkv on W8A8 when set, idx on bf16 weights
+  e.qkv = e.idx;
+  // prefill profiling (rs.trace): each launch's event under its stage
+  auto traced = [&](QsaStage stage, const sycl::event &ev) {
+    if (rs.trace) rs.trace->add(static_cast<int>(stage), ev);
+    return ev;
+  };
+  traced(QsaStage::projections, e.idx);
+  if (rs.v_sum) traced(QsaStage::projections, v_sum_rows(q, s, m, rs.y, w.qkv.n, rs.v_sum));
+  if (members.empty()) {
+    sequence_rows(q, s, m, w, c, rope, words, word_stride, pos0, sc, rs, bound, e);
+  } else {
+    for (const QsaMember &mb : members) {  // in order on the queue: the scratch that is not per row is rewritten by each
+      const size_t row0 = static_cast<size_t>(mb.row0);
+      QsaRowsScratch own = rs;
+      own.y += row0 * w.qkv.n;
+      own.yi += row0 * w.idx.n;
+      own.attn += row0 * s.o_k();
+      if (rs.pair.inbox) {
+        const size_t at = row0 * s.hq() * kQsaPairWords;
+        own.pend += at;
+        own.pair.inbox += at;
+        own.pair.peer_inbox += at;
+      }
+      sequence_rows(q, s, mb.rows, w, c, rope, mb.words, word_stride, mb.pos0, sc, own, std::nullopt, e);
+    }
+  }
   // the split: one combine of the pair's states over the call's rows
-  if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, w.v_mean, rs.attn));
+  if (s.kv_ways() > 1) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, w.v_mean, rs.attn));
   if (wire && wire->split && wire->send) {
     // the peer's rows first, their copy beside the own rows
     const int H = s.hidden, K = s.o_k();

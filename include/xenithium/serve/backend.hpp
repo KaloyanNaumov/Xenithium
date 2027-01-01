@@ -64,6 +64,8 @@ class Backend {
   virtual int64_t vocab() const = 0;  // logits row length (structured-output token masks)
   // The arch's prefill part length while others decode (--prefill-part-ms -1), ms.
   virtual double prefill_part_ms() const = 0;
+  // The arch's prompts per prefill call (--prefill-merge 0); 1 = a call each.
+  virtual int prefill_merge() const { return 1; }
   // Everything between the batch engine's creation and listening: the warm-up when `warmup, and what depends on it.
   virtual void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) = 0;
   // Image input (--vision 1 on a checkpoint with a vision tower): the hook the server hands decoded images to;

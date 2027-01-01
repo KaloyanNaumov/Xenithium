@@ -67,6 +67,14 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  // one call for several slots (Model::prefill_begin over PrefillSegs)
+  int prefill_merge_max() const override { return m_.prefill_merge_max(); }
+  int prefill_merge_rows() const override { return m_.prefill_merge_rows(); }
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override {
+    return tokens && n > 0 && m_.prefill_mergeable(slot, {tokens, static_cast<size_t>(n)});
+  }
+  void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
+  void prefill_result(int slot) override;
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
   bool prefill_inputs_advance(double budget_ms) override;
@@ -238,6 +246,7 @@ class StepModelAdapter final : public core::StepModel {
  private:
   Model &m_;
   int last_ = 0;  // row of the last prefilled token in the prefill's last slice
+  std::vector<int> shared_;  // the last shared call's slots, by their row of the head
   bool dev_lp_ = true;
   bool rows_lp_ = true;
   bool kv_only_ = true;

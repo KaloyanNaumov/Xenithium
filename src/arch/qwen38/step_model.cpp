@@ -73,6 +73,23 @@ void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int
   last_ = (n - 1) % kernels::kDecodeRows;
 }
 
+void StepModelAdapter::prefill_begin_many(const std::vector<PrefillSeg> &segs) {
+  std::vector<Model::PrefillSeg> in;
+  shared_.clear();
+  for (const PrefillSeg &s : segs) {
+    in.push_back({.slot = s.slot, .tokens = {s.tokens, static_cast<size_t>(s.n)}});
+    shared_.push_back(s.slot);
+  }
+  m_.prefill_begin(in);
+}
+
+void StepModelAdapter::prefill_result(int slot) {
+  const auto at = std::ranges::find(shared_, slot);
+  if (at == shared_.end()) throw std::logic_error("qwen38: slot " + std::to_string(slot) + " was not in the last shared prefill call");
+  m_.use_slot(slot);
+  last_ = static_cast<int>(at - shared_.begin());
+}
+
 bool StepModelAdapter::prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
   (void)slot;  // the images are the store's, not the slot's
   return m_.vision() && m_.vision()->encode_ahead(tokens, n);

@@ -251,6 +251,11 @@ void test_needs() {
   expect(unused_on("qwen35", "XEN_QUEUE_AGING", {{"XEN_QUEUE_POLICY", "sjf"}}).empty(), "needs: met, the setting is used");
   expect(unused_on("qwen35", "XEN_HOT", {}) == "ignored for qwen35", "needs: a capability the arch lacks comes first");
   expect(unused_on("qwen38", "XEN_HOT", {}).empty(), "needs: the arch with the capability reads it");
+  expect(unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "4"}}).empty() &&
+             unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "2"}, {"XEN_PREFILL_OWNER_ROWS", "1"}}).empty() &&
+             !unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "2"}}).empty() &&
+             !unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "4"}, {"XEN_MTP", "self"}}).empty(),
+         "needs: qwen38 shares a prompt call where rows run by owner, without the MTP drafter");
   expect(unused_on("qwen38", "XEN_KV", {{"XEN_STUB", "1"}}) == "not used by the stub engine", "needs: the stub engine reads a few settings only");
   expect(unused_on("", "XEN_HOT", {}).empty(), "needs: the open profile reads every setting");
   const st::Values launched = st::launch_values({{"XEN_QUEUE_POLICY", "fifo"}, {"XEN_QUEUE_AGING", "99"}}, xenithium::model::arch_settings("qwen35"));

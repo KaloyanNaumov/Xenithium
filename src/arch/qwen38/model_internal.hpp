@@ -288,6 +288,7 @@ struct Model::PfRun {
     uint32_t share_seq = 0;    // the lane's last share's
   };
   std::vector<Lane> lanes;
+  std::vector<pf_merge::Member> members;  // a call for several sequences: their rows, all in lane 0 (empty: one sequence, `slot`)
   int moe_lanes = 1;           // the lanes one MoE call spans (pf_lanes_moe)
   // The MoE input by owner (W4A8 blocks): each row's owner routes it and quantises it to int8 after its MLP mixer, and
   // shares the routing and the int8 row instead of the bf16 one (pf_lane_mixers, kernels::moe_rows_route).

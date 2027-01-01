@@ -561,6 +561,16 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   return ev;
 }
 
+sycl::event gdn_rows_qkvz(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, const GdnWeights &w, const GdnRowsScratch &sc) {
+  if (m < 1) throw std::invalid_argument("gdn_rows_qkvz: rows");
+  if (w.lora && w.lora->qkv()) throw std::invalid_argument("gdn_rows_qkvz: an in_proj_qkv adapter runs inside gdn_rows");
+  const int ldy = w.qkvz.n;
+  const sycl::event e = w.qkvz4.w ? w4a16_gemm_pf(q, m, x, s.hidden, w.qkvz4.w, w.qkvz4.scales, sc.yq, ldy, w.qkvz4.n, s.hidden)
+                                  : pf_dense(q, m, w.qkvz, x, s.hidden, PfOut{sc.yq, nullptr, ldy}, sc.x8.ready ? &sc.x8 : sc.a8.on());
+  if (sc.trace) sc.trace->add(static_cast<int>(GdnStage::projections), e);
+  return e;
+}
+
 GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &w, const GdnRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
                        bf16 *out) {
   return out_stage(q, s, m, w, sc, sc.a8.on(), wire, wire_parity, out);
