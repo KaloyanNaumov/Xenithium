@@ -38,8 +38,7 @@ builds on other people's work, credited in the next section.
 1. **Niluthon:** the engine, the base this fork builds on, and every commit of Niluthon's in
    this tree.
 2. **khr0za** ([khr0za/Xenithium](https://github.com/khr0za/Xenithium)): the GGUF expert path and the two models
-   built on it, GLM-5.3-Flash and DeepSeek-V4.1-Flash (rows in the Supported Models table below), plus the
-   Inkling 2 code under `src/arch/inkling2`. Their commits are merged here as written.
+   built on it, GLM-5.3-Flash and DeepSeek-V4.1-Flash (rows in the Supported Models table below). Their commits are merged here as written.
 3. **nxtlvltech** ([b-line](https://github.com/nxtlvlyt/b-line)): the KV offload record store and index, the
    thinking-token budget, and hardening hunks that we ported; the files keep their headers and
    [NOTICE](NOTICE) lists them. Commits by other contributors (for example mikean501 and Nick Farrell) keep their authors in the history.

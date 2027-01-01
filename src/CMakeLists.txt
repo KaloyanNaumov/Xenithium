@@ -16,7 +16,7 @@
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint glm53 deepseek41 inkling2 muse_glimmer nemochonk CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint glm53 deepseek41 muse_glimmer nemochonk CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
 endforeach()
@@ -43,7 +43,7 @@ target_link_libraries(xenithium_settings PUBLIC xenithium_util)
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/han_mask.cpp text/json_constraint.cpp text/json_regex.cpp text/framed_constraint.cpp text/xgrammar_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
-  text/chat/template_glm53.cpp text/chat/template_inkling2.cpp
+  text/chat/template_glm53.cpp
   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_deepseek41.cpp
   text/chat/parser_muse.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)
@@ -79,7 +79,7 @@ add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_en
 xenithium_host(xenithium_serve)
 target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
 
-add_library(xenithium_eval STATIC eval/logprobs.cpp eval/reference.cpp eval/kld_file.cpp)
+add_library(xenithium_eval STATIC eval/logprobs.cpp eval/reference.cpp)
 xenithium_host(xenithium_eval)
 target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
@@ -90,7 +90,6 @@ add_library(xenithium_model STATIC
   model/kv_offload_plan.cpp  # --kv-offloading-size / --kv-transfer-config, vLLM's shape
   model/kv_spill.cpp  # the KV offload store (plain file I/O; include/xenithium/model/kv_spill.hpp), b-line's
   model/gguf.cpp model/gguf_dequant.cpp
-  model/basalt.cpp  # the Inkling 2 .basalt pack (arch inkling2)
   load/dense_layout.cpp
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
