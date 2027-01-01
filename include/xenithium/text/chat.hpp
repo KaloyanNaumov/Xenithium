@@ -53,6 +53,11 @@ class Tokenizer;  // xenithium/text/tokenizer.hpp
 // type gets "object". The tool-call grammar and tool_choice named / required use it.
 json::Value tool_arguments_schema(const json::Value &tool);
 
+// tool_choice "required" as a JSON schema: an array of {"name", "parameters"}, one alternative per tool (parallel_calls
+// false: one call). Each tool's $defs / definitions move to the schema's own $defs under a name of that tool, with its
+// references: two tools may each define an "Item", and a schema's "#" is the tool's schema, not the array.
+json::Value required_calls_schema(const json::Value &tools, bool parallel_calls);
+
 // A rendered prompt's ids: each segment tokenized on its own (special: Tokenizer::encode, else encode_data), the ids
 // concatenated. The server, the bake's calibration and the chat test read render_segments through it.
 std::vector<int32_t> encode_segments(const Tokenizer &tok, std::span<const PromptSegment> segments);

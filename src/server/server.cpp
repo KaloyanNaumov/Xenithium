@@ -4039,41 +4039,7 @@ struct Server::Impl final : core::EventSink {
           constraint_schema = params_of(tools->arr[0]);
         } else {
           forced = 2;
-          Value any = Value::array(), defs = Value::object();
-          for (const Value& t : tools->arr) {
-            const Value* f = t.get_object("function");
-            const std::string* nm = f ? f->get_string("name") : nullptr;
-            if (!nm) continue;
-            Value ps = params_of(t);
-            if (const Value* d = ps.get_object("$defs")) {
-              for (const auto& [k, v] : d->obj) defs.set(k, v);
-              ps.erase("$defs");
-            }
-            Value name_s = Value::object(), en = Value::array();
-            name_s.set("type", Value::string("string"));
-            en.push(Value::string(*nm));
-            name_s.set("enum", en);
-            Value props = Value::object();
-            props.set("name", name_s);
-            props.set("parameters", ps);
-            Value req = Value::array();
-            req.push(Value::string("name"));
-            req.push(Value::string("parameters"));
-            Value br = Value::object();
-            br.set("properties", props);
-            br.set("required", req);
-            any.push(br);
-          }
-          Value items = Value::object();
-          items.set("type", Value::string("object"));
-          items.set("anyOf", any);
-          Value s = Value::object();
-          s.set("type", Value::string("array"));
-          s.set("minItems", Value::integer(1));
-          if (!parallel_calls) s.set("maxItems", Value::integer(1));
-          s.set("items", items);
-          if (!defs.obj.empty()) s.set("$defs", defs);
-          constraint_schema = s;
+          constraint_schema = text::required_calls_schema(*tools, parallel_calls);
           // Muse told to write this JSON without thinking first often fills in the first tool with placeholders. After
           // thinking it does not, and the JSON holds every rule of the schemas (its own calls: MuseForm's)
           if (frame && !thinking && text::xgrammar_available())

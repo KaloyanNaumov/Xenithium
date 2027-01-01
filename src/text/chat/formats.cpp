@@ -1201,6 +1201,74 @@ Value tool_arguments_schema(const Value &tool) {
   return s;
 }
 
+namespace {
+
+// `v` with every local $ref moved: "#/$defs/X" and "#/definitions/X" to "#/$defs/<tool>_X", and any other ("#", a
+// path) to the same place in the tool's whole schema, kept as "#/$defs/<tool>" (`whole` says that one is needed).
+void move_refs(Value &v, const std::string &tool, bool &whole) {
+  for (Value &x : v.arr) move_refs(x, tool, whole);
+  for (auto &[key, x] : v.obj) {
+    if (key != "$ref" || !x.is_string() || !x.str.starts_with("#")) {
+      move_refs(x, tool, whole);
+      continue;
+    }
+    bool named = false;
+    for (const std::string_view head : {"#/$defs/", "#/definitions/"})
+      if (!named && x.str.starts_with(head)) {
+        x.str = "#/$defs/" + tool + "_" + x.str.substr(head.size());
+        named = true;
+      }
+    if (named) continue;
+    x.str = "#/$defs/" + tool + x.str.substr(1);
+    whole = true;
+  }
+}
+
+}  // namespace
+
+Value required_calls_schema(const Value &tools, bool parallel_calls) {
+  Value any = Value::array(), defs = Value::object();
+  for (size_t i = 0; i < tools.arr.size(); ++i) {
+    const Value *f = tools.arr[i].get_object("function");
+    const std::string *name = f ? f->get_string("name") : nullptr;
+    if (!name) continue;
+    Value params = tool_arguments_schema(tools.arr[i]);
+    const std::string tool = "tool" + std::to_string(i);  // two tools may each have a "$defs" of the same name
+    bool whole = false;
+    Value own = Value::object();
+    for (const char *k : {"$defs", "definitions"}) {
+      if (const Value *d = params.get_object(k))
+        for (const auto &[def, schema] : d->obj) own.set(tool + "_" + def, schema);
+      params.erase(k);
+    }
+    move_refs(params, tool, whole);
+    for (auto &[def, schema] : own.obj) move_refs(schema, tool, whole);
+    for (auto &[def, schema] : own.obj) defs.set(def, std::move(schema));
+    if (whole) defs.set(tool, params);
+    Value one_name = Value::object(), names = Value::array();
+    one_name.set("type", Value::string("string"));
+    names.push(Value::string(*name));
+    one_name.set("enum", std::move(names));
+    Value props = Value::object(), required = Value::array(), branch = Value::object();
+    props.set("name", std::move(one_name));
+    props.set("parameters", std::move(params));
+    required.push(Value::string("name"));
+    required.push(Value::string("parameters"));
+    branch.set("properties", std::move(props));
+    branch.set("required", std::move(required));
+    any.push(std::move(branch));
+  }
+  Value items = Value::object(), out = Value::object();
+  items.set("type", Value::string("object"));
+  items.set("anyOf", std::move(any));
+  out.set("type", Value::string("array"));
+  out.set("minItems", Value::integer(1));
+  if (!parallel_calls) out.set("maxItems", Value::integer(1));
+  out.set("items", std::move(items));
+  if (!defs.obj.empty()) out.set("$defs", std::move(defs));
+  return out;
+}
+
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
   if (t == ChatTemplate::qwen4) return std::make_unique<Qwen4Chat>();
