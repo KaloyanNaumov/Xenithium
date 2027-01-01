@@ -35,7 +35,7 @@ xenithium_kernel_family(comm
 xenithium_kernel_family(encoder
   SOURCES vit.cpp
   XL      vit_onednn.cpp vit_attn_xmx.cpp
-  REF     vit_ref.cpp)
+  REF     vit_ref.cpp vit_host.cpp)
 # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
@@ -43,6 +43,7 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTI
 # the shared kernel library links the few packers its kernels call (bf16 conversions, the W4 row packer).
 add_library(xenithium_pack STATIC pack.cpp ${XENITHIUM_KERNELS_REF})
 xenithium_host(xenithium_pack)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit_host.cpp PROPERTIES COMPILE_OPTIONS -O3)  # it serves: --vision-tower host
 set_target_properties(xenithium_pack PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(xenithium_pack PUBLIC Threads::Threads)  # the MoE CPU path's pool (moe/moe_cpu.cpp)
 
