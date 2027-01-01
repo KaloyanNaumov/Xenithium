@@ -3800,6 +3800,12 @@ struct Server::Impl final : core::EventSink {
         if (!et) et = off ? &kFalse : &kTrue;
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
+      Value effort_word;  // the effort as a level this format has
+      if (opt.reasoning_effort && opt.reasoning_effort->is_string())
+        if (const std::string_view level = chat_fmt->effort_level(opt.reasoning_effort->str); !level.empty()) {
+          effort_word = Value::string(level);
+          opt.reasoning_effort = &effort_word;
+        }
       // A Jinja chat template (Muse runs with XEN_CHAT_TEMPLATE=jinja) may reject the client's
       // reasoning_effort="none" even though thinking is off. With thinking disabled the effort is
       // irrelevant, so drop it before rendering instead of failing the request.

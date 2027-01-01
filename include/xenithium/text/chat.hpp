@@ -152,6 +152,12 @@ class ChatFormat {
   virtual bool system_turns_anywhere() const { return false; }
   // Whether reasoning_effort sets a reasoning level (qwen4: low, high, xhigh), beyond turning thinking on or off.
   virtual bool effort_levels() const { return false; }
+  // The level of this format a client's reasoning_effort word stands for when the format does not know the word itself
+  // (clients offer minimal / low / medium / high / xhigh / max, a template takes some of them); empty: as sent.
+  [[nodiscard]] virtual std::string_view effort_level(std::string_view word) const {
+    (void)word;
+    return {};
+  }
   // The xgrammar structural tag that constrains a tool call the model starts (XEN_TOOL_GRAMMAR); text outside a call
   // stays free. strict: one of `tools` (an OpenAI tools array) with its parameters' names and types; else the call's
   // markup only (any name, any values). Null: the format has none.

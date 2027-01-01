@@ -591,6 +591,13 @@ Value muse_tool_grammar(const Value &tools, bool parallel_calls, bool strict, Mu
   return out;
 }
 
+// reasoning_effort words past a format's levels: its nearest level.
+std::string_view nearest_effort(std::string_view word, std::initializer_list<std::pair<std::string_view, std::string_view>> levels) {
+  for (const auto &[from, to] : levels)
+    if (word == from) return to;
+  return {};
+}
+
 class Glm47Chat final : public text::ChatFormat {
  public:
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
@@ -637,6 +644,11 @@ class Qwen3Chat final : public text::ChatFormat {
   }
   Value calls_or_answer_grammar(const Value &tools, bool parallel_calls, bool strict, bool answer) const override {
     return tpl_ == ChatTemplate::muse_glimmer ? muse_tool_grammar(tools, parallel_calls, strict, answer ? MuseReply::to_answer : MuseReply::calls) : Value();
+  }
+  // Qwen3.8's template takes xhigh (its default), medium and low and raises on anything else
+  std::string_view effort_level(std::string_view word) const override {
+    if (tpl_ != ChatTemplate::qwen38) return {};
+    return nearest_effort(word, {{"minimal", "low"}, {"high", "xhigh"}, {"max", "xhigh"}, {"ultra", "xhigh"}});
   }
   // Muse writes its reasoning and its answer as messages to `self` and to `user` (the generation prompt opens the first
   // header; a later message brings its whole header)
@@ -705,6 +717,7 @@ class Qwen4Chat final : public text::ChatFormat {
   bool join_tool_parts() const override { return false; }
   bool system_turns_anywhere() const override { return true; }
   bool effort_levels() const override { return true; }
+  std::string_view effort_level(std::string_view word) const override { return nearest_effort(word, {{"max", "xhigh"}, {"ultra", "xhigh"}}); }
   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
     return qwen_xml_tool_grammar(tools, parallel_calls, strict, kQwen4Parser.args);
   }
@@ -1165,6 +1178,7 @@ class JinjaChat final : public text::ChatFormat {
   bool effort_off_disables_thinking() const override { return base_->effort_off_disables_thinking(); }
   bool thinking_of(const Value *v, const Value *kwargs, const Value *effort) const override { return base_->thinking_of(v, kwargs, effort); }
   bool effort_levels() const override { return base_->effort_levels(); }
+  std::string_view effort_level(std::string_view word) const override { return base_->effort_level(word); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
