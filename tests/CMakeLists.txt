@@ -23,6 +23,7 @@ xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
 xenithium_test(flag-seq-host)  # qwen38: the numbers on the prompt path's flag lines, per line
+xenithium_test(pad-groups-host)  # the drafter's segment groups at the context limit
 xenithium_test(pf-merge-host)  # qwen38: the plan of a prompt call for several sequences
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
 xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
