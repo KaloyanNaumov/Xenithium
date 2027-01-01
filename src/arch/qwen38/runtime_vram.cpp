@@ -6,6 +6,7 @@
 
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
@@ -50,6 +51,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   ModelVram v{.state_bytes = dec.state_bytes() + pf.state_bytes(),
               .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows, opt.head_rescore).card_bytes() +
                                HeadCands::card_bytes(d.vocab_per_card, d.buf_rows)};
+  if (opt.deny_tokens) v.scratch_bytes += TokenDeny::card_bytes(cfg.vocab);
   if (d.cards == kMaxCards) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)

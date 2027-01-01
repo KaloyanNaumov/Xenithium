@@ -80,6 +80,15 @@ struct DraftNoiseRec {
 void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int col_base, int sub_k, int sub_s0, const int32_t *seg, int seg_stride,
                   int seg_rows, int slot_fixed, const DraftNoiseRec *noise, int pass);
 
+// In place on one card's fp32 logits [rows][ld] (n columns, column c = token id col_base + c): a row r with row_flags[r] != 0
+// gets -inf at every id whose bit is set in `denied` (bit t of word t / 64 over the whole vocabulary); other rows keep their
+// bits. Between the lm_head and whatever reads the logits (the tile selections, the pick, the host's copy): -inf loses
+// every comparison there. The launch is the same for every step (a recorded graph keeps it); row_flags may be pinned host
+// memory, read when it runs.
+sycl::event deny_tokens(sycl::queue &q, float *logits, int ld, int rows, int n, int col_base, const uint64_t *denied, const uint8_t *row_flags);
+// The host reference of one flagged row.
+void deny_tokens_ref(float *row, int n, int col_base, const uint64_t *denied);
+
 // ---- the two-stage lm_head's shortlist ---------------------------------
 // head_select_tiles: per row r < rows of logits [rows][ld] (n columns on this card), the T 16-column tiles (tile t = columns
 // [16 t, 16 t + 16)) with the largest maxima, exactly (ties to the lowest tile), into tiles[r * T + i] in ascending order.

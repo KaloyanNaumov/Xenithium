@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -36,6 +38,7 @@
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/cards.hpp"
@@ -332,6 +335,16 @@ int server_main(int argc, char **argv) {
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
     }
+    if (o.cjk_mask) {  // before the first step
+      const std::vector<uint64_t> han = text::han_token_set(tok, vocab);
+      if (!backend->step_model().deny_tokens(han)) {
+        std::fprintf(stderr, "server: --cjk-mask 1: this model cannot deny tokens\n");
+        return 2;
+      }
+      std::fprintf(stderr, "server: Chinese character mask: %lld of %lld token ids, default %s (--cjk-mask)\n",
+                   static_cast<long long>(std::transform_reduce(han.begin(), han.end(), int64_t{0}, std::plus<>(), [](uint64_t w) { return std::popcount(w); })),
+                   static_cast<long long>(vocab), o.cjk_mask_default.c_str());
+    }
     auto be = std::make_unique<core::BatchEngine>(backend->step_model(), bc);
     backend->start(*be, tok, o.warmup);
     engine = std::move(be);
@@ -350,6 +363,9 @@ int server_main(int argc, char **argv) {
                  *scfg.thinking ? "on" : "off");
   scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
   scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
+  using Mask = xenithium::server::Config::CjkMask;
+  if (o.cjk_mask)
+    scfg.cjk_mask = o.cjk_mask_default == "on" ? Mask::on : o.cjk_mask_default == "off" ? Mask::off : Mask::automatic;
   scfg.grammar_match = std::chrono::milliseconds(o.grammar_match_ms);
   scfg.eos_ids = eos;
   if (text::xgrammar_available()) {

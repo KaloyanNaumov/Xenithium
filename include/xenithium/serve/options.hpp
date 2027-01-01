@@ -189,6 +189,8 @@ struct Options {
   int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
   int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
   std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
+  int cjk_mask = 0;  // requests can be held to answers without Han characters (text/han_mask.hpp): builds the set of those token ids
+  std::string cjk_mask_default = "auto";  // server::Config::cjk_mask, for requests that send no cjk_mask: auto | on | off
   // The most ms a request's grammar may take to match per generated token (core::BatchConfig::grammar_match) and per mask
   // in the grammar check (server::Config::grammar_match); 0 = no bound. The default is of the order of a decode step on
   // the cards (13-17 ms measured on Qwen3.8 Flash-Next, four B70, 1-4 streams), which a grammar past it adds again to

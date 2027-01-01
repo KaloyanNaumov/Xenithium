@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/expert_store.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
@@ -191,6 +192,7 @@ struct ModelOptions {
   // head_rescore T > 0: the two-stage lm_head on decode steps (Head: an int4 RTN copy at load, ~0.27 GB per card for
   // Qwen4-35B-A3B's vocab, scores; each row's top T 16-column tiles rescored by the int8 rows). --lm-head int4-rescore.
   int head_rescore = 0;
+  bool deny_tokens = false;  // room for a set of token ids a slot's picks may not take (TokenDeny)
   bool verify_experts = false;        // hash every expert blob at load and verify after
   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
@@ -847,6 +849,7 @@ class Model {
   // T + util::gumbel(key, pos + pass, token)) with inv_t = 1 / T; inv_t 0 = argmax (greedy). Only with the draft
   // vocabulary head (ModelOptions::mtp_vocab); the target's-lm_head path keeps argmax drafts.
   void set_draft_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
+  TokenDeny *token_deny() { return deny_.get(); }  // null without ModelOptions::deny_tokens
   const StepTimes &times() const { return t_; }
   // Step graphs recorded so far and the host time spent recording + finalizing them (ms).
   int graphs_recorded() const { return graphs_n_; }
@@ -1231,6 +1234,7 @@ class Model {
   void gdn_cap_stage(int layer, int rows);  // queues layer's copies (the step's submission)
   void gdn_cap_deliver();                   // after the step: fn per linear layer, in order
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+  std::unique_ptr<TokenDeny> deny_;   // ModelOptions::deny_tokens; null: off
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
   MoeSet ms_;

@@ -644,6 +644,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt_.mlp_columns, opt.prefill_chunk);
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, opt.head_rescore > 0, rows_cap_);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), rows_cap_);  // device scratch before any VRAM fit
+  if (opt.deny_tokens) head_->set_deny((deny_ = std::make_unique<TokenDeny>(fab, head_->vocab_per_card(), opt.slots)).get());
   if (opt.head_rescore > 0) head_->set_mode(HeadMode::rescore, opt.head_rescore);
   mlp_ = std::make_unique<Mlp>(fab, cfg_, opt_.mlp_columns, rows_cap_);
   // (its many-row scratch after the cards' stage arenas, h inside them)
@@ -2655,6 +2656,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (moe_) moe_->set_wire_bf16(sopt_.wire_bf16);
   mlp_->set_fused(sopt_.fused_swiglu);
   head_->set_ids(tokens, rows);  // waits for the cards: the pinned records are free
+  if (deny_)
+    for (int i = 0, r = 0; i < ns; r += segs[static_cast<size_t>(i)].rows, ++i) deny_->mark(r, segs[static_cast<size_t>(i)].rows, segs[static_cast<size_t>(i)].slot);
   std::memcpy(rec_host_, rec, sizeof(rec));
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).memcpy(cards_[c]->seg, rec_host_, static_cast<size_t>(ns) * k::kSegRec * 4);
   head_->embed(rows);
@@ -4214,6 +4217,7 @@ bool Model::pf_step(int layers) {
       add[c] = cards_[c]->pf_mlp + s * sl;
     }
     head_->final_norm(rows[s], add);
+    if (deny_) deny_->mark(0, rows[s], pf_.slot);
     head_->lm_pick(rows[s]);
     head_->wait();
     if (on_rows) on_rows(pos[s], rows[s]);
@@ -4442,6 +4446,8 @@ void Model::pf_tail_many(double split_ms) {
     add[c] = cd.pf_mix;
   }
   head_->final_norm(K, add);
+  if (deny_)
+    for (int i = 0; i < K; ++i) deny_->mark(i, 1, pf_.segs[static_cast<size_t>(i)].slot);
   head_->lm_pick(K);
   head_->wait();
   for (size_t c = 0; c < C; ++c) fab_.compute(c).memcpy(cards_[c]->pf_hx, head_->card(static_cast<int>(c)).xn, static_cast<size_t>(K) * row);

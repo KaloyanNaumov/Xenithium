@@ -318,6 +318,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ls_.dense_s = dense_->stats().total_s;
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
+  if (opt.deny_tokens) head_->set_deny((deny_ = std::make_unique<TokenDeny>(fab, head_->vocab_per_card(), opt.slots)).get());
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, moe_sh);
   if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || opt.moe_cpu.mode != "off"))
@@ -1778,6 +1779,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
   if (steer_) steer_plan(segs);
   head_->set_ids(tokens, rows);
+  if (deny_)
+    for (int i = 0, r = 0; i < ns; r += segs[static_cast<size_t>(i)].rows, ++i) deny_->mark(r, segs[static_cast<size_t>(i)].rows, segs[static_cast<size_t>(i)].slot);
   t_.replayed = opt_.graphs && !profiling_;
   t_.record = 0;
   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept

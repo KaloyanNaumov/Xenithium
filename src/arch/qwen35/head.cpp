@@ -186,7 +186,7 @@ void Head::set_mode(HeadMode m, int tiles) {
   tiles_ = tiles;
 }
 
-void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits) {
+void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits, TokenDeny *deny) {
   auto &q = fab_.compute(c);
   Events &e = ev_[c];
   if (mode_ == HeadMode::int8 && !lm8_.empty()) e.lm = kernels::dense_gemm(q, rows, x, lm8_[c], logits);
@@ -194,16 +194,18 @@ void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits) {
   e.selmax = e.sel = e.rescore = e.lm;
   if (mode_ == HeadMode::rescore) {
     Card &k = cards_[c];
+    if (deny) deny->apply(c, logits, rows);  // a denied id must not take a tile
     e.sel = kernels::head_select_tiles(q, logits, vpc_, rows, vpc_, tiles_, k.sel_scratch, k.tiles, &e.selmax);
     e.rescore = kernels::dense_gemm_tiles(q, rows, x, lm8_[c], logits, k.tiles, tiles_ * kernels::head_select_parts(vpc_));
   }
   // after every GEMM (including the rescore patch) and before the pick
   if (soft_cap_ > 0.f || soft_mult_ != 1.f) e.soft = softcap(q, logits, rows * vpc_, soft_cap_, soft_mult_);
+  if (deny) deny->apply(c, logits, rows);  // after the rescore (its int8 rows rewrote the tiles) and the cap (it maps -inf to -cap)
 }
 
 void Head::lm_pick(int rows) {
   const size_t C = cards_.size();
-  for (size_t c = 0; c < C; ++c) lm_run(c, rows, cards_[c].xn, cards_[c].logits);
+  for (size_t c = 0; c < C; ++c) lm_run(c, rows, cards_[c].xn, cards_[c].logits, deny_);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/lm_mat.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -98,6 +99,8 @@ class Head {
   using PrePick = std::function<void(size_t c, sycl::queue &q, float *logits, int n)>;
   void lm_pick_to(int rows, const std::vector<const bf16 *> &x, const std::vector<float *> &logits, const std::vector<int32_t *> &tokens,
                   const PrePick &before_pick = {});
+  // Token ids the picks of lm_pick(rows) may not take, from the next call on (null: none); the caller marks the rows.
+  void set_deny(TokenDeny *deny) { deny_ = deny; }
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
   // The lm_head the step runs (throws when the rows it needs are not loaded); tiles 1..kHeadTilesMax.
@@ -131,6 +134,7 @@ class Head {
   float embed_eps_ = 1e-5f;
   std::vector<const bf16 *> embed_one_;  // device gain=ones per card for that norm
   std::vector<Card> cards_;
+  TokenDeny *deny_ = nullptr;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
   std::vector<Events> ev_;
   std::vector<const bf16 *> embed_, norm_;
@@ -145,8 +149,8 @@ class Head {
   std::vector<kernels::DenseWeights> lm8_;  // the int8 rows beside an int4 lm_ (empty: none)
   HeadMode mode_ = HeadMode::int8;
   int tiles_ = kHeadTilesDefault;
-  // lm_head (as set_mode says) of x [rows][hidden] on card c into logits [rows][vocab / cards]
-  void lm_run(size_t c, int rows, const bf16 *x, float *logits);
+  // lm_head (as set_mode says) of x [rows][hidden] on card c into logits [rows][vocab / cards]; deny: the ids it may not pick
+  void lm_run(size_t c, int rows, const bf16 *x, float *logits, TokenDeny *deny = nullptr);
 };
 
 }  // namespace xenithium::arch::qwen35

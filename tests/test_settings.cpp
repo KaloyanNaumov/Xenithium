@@ -250,6 +250,9 @@ void test_needs() {
   expect(unused_on("qwen35", "XEN_QUEUE_AGING", {{"XEN_QUEUE_POLICY", "fifo"}}) == "only with queue policy sjf", "needs: unmet greys the setting with its why");
   expect(unused_on("qwen35", "XEN_QUEUE_AGING", {{"XEN_QUEUE_POLICY", "sjf"}}).empty(), "needs: met, the setting is used");
   expect(unused_on("qwen35", "XEN_HOT", {}) == "ignored for qwen35", "needs: a capability the arch lacks comes first");
+  expect(unused_on("qwen38", "XEN_CJK_MASK_DEFAULT", {}) == "needs the Chinese character mask on" && unused_on("qwen38", "XEN_CJK_MASK_DEFAULT", {{"XEN_CJK_MASK", "1"}}).empty() &&
+             unused_on("llama", "XEN_CJK_MASK", {}) == "ignored for llama",
+         "needs: the mask's default is read with the mask on, the mask where the runtime can deny tokens");
   expect(unused_on("qwen38", "XEN_HOT", {}).empty(), "needs: the arch with the capability reads it");
   expect(unused_on("qwen38", "XEN_KV", {{"XEN_STUB", "1"}}) == "not used by the stub engine", "needs: the stub engine reads a few settings only");
   expect(unused_on("", "XEN_HOT", {}).empty(), "needs: the open profile reads every setting");

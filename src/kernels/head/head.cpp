@@ -165,6 +165,25 @@ void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int co
   });
 }
 
+sycl::event deny_tokens(sycl::queue &q, float *logits, int ld, int rows, int n, int col_base, const uint64_t *denied, const uint8_t *row_flags) {
+  if (rows < 1 || n < 1 || ld < n || col_base < 0 || !denied || !row_flags) throw std::invalid_argument("deny_tokens: shape");
+  const sycl::nd_range<2> grid({static_cast<size_t>(rows), static_cast<size_t>(pick_chunks(n)) * kPickItems}, {1, kPickItems});  // greedy_pick's (row, chunk) grid
+  return q.parallel_for<class DenyTokens>(grid, [=](sycl::nd_item<2> it) {
+    const size_t r = it.get_group(0);
+    if (!row_flags[r]) return;
+    const int c0 = static_cast<int>(it.get_group(1)) * kPickChunk, c1 = sycl::min(n, c0 + kPickChunk);
+    for (int c = c0 + static_cast<int>(it.get_local_id(1)); c < c1; c += kPickItems) {
+      const int id = col_base + c;
+      if ((denied[id >> 6] >> (id & 63)) & 1) logits[r * static_cast<size_t>(ld) + static_cast<size_t>(c)] = -std::numeric_limits<float>::infinity();
+    }
+  });
+}
+
+void deny_tokens_ref(float *row, int n, int col_base, const uint64_t *denied) {
+  for (int c = 0; c < n; ++c)
+    if (const int id = col_base + c; (denied[id >> 6] >> (id & 63)) & 1) row[c] = -std::numeric_limits<float>::infinity();
+}
+
 // ---- the two-stage lm_head's shortlist ----
 namespace {
 

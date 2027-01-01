@@ -583,6 +583,50 @@ void test_rms_norm(xenithium::Device &dev, int H, int rows, unsigned seed) {
   for (void *p : {(void *)d_res, (void *)d_addb, (void *)d_addf, (void *)d_w, (void *)d_xn}) dev.release(p);
 }
 
+// ---- denied tokens ---------------------------------------------------------------------------
+// A flagged row has -inf at every denied id and its own bits elsewhere (the reference), an unflagged row keeps all of them;
+// rows wider than the slice, a second card's slice (col_base), a set of everything and of nothing; the pick of a flagged row.
+void test_deny_tokens(xenithium::Device &dev) {
+  using MK = xenithium::l0::MemKind;
+  auto &q = dev.compute();
+  std::mt19937 rng(41);
+  std::normal_distribution<float> nd(0.f, 4.f);
+  for (const int n : {4096, 62080, 124160})
+    for (const int rows : {1, 3, 8, 32})
+      for (const int col_base : {0, n}) {
+        const int ld = n + (rows == 3 ? 48 : 0);
+        const size_t cells = static_cast<size_t>(rows) * ld, words = static_cast<size_t>((col_base + n + 63) / 64);
+        std::vector<float> lg(cells), want, got(cells);
+        for (float &v : lg) v = nd(rng);
+        std::vector<uint64_t> bits(words);
+        for (uint64_t &w : bits) w = rows == 1 ? (col_base ? ~uint64_t{0} : 0) : rng() | static_cast<uint64_t>(rng()) << 32;  // one row: everything, or nothing
+        std::vector<uint8_t> flags(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) flags[static_cast<size_t>(r)] = rows == 1 || r % 3 != 1;
+        want = lg;
+        for (int r = 0; r < rows; ++r)
+          if (flags[static_cast<size_t>(r)]) k::deny_tokens_ref(want.data() + static_cast<size_t>(r) * ld, n, col_base, bits.data());
+        auto *d_lg = dev.alloc<float>(cells, MK::Device);
+        auto *d_bits = dev.alloc<uint64_t>(std::max<size_t>(words, 512), MK::Device);
+        auto *h_flags = dev.alloc<uint8_t>(4096, MK::Host);
+        auto *d_scratch = dev.alloc<uint8_t>(k::pick_scratch_bytes(n), MK::Device);
+        auto *d_tok = dev.alloc<int32_t>(1024, MK::Device);
+        std::memcpy(h_flags, flags.data(), flags.size());
+        q.memcpy(d_lg, lg.data(), cells * 4);
+        q.memcpy(d_bits, bits.data(), words * 8).wait();
+        k::deny_tokens(q, d_lg, ld, rows, n, col_base, d_bits, h_flags);
+        k::greedy_pick(q, d_lg, ld, rows, n, col_base, d_scratch, nullptr, d_tok).wait_and_throw();
+        std::vector<int32_t> tok(static_cast<size_t>(rows));
+        q.memcpy(got.data(), d_lg, cells * 4);
+        q.memcpy(tok.data(), d_tok, tok.size() * 4).wait();
+        bool picks = true;
+        for (int r = 0; r < rows; ++r) picks &= tok[static_cast<size_t>(r)] == k::pick_ref(want.data() + static_cast<size_t>(r) * ld, n, col_base);
+        char line[160];
+        std::snprintf(line, sizeof line, "deny_tokens n=%d rows=%d col_base=%d: the reference's bits, its picks", n, rows, col_base);
+        expect(std::memcmp(got.data(), want.data(), cells * 4) == 0 && picks, line);
+        for (void *p : {(void *)d_lg, (void *)d_bits, (void *)h_flags, (void *)d_scratch, (void *)d_tok}) dev.release(p);
+      }
+}
+
 // ---- greedy pick -----------------------------------------------------------------------------
 // Logits with the traps planted: a cross-chunk tie (two equal maxima, the lower index must win),
 // -0 vs +0 as the max (lowest index), values that round to the same bf16 but differ in fp32
@@ -943,6 +987,7 @@ int main() {
     test_embed(dev);
     for (int rows : {1, 4, 8}) test_rms_norm(dev, 5120, rows, 60u + rows);
     test_rms_norm(dev, 256, 3, 70u);
+    test_deny_tokens(dev);
     test_pick_one(dev);
     test_logprob(dev);
     test_logprob_rows(dev);

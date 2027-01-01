@@ -175,6 +175,10 @@ struct Config {
   // tools (ChatFormat::tool_call_grammar).
   bool constraint_in_prompt = true;
   int tool_grammar = 1;  // 0 off, 1 syntax (a call is well-formed; any name and values), 2 strict (offered tools, their types)
+  // The Chinese character mask for requests that send no cjk_mask (--cjk-mask-default); nullopt: the engine was given no
+  // set of ids to deny, and the field is not read.
+  enum class CjkMask : uint8_t { automatic, on, off };
+  std::optional<CjkMask> cjk_mask;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;

@@ -107,6 +107,7 @@ struct SamplingParams {
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
   SteerParams steer;
+  bool deny_tokens = false;  // the picks never take one of the ids the model was given to deny (StepModel::deny_tokens)
   // Prefix cache: where the conversation's fixed head ends (the server: the system message with the tools, when the
   // prompt starts with one). Every conversation with the same head renders the same tokens up to here, so a snapshot
   // here is continued by the next one (a new chat of the same agent, the next step of a stateless agent). -1 = none.
