@@ -13,7 +13,8 @@
 // most 32 bytes per run (a greedy model would otherwise emit whitespace until max_tokens), and not
 // before or after the root value. Not supported (400 at compile):
 // pattern, patternProperties, prefixItems, not, if/then/else, enum/const sets over 64 values,
-// more than 64 properties in one object, property names that need JSON escapes, nesting over 24.
+// more than 64 properties in one object, property names that need JSON escapes, nesting over 24, a $ref that
+// leads only back to itself.
 #pragma once
 
 #include <cstdint>

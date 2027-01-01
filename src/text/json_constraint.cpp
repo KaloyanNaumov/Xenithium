@@ -17,6 +17,7 @@ constexpr int kMaxWs = 32;  // whitespace bytes per run
 constexpr int kMaxNumDigits = 24;  // digits per number part
 constexpr int kMaxLits = 64;  // literals per enum / const set, properties per object
 constexpr size_t kMaxConfigs = 32;
+constexpr size_t kMaxUnionSteps = 10000000;  // the work of opening a schema's unions (Compiler::resolve_unions)
 constexpr size_t kMaxMasks = 2048;  // cached states per spec (~31 KB each at 248K tokens)
 
 // ---------------------------------------------------------------- the compiled schema
@@ -42,7 +43,7 @@ struct Node {
   // literals: raw bytes each (JSON text, or a guided_choice's text)
   std::vector<std::string> lits;
   // union
-  std::vector<int> branches;
+  std::vector<int> branches;  // after resolve_unions: distinct nodes that are no unions
 };
 
 bool is_ws(uint8_t b) { return b == ' ' || b == '\n' || b == '\t' || b == '\r'; }
@@ -123,6 +124,36 @@ class Compiler {
       return add(std::move(n));
     }
     return fail("type must be a string or a list of strings");
+  }
+
+  // Every union's branches as the distinct nodes it stands for, unions in unions ($ref among them) opened. A value then
+  // starts one configuration per node. Without this a union met again on another path is walked again, once per path, and
+  // one that leads back to itself never ends. False + err: a union that holds nothing but itself.
+  [[nodiscard]] bool resolve_unions() {
+    std::vector<std::vector<int>> flat(nodes_.size());
+    std::vector<size_t> seen(nodes_.size(), nodes_.size());  // the union that met the node last
+    size_t steps = 0;
+    for (size_t u = 0; u < nodes_.size(); ++u) {
+      if (nodes_[u].k != K::union_) continue;
+      std::vector<int> todo{static_cast<int>(u)};
+      seen[u] = u;
+      while (!todo.empty()) {
+        if (++steps > kMaxUnionSteps) return fail("the schema's anyOf / oneOf are too many to open"), false;
+        const int at = todo.back();
+        todo.pop_back();
+        const Node &n = nodes_[static_cast<size_t>(at)];
+        if (n.k != K::union_) {
+          flat[u].push_back(at);
+          continue;
+        }
+        for (size_t i = n.branches.size(); i-- > 0;)  // (a stack: the first branch is opened first)
+          if (const int b = n.branches[i]; seen[static_cast<size_t>(b)] != u) seen[static_cast<size_t>(b)] = u, todo.push_back(b);
+      }
+      if (flat[u].empty()) return fail("a $ref that leads only back to itself describes no value"), false;
+    }
+    for (size_t u = 0; u < nodes_.size(); ++u)
+      if (nodes_[u].k == K::union_) nodes_[u].branches = std::move(flat[u]);
+    return true;
   }
 
  private:
@@ -1022,7 +1053,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
   } else {
     Compiler c(schema);
     const int root = c.compile(schema, 0);
-    if (!c.err.empty()) {
+    if (!c.err.empty() || !c.resolve_unions()) {
       err = c.err;
       return nullptr;
     }
