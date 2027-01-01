@@ -5096,6 +5096,43 @@ void jf_replay() {
   }
 }
 
+// minLength / maxLength: a long string does not take a mask per character, and the bounds still hold to the character.
+void test_schema_lengths(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  const auto compiled = [&](const std::string &schema) {
+    json::Value s;
+    json::parse(schema, s);
+    return text::compile_json_constraint(s, false, cv, -1, err);
+  };
+  for (const char *bounds : {R"("minLength":1)", R"("maxLength":2000)", R"("minLength":3,"maxLength":900)"}) {
+    const auto spec = compiled(std::string(R"({"type":"object","properties":{"fact":{"type":"string",)") + bounds + R"(}},"required":["fact"]})");
+    const auto w = spec ? text::walk_constraint(*spec, tok.encode("{\"fact\":\"" + std::string(600, 'a') + "\"}")) : text::WalkResult{};
+    expect(spec && w.first_rejected < 0 && w.complete && w.masks_computed <= 30,
+           std::string("structured output: a string of 600 characters with ") + bounds + " takes a few masks (" + std::to_string(w.masks_computed) + ")");
+  }
+  struct Bound {
+    const char *schema;
+    int min, max;
+  };
+  for (const Bound &b : {Bound{R"({"type":"string","minLength":3,"maxLength":40})", 3, 40}, {R"({"type":"string","minLength":20})", 20, 1000}, {R"({"type":"string","maxLength":5})", 0, 5}}) {
+    const auto spec = compiled(b.schema);
+    int wrong = spec ? -1 : 0;
+    for (int n = 0; spec && n <= 60 && wrong < 0; ++n) {
+      std::string s = "\"";
+      for (int i = 0; i < n; ++i) s += i % 2 ? "\u00e9" : "b";
+      const auto w = text::walk_constraint(*spec, tok.encode(s + "\""));
+      if ((n >= b.min && n <= b.max) != (w.first_rejected < 0 && w.complete)) wrong = n;
+    }
+    expect(wrong < 0, std::string("structured output: lengths 0 to 60 under ") + b.schema + (wrong < 0 ? "" : ": wrong at " + std::to_string(wrong)));
+  }
+  const auto items = compiled(R"({"type":"array","items":{"type":"integer"},"minItems":2})");
+  expect(items && !text::walk_constraint(*items, tok.encode("[1]")).complete && text::walk_constraint(*items, tok.encode("[1,2,3,4,5]")).complete,
+         "structured output: minItems without maxItems");
+}
+
 void test_constraint(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -10257,6 +10294,7 @@ int main() {
   test_constraint(dir);
   test_server(dir);
   test_prefix_mark(dir);
+  test_schema_lengths(dir);
   test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
   test_image_refusal_status();
