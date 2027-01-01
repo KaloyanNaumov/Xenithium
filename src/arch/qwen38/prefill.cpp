@@ -398,16 +398,16 @@ void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const
     }
     R.split_span.push_back(s);
   }
-  pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+  const uint32_t seq = pf_seq_.lane(0);  // (pf.split's lines are lane 0's)
   k::PairSplitEvents ev;
   // With the producers' sends the consumer mixer takes the peer's rows late (pf_mix_rows), so the back copy runs beside
   // the card's own rows (from kPairSplitDeferMinRows).
   const bool defer = sent && m >= k::kPairSplitDeferMinRows;
   if (sent) {
-    ev = k::pair_split_finish(q, side, m, cfg_.hidden, part, out, sp, pf_split_seq_, add ? ad : nullptr, defer ? k::SplitRows::deferred : k::SplitRows::all);
+    ev = k::pair_split_finish(q, side, m, cfg_.hidden, part, out, sp, seq, add ? ad : nullptr, defer ? k::SplitRows::deferred : k::SplitRows::all);
     for (int c = 0; c < nc_; ++c) ev.copy[c] = sent[c];
   } else {
-    ev = k::pair_split_rows(q, m, cfg_.hidden, part, out, sp, pf_split_seq_, add ? ad : nullptr, side);
+    ev = k::pair_split_rows(q, m, cfg_.hidden, part, out, sp, seq, add ? ad : nullptr, side);
   }
   if (pf_eprof()) {
     PfRun::SplitRec rec{kind, ev, {}};
@@ -415,7 +415,7 @@ void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const
     pf_run_->split_ev.push_back(rec);
   }
   if (defer) {
-    pf_run_->pend_seq = pf_split_seq_;
+    pf_run_->pend_seq = seq;
     pf_run_->pend_rec = pf_eprof() ? static_cast<int>(pf_run_->split_ev.size()) - 1 : -1;
     for (int c = 0; c < nc_; ++c) pf_run_->pend_span[c] = spans ? sp[c].wait_span : nullptr;
   }
@@ -569,7 +569,7 @@ void Model::pf_lane_share(int lane, std::span<const PfShared> sets, std::span<co
     for (int c = 0; c < nc_; ++c) set.bufs[c] = static_cast<std::byte *>(set.bufs[c]) + static_cast<size_t>(ln.r0) * set.row_bytes;
     shares.push_back({set.bufs, set.row_bytes});
   }
-  ln.share_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+  ln.share_seq = pf_seq_.lane(lane);
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     const sycl::event *after = written.empty() ? nullptr : &written[static_cast<size_t>(c)];
@@ -762,14 +762,14 @@ void Model::pf_lane_attention(int lane, int layer) {
       dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], rows + at, ln.m,
                        dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
     }
-  ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+  ln.pend_seq = pf_seq_.lane(lane);
   ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
   // The QSA indexer by owner rows: each card scores and selects its own rows of the lane and shares their selection
   // (sel, sel_n), instead of every card selecting every row (the same bits: a row's top-512 depends only on its own
   // scores). Only where a select runs: the lane's last row past 512 complete blocks. (The lanes are the rows-by-owner
   // path: four cards, or two with ModelOptions::prefill_owner_rows_tp2.)
   const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
-  const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
+  const uint32_t sel_seq = sel_owner ? pf_seq_.select(lane) : 0;
   uint64_t *sel_span[kMaxCards] = {};  // the selection wait's stamp words
   if (sel_owner && pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord) {
     PfRun::SplitSpan span;
@@ -862,7 +862,7 @@ void Model::pf_lanes_moe(int lane0, int count, int layer) {
   for (int j = lane0; j < lane0 + count; ++j) {
     PfRun::Lane &ln = R.lanes[static_cast<size_t>(j)];
     pf_lane_wait(j, PfReader::moe);
-    ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+    ln.pend_seq = pf_seq_.lane(j);
     ln.pend_kind = 2;
     m += ln.m;
   }
@@ -1177,7 +1177,7 @@ void Model::pf_layers(int count) {
         k::PairRowsWire pw = K.pf.pw;
         pw.split = split;
         if (send_ok) {
-          send[c] = {&*K.pf.side, &K.pf.split, k::pair_split_next_seq(pf_split_seq_)};
+          send[c] = {&*K.pf.side, &K.pf.split, pf_seq_.peek_lane(0)};
           pw.send = &send[c];
         }
         k::GdnRowsScratch gsc = K.pf.gdn;
@@ -1194,7 +1194,7 @@ void Model::pf_layers(int count) {
         k::PairRowsWire pw = K.pf.pw;
         pw.split = split;
         if (send_ok) {
-          send[c] = {&*K.pf.side, &K.pf.split, k::pair_split_next_seq(pf_split_seq_)};
+          send[c] = {&*K.pf.side, &K.pf.split, pf_seq_.peek_lane(0)};
           pw.send = &send[c];
         }
         k::QsaRowsScratch qrs = K.pf.qsa;
@@ -1244,7 +1244,7 @@ void Model::pf_layers(int count) {
         k::PairSplit msp = K.pf.split;
         msp.bf16 = false;  // fp32 MoE sums (pf_split_sum)
         if (send_ok) {
-          send[c] = {&*K.pf.side, &msp, k::pair_split_next_seq(pf_split_seq_)};
+          send[c] = {&*K.pf.side, &msp, pf_seq_.peek_lane(0)};
           mw.send = &send[c];
         }
         const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);

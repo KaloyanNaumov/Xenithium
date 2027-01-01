@@ -39,6 +39,7 @@
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/qwen38/flag_seq.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/model/ocast.hpp"
@@ -1493,7 +1494,7 @@ class Model {
   int pf_kv_parity_ = 0;
   // A copy of `sc` with the pair's mailbox at decode region `region` (qs_.layers.size() = the MTP layer's).
   kernels::QsaScratch qsa_pair_region(const kernels::QsaScratch &sc, int region) const;
-  uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
+  PromptFlagSeq<kPfLanesMax, kernels::kPairSplitSeqs> pf_seq_;  // the numbers on the split sums' flag lines, per lane
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
   // queues stay as served (without event profiling)
