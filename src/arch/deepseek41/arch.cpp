@@ -738,8 +738,12 @@ settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "deepseek41";
   using C = settings::Capability;
-  p.has = {C::moe_runtime_cards, C::expert_tiering};
-  p.reads = {"XEN_SPLIT_FLUSH"};
+  p.has = {C::moe_runtime_cards, C::expert_tiering, C::expert_store};
+  p.reads = {"XEN_SPLIT_FLUSH", "XEN_DS_MIN_MEM_GIB", "XEN_HOT_RANK_FILE", "XEN_DS_WARM_STOP_DECODE", "XEN_DS_WARM_HOLD_MS",
+             "XEN_COLD_BATCH_PREFETCH", "XEN_DS_CPU_TIMEOUT_MS", "XEN_DS_PROMPT_GROUP", "XEN_DS_PROMPT_GROUP_ROWS",
+             "XEN_DS_PROMPT_GROUP_MIB", "XEN_DS_PROMPT_GROUP_FLOOR_GIB", "XEN_DS_GROUP_CHECK", "XEN_DS_PASSB_DRAIN",
+             "XEN_DS_PROMPT_STREAM", "XEN_DS_PROMPT_STREAM_MIB", "XEN_DS_PROMPT_STREAM_EXPERTS", "XEN_DS_PROMPT_STREAM_OVERLAP",
+             "XEN_DS_PROMPT_STREAM_XCHG", "XEN_DS_PROMPT_STREAM_PASS", "XEN_DS_PROMPT_STREAM_RATIO"};
   p.setup_key = "XEN_Q38_TP";
   return p;
 }

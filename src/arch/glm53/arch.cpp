@@ -591,8 +591,13 @@ settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "glm53";
   using C = settings::Capability;
-  p.has = {C::moe_runtime_cards, C::expert_tiering, C::step_graphs};
-  p.reads = {"XEN_MTP", "XEN_SPLIT_FLUSH"};
+  p.has = {C::moe_runtime_cards, C::expert_tiering, C::expert_store, C::step_graphs};
+  p.reads = {"XEN_MTP", "XEN_SPLIT_FLUSH", "XEN_EXCHANGE_READ_MS", "XEN_HOT_GIB", "XEN_DIRECT_FULL", "XEN_PRELOAD_COLD",
+             "XEN_PROFILE_STEP", "XEN_MTP_PROFILE", "XEN_MLA_INT8", "XEN_HEAD_FUSE", "XEN_KDA_SEG_GRID", "XEN_KDA_INLINE_SAVE",
+             "XEN_XCHG_ASYNC_TICK", "XEN_PROMPT_GROUP", "XEN_PROMPT_GROUP_MIB", "XEN_PROMPT_GROUP_FLOOR_GIB",
+             "XEN_PROMPT_GROUP_HOT", "XEN_PROMPT_STREAM", "XEN_PROMPT_STREAM_EXPERTS", "XEN_PROMPT_STREAM_OVERLAP",
+             "XEN_PROMPT_STREAM_XCHG", "XEN_PROMPT_STREAM_PASS", "XEN_PROMPT_STREAM_RATIO", "XEN_PROMPT_STREAM_FEW",
+             "XEN_PROMPT_STREAM_FEW_PAIRS", "XEN_MTP_BATCH_DEPTH", "XEN_MTP_GRAPH", "XEN_MTP_NORM_FUSE"};
   p.setup_key = "XEN_Q38_TP";
   return p;
 }

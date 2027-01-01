@@ -36,15 +36,15 @@ std::string step_rows_exceed_text(const st::View &v) {
 }
 
 std::vector<st::Rule> option_rules() {
-  const st::Condition any_drafter = st::any_of({st::set("XEN_MTP"), st::set("XEN_DRAFTER_MODEL")});
-  const st::Condition dflash = st::set("XEN_DRAFTER_MODEL");
+  const st::Condition dflash = st::all_of({st::set("XEN_DRAFTER_MODEL"), st::is_not("XEN_DRAFTER", "0")});  // (XEN_DRAFTER 0 leaves the MTP layer)
+  const st::Condition any_drafter = st::any_of({st::set("XEN_MTP"), dflash});
   return {
       // ---- needs ----
       {.id = "drafting.needs-drafter", .keys = {"XEN_DRAFT_VOCAB", "XEN_ADAPTIVE_DEPTH", "XEN_LOOKUP", "XEN_LOOKUP_DEEP"}, .when = any_drafter,
        .why = "needs a drafter (XEN_MTP or XEN_DRAFTER_MODEL)"},
       {.id = "mtp.replaced-by-block-drafter", .keys = {"XEN_MTP"}, .when = st::none_of({st::all_of({dflash, st::is("XEN_DRAFTER_MTP_FROM", "0")})}),
        .why = "the DFlash drafter (XEN_DRAFTER_MODEL) replaces MTP (XEN_DRAFTER_MTP_FROM 0)"},
-      {.id = "mtp-depth.block-drafter-sets-it", .keys = {"XEN_MTP_DEPTH"}, .when = st::empty("XEN_DRAFTER_MODEL"),
+      {.id = "mtp-depth.block-drafter-sets-it", .keys = {"XEN_MTP_DEPTH"}, .when = st::none_of({dflash}),
        .why = "the DFlash drafter (XEN_DRAFTER_MODEL) sets the depth"},
       {.id = "drafter-mtp-from.needs-both", .keys = {"XEN_DRAFTER_MTP_FROM"}, .when = st::all_of({dflash, st::set("XEN_MTP")}),
        .why = "needs both drafters (XEN_DRAFTER_MODEL and XEN_MTP)"},
@@ -77,7 +77,7 @@ std::vector<st::Rule> option_rules() {
       {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
        .why = "centres the int8-v4 KV's values: needs XEN_KV int8-v4"},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
-       .when = st::all_of({st::is("XEN_DRAFTER", "1"), dflash}), .why = "needs the DFlash drafter"},
+       .when = dflash, .why = "needs the DFlash drafter"},
       {.id = "draft-trees.chains-beside-mtp", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
        .when = st::none_of({st::all_of({st::set("XEN_MTP"), st::set("XEN_DRAFTER_MTP_FROM"), st::is_not("XEN_DRAFTER_MTP_FROM", "0")})}),
        .why = "chains beside the MTP layer (XEN_DRAFTER_MTP_FROM)"},
@@ -144,7 +144,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::kv_offload, C::yarn, C::step_graphs, C::han_mask,
            C::lm_head_formats, C::int4_prefill_numerics, C::tower_placement};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_INT8", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_PREFILL_MERGE", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER", "XEN_KV_COMMIT_DEBUG", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_INT8", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_PREFILL_MERGE", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

@@ -56,7 +56,8 @@ constexpr Setting kEntries[] = {
          "Takes: - VRAM for the drafter.\n"
          "KV context (qwen35): the MTP layer keeps its own KV for every token, so the pool holds fewer tokens.\n"
          "Output: the same.\n"
-         "Note: flint has no MTP layer and needs `XEN_DRAFTER_MODEL`."},
+         "Note: flint has no MTP layer and needs `XEN_DRAFTER_MODEL`. qwen38: it switches the drafter named in `XEN_DRAFTER_MODEL`; its MTP layer is "
+         "`XEN_MTP`."},
     {.key = "XEN_DRAFTER_MODEL", .flag = "--drafter-model", .label = "DFlash drafter", .group = Group::speculative, .kind = Kind::path,
      .bounds = {.empty_ok = true}, .names = kDrafterModelNames, .bind = bind<&serve::Options::drafter_model>(), .value_hint = "DIR",
      .needs = {Capability::block_drafter}, .moves_memory = true, .path = PathRole::block_drafter,
@@ -419,18 +420,18 @@ constexpr Setting kEntries[] = {
         "without.<br>Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
     {.key = "XEN_MTP_BATCH_DEPTH", .label = "Batched MTP depth (GLM-5.3)", .group = Group::speculative, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
      .brief = "GLM-5.3-Flash with the MTP drafter and 2 or more slots: how many tokens the drafter guesses for each stream while several streams "
          "generate. Empty: the engine picks 0, 1 or 2 for each stream count from its step times. 1 or 2: always that many. 0: no guesses while "
          "several streams generate, and one drafter state for all slots.\n"
          "\n"
          "Takes: - VRAM: with a value other than 0, each slot keeps its own drafter cache and KDA copy, so fewer experts fit in VRAM."},
     {.key = "XEN_MTP_GRAPH", .label = "MTP draft graphs (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .hidden = true,
+     .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
      .brief = "GLM-5.3-Flash with the MTP drafter: the launches of a draft call run as one recorded graph per card. On by default; `0`: eager "
          "launches."},
     {.key = "XEN_MTP_NORM_FUSE", .label = "MTP fused norms (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .hidden = true,
+     .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
      .brief = "GLM-5.3-Flash with the MTP drafter: in a draft call, the drafting segments' last-row norms run as one launch and a block's two input "
          "norms as one grid. The same sums in the same order. On by default; `0`: the single launches."},
 };
