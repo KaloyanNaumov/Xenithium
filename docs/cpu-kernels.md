@@ -2,7 +2,8 @@
 
 The engine keeps a host-only CPU implementation of the kernels whose math is easy to get subtly wrong. They are
 compiled into `xenithium_pack` (the `REF` sources in `src/kernels/CMakeLists.txt`) and the host gates link that
-library. They are references and micro-benchmark kernels, not a CPU serving backend: a kernel change can be checked
+library. They are references and micro-benchmark kernels, not a CPU serving backend (two of them serve: the decode
+MoE's cold experts and the vision encoder on the CPU, below): a kernel change can be checked
 without compiling the SYCL device code, and a new GPU variant has a reference to compare against.
 
 ## Muse-Glimmer
@@ -38,6 +39,8 @@ math, the int8 KV scales, the sliding window and the gate, and int8-fast attenti
 - `include/xenithium/kernels/pack.hpp` — weight packers and exact references for int8 VNNI, GPTQ int4, zero-point and
   affine groups, dense bf16.
 - `include/xenithium/kernels/moe/moe_cpu.hpp` — the decode MoE's CPU cold-expert path (AVX-512 BF16 / AVX2).
+- `include/xenithium/kernels/encoder/vit_host.hpp` — the vision encoder on the CPU (`XEN_VISION_TOWER=host`, AVX-512 /
+  AVX2, a scalar reference with the same bits). Gate: `xenithium-test-host-vit`.
 - `include/xenithium/kernels/moe/fp8_experts.hpp` — FP8 expert blob layout and its host reference.
 - `include/xenithium/kernels/gemm/lora_ref.hpp`, `include/xenithium/kernels/embed/ple_ref.hpp`,
   `include/xenithium/kernels/encoder/vit_ref.hpp`, `include/xenithium/kernels/residual/hc_steer_ref.hpp` — LoRA, PLE,

@@ -461,7 +461,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
                  .auto_keep_gib = reserve},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = o.prefix_cache ? o.prefix_cache_gib : 0,
-                   .process_gib = util::kLoadHostOverheadGib,
+                   .process_gib = util::kLoadHostOverheadGib + vp.host_gib,
                    .keep_gib = util::kHostKeepGib},
           .decode_step_bytes = model::least_decode_step_bytes(*arch, ck, p)};
 }

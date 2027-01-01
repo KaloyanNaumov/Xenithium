@@ -14,7 +14,7 @@ enum class ImageRefusal : uint8_t { never_fits, not_now };
 template <class Tower>
 class ImageStore;
 
-class VisionTower;
-using VisionStore = ImageStore<VisionTower>;  // the Qwen3-VL-family tower's (common/vision.hpp)
+class VisionEncoder;
+using VisionStore = ImageStore<VisionEncoder>;  // the Qwen3-VL-family tower's (common/vision.hpp)
 
 }  // namespace xenithium::arch

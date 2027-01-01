@@ -271,6 +271,11 @@ class StepModel {
     return true;
   }
   virtual void prefill_inputs_abort() {}
+  // The work runs beside the cards (on host threads): the engine goes on with every other request's prefill calls and
+  // steps while it is pending, and several prompts' work may be. prefill_inputs_begin is then asked again until it
+  // answers false (the prompt's work is done), prefill_inputs_advance waits at most budget_ms, and
+  // prefill_inputs_abort drops every prompt's work (the ones still there ask for theirs again).
+  virtual bool prefill_inputs_beside() const { return false; }
   // One prefill call for several requests (EngineConfig::prefill_merge). A model whose call
   // can carry several sequences answers prefill_merge_max() > 1; prefill_mergeable(slot, tokens, n) = this slot's
   // call of n rows may share a call (it must be the call the slot would run alone: the model keeps a sequence's rows
@@ -611,6 +616,7 @@ class BatchEngine final : public Engine {
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
+    bool inputs_beside = false;  // it waits for work that runs beside the cards (StepModel::prefill_inputs_beside)
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
     // draft position j's acceptance given j - 1 accepted (-1: unseen); 15 positions (kDepthMax)
     float acc_p[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
@@ -943,6 +949,7 @@ class BatchEngine final : public Engine {
   // decode) one part runs now and the rest in later loops; without (budget_ms <= 0) all of it runs now and the call
   // need not wait.
   bool inputs_wait(Req &r, double budget_ms);
+  void inputs_look();                  // work that runs beside the cards: which prompts still wait for it
   void inputs_part(double budget_ms);  // the next part of the pending work (budget_ms <= 0: the rest)
   void inputs_drop(uint64_t id);       // id leaves (cancel, preemption): the work pending for it is dropped
   void pf_group_read();

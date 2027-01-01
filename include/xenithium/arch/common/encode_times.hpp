@@ -29,6 +29,7 @@ struct EncodeTimes {
   double exchange_ms = 0;
   double gather_ms = 0;
   double build_ms = 0;
+  int cpu_threads = 0;  // > 0: encoded on the host CPU, on this many threads (cards 0)
   // Profiling only (VisionTowerOptions::profile): the wall time per op kind, from a host wait after every op. The
   // waits keep the host from queueing ahead and run the cards one after another, so a profiled encode is slower than
   // an unprofiled one.

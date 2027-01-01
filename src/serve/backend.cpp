@@ -8,6 +8,7 @@
 #include <format>
 
 #include "xenithium/arch/common/drafter_archs.hpp"
+#include "xenithium/arch/common/host_vision_tower.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -387,8 +388,10 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
   const int64_t pp = static_cast<int64_t>(v.vc.patch) * v.vc.patch, mm = static_cast<int64_t>(v.vc.merge) * v.vc.merge;
   v.max_patches = static_cast<int>(o.vision_max_pixels / pp / mm * mm);
   v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / mm);
-  for (int c = 0; c < cards; ++c) {  // the tower and the image rows on every card
-    v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.rows, v.vc.out_hidden));
+  const bool host = o.vision_tower == "host";
+  if (host) v.host_gib = static_cast<double>(arch::HostVit::bytes(v.vc, v.max_patches)) / 1073741824.0;
+  for (int c = 0; c < cards; ++c) {  // the image rows on every card, and the tower unless the CPU runs it
+    v.bytes.push_back((host ? 0 : arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c)) + arch::VisionStore::pool_bytes(v.rows, v.vc.out_hidden));
     v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
   }
   return v;
@@ -397,7 +400,9 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
 std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab) {
   const auto t0 = std::chrono::steady_clock::now();
   const auto ck = model::Checkpoint::open(o.model_dir);
-  auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0});
+  std::unique_ptr<arch::VisionEncoder> tower;
+  if (o.vision_tower == "host") tower = std::make_unique<arch::HostVisionTower>(fab, ck, vp.vc, vp.max_patches, arch::host_vision_threads(o.vision_tower_threads));
+  else tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0});
   auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
   store->max_pixels = o.vision_max_pixels;
   log_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

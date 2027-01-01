@@ -272,9 +272,11 @@ end running requests: whoever drains it stops it (the console's launcher when id
 - With image input on (`XEN_VISION=1`), `/metrics` also has the image counters (absent with it off, and not in the
   stats' `counters`): `xenithium:vision_images_total` (images and video frames sent, repeats included),
   `xenithium:vision_cache_hits_total` (found held already: not encoded again), `xenithium:vision_encoded_total`,
-  `xenithium:vision_evicted_total`, `xenithium:vision_encode_seconds_total` (the vision encoder's wall time; it runs
-  inside prompt processing, so no other request steps meanwhile), `xenithium:vision_build_seconds_total` (of it, the
+  `xenithium:vision_evicted_total`, `xenithium:vision_encode_seconds_total` (the vision encoder's wall time; on
+  the cards it runs inside prompt processing, so no other request steps meanwhile; with `XEN_VISION_TOWER=host` it runs on
+  the CPU and only the image's own request waits), `xenithium:vision_build_seconds_total` (of it, the
   encoder's kernels built for an image size not seen before) and
   `xenithium:vision_host_seconds_total{part="fetch|decode|resize|patchify|hash"}` (host time before the encoder; it
   lengthens only its own request's time to first token). The server log has one line per prompt-processing call
-  that encodes images: their size, patches and tokens, the encoder's time per card, and the host time by part.
+  that encodes images: their size, patches and tokens, the encoder's time per card (or on the CPU and its
+  threads), and the host time by part.

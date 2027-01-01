@@ -40,6 +40,7 @@ class StepModelAdapter final : public core::StepModel {
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
   bool prefill_inputs_advance(double budget_ms) override;
   void prefill_inputs_abort() override;
+  bool prefill_inputs_beside() const override;
   // one call for several slots (Model::prefill_begin(PrefillSeg *, count))
   int prefill_merge_max() const override { return m_.prefill_merge_max(); }
   int prefill_merge_rows() const override { return m_.prefill_merge_rows(); }

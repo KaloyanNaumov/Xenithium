@@ -1897,7 +1897,23 @@ void BatchEngine::inputs_part(double budget_ms) {
   in_pend_.reset();
 }
 
+void BatchEngine::inputs_look() {
+  constexpr double kGlanceMs = 1e-3, kWaitMs = 5;  // with other work to do / with none (requests that arrive meanwhile are taken then)
+  bool waits = false, other = false;
+  for (auto &a : active_) {
+    Req &r = *a;
+    if (r.prefilled < r.prompt.size() && !r.inputs_ready) {
+      r.inputs_beside = m_.prefill_inputs_begin(r.slot, r.prompt.data() + r.prefilled, static_cast<int>(r.prompt.size() - r.prefilled));
+      r.inputs_ready = !r.inputs_beside;
+    }
+    (r.inputs_beside ? waits : other) = true;
+  }
+  if (waits) (void)m_.prefill_inputs_advance(other ? kGlanceMs : kWaitMs);
+}
+
 void BatchEngine::inputs_drop(uint64_t id) {
+  for (const auto &a : active_)
+    if (a->id == id && a->inputs_beside) m_.prefill_inputs_abort();
   if (!in_pend_ || in_pend_->id != id) return;
   m_.prefill_inputs_abort();
   in_pend_.reset();
@@ -2883,6 +2899,7 @@ void BatchEngine::loop() {
     //    admitted); sized to the stall budget while other requests decode
     {
       const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
+      if (m_.prefill_inputs_beside()) inputs_look();
       size_t best = active_.size();
       bool decoding = false;
       for (size_t i = 0; i < active_.size(); ++i) {
@@ -2891,6 +2908,7 @@ void BatchEngine::loop() {
           decoding |= r.next >= 0;
           continue;
         }
+        if (r.inputs_beside) continue;
         if (best == active_.size()) best = i;
         else {
           const Req &b = *active_[best];

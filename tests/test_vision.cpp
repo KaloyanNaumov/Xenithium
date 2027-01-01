@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -26,6 +27,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include "xenithium/arch/common/host_vision_tower.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/kernels/encoder/vit.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -669,6 +671,7 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
     std::printf("  %s tower on %zu card(s): loaded in %.2f s; %.3f GiB per card\n", tag.c_str(), ncards,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count(), tower.bytes(0) / 1073741824.0);
     xenithium::arch::VisionTower profiled(fab, ck, vc, max_patches, {.profile = true, .min_patches_per_card = kSplitAll.min_patches_per_card});
+    std::optional<xenithium::arch::HostVisionTower> cpu;  // made at its first image
     for (const auto &kv : T.obj) {
       if (kv.first.rfind(tag + ".", 0) != 0) continue;
       const std::string key = kv.first.substr(tag.size() + 1);  // <image>.<cap>
@@ -743,6 +746,19 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
                   "(the reference's bf16: %.4f, %.5f, %.4f)\n",
                   key.c_str(), in.gh, in.gw, in.patches_n(), toks, best, ro, om, oc, rh, hm, hc);
       CHECK(ro <= 1.25 * rh + 0.005 && om >= hm - 0.002, "%s: further from the fp32 tower than the reference's bf16 run", key.c_str());
+      if (ncards == 1) {  // --vision-tower host: the same image on the CPU, through the store's interface
+        if (!cpu) cpu.emplace(fab, ck, vc, max_patches, xenithium::arch::host_vision_threads(0));
+        cpu->encode_begin(in, dst, 1);
+        CHECK(cpu->encode_advance(0), "%s: the CPU's encode ends", key.c_str());
+        const double cpu_ms = cpu->take_finished().at(0).times.total_ms;
+        std::vector<uint16_t> rows(got[0].size());
+        fab.compute(0).memcpy(rows.data(), dst[0], rows.size() * 2).wait();
+        double cc, cm;
+        const double rc = score([&](size_t i) { return static_cast<double>(k::bf16_value(rows[i])); }, cc, cm);
+        std::printf("      on the CPU: %.0f ms | vs fp32: rel rms %.5f, cos min %.5f\n", cpu_ms, rc, cc);
+        constexpr double kFp32Apart = 0.01;  // two fp32 towers' roundings and the rows' last one to bf16
+        CHECK(rc <= kFp32Apart, "%s: the CPU's rows are rel rms %.5f from the reference's fp32 tower", key.c_str(), rc);
+      }
       // Split by rows, the linear layers run fewer rows per call and oneDNN sums them in another order: the rows move
       // by bf16 rounding, no further from the one-card rows than two bf16 towers' errors apart (each is ro from fp32).
       if (ncards == 1) one_card[key] = {got[0], ro};

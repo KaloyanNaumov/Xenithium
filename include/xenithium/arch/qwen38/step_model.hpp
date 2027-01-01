@@ -71,6 +71,7 @@ class StepModelAdapter final : public core::StepModel {
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
   bool prefill_inputs_advance(double budget_ms) override;
   void prefill_inputs_abort() override;
+  bool prefill_inputs_beside() const override;
   // Prompt logprobs: the head runs on every 4-row slice of the prefill.
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;

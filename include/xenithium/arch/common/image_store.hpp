@@ -214,9 +214,10 @@ class ImageStore {
 
   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
   // first (one log line per call that encodes). out may equal tokens. An id of no held image maps to the image token
-  // (said once). An encode ahead still under way runs to its end first (the tower's scratch holds it).
+  // (said once). When they name an image not encoded yet, the encodes ahead still under way run to their end first (the
+  // tower's scratch holds them, or they are it).
   void prepare(const int32_t *tokens, int m, int32_t *out) {
-    if ((!ahead_.empty() || !in_tower_.empty()) && !encode_advance(0)) throw std::logic_error("image store: an encode ahead run whole stopped early");
+    if ((!ahead_.empty() || !in_tower_.empty()) && names_unencoded(tokens, m) && !encode_advance(0)) throw std::logic_error("image store: an encode ahead run whole stopped early");
     std::vector<uint64_t> todo;
     collect_unencoded(tokens, m, todo);
     image_rows::EncodeLog log;
@@ -240,12 +241,12 @@ class ImageStore {
   }
 
   // Engine thread, the encode ahead of the prefill calls (core::StepModel::prefill_inputs_*): encode_ahead takes the
-  // images tokens[0, m) name that are not encoded yet (held until encoded or dropped; true = some), encode_advance
+  // images tokens[0, m) name that are not encoded yet (held until encoded or dropped; true = some, those taken before too), encode_advance
   // runs about budget_ms of their encodes (<= 0: all of them; one log line when the last ends) and returns true once
   // none is left, encode_drop discards what is left (those images are encoded by a later call).
   bool encode_ahead(const int32_t *tokens, int m) {
+    if (!names_unencoded(tokens, m)) return false;
     collect_unencoded(tokens, m, ahead_);
-    if (ahead_.empty() && in_tower_.empty()) return false;
     if (!ahead_log_) ahead_log_ = std::make_unique<image_rows::EncodeLog>();
     return true;
   }
@@ -289,6 +290,11 @@ class ImageStore {
     return e && e->video && video_token() >= 0 ? video_token() : vc_.image_token;
   }
   int64_t vocab() const { return vocab_; }
+  // The tower runs beside the cards' work (core::StepModel::prefill_inputs_beside).
+  bool beside() const {
+    if constexpr (requires { tower_->beside(); }) return tower_->beside();
+    else return false;
+  }
   // Card c's image rows; throws std::out_of_range for a card the store does not cover (a device kernel handed a
   // pointer read past the list faults on the card and can take the host down with it).
   const void *pool(int c) const { return pool_.at(static_cast<size_t>(c)); }
@@ -367,6 +373,13 @@ class ImageStore {
     auto it = by_key_.find(key);
     if (it != by_key_.end() && it->second.refs > 0) --it->second.refs;
   }
+  bool names_unencoded(const int32_t *tokens, int m) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return std::any_of(tokens, tokens + m, [&](int32_t t) {
+      const Entry *e = entry_of(t);
+      return e && !e->encoded;
+    });
+  }
   // The images tokens[0, m) name that are not encoded, not in `held` and not in the tower yet, appended to `held`; each
   // gets a reference (held while it encodes outside the lock).
   void collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held) {
@@ -412,6 +425,7 @@ class ImageStore {
     e.input.reset();
     --e.refs;
     ++stats_.encoded;
+    if (beside()) stats_.encode_ms += times.total_ms, log.wall_ms += times.total_ms;  // its own time: the calls only look at it
   }
   // Starts the queue's images on the tower, in order, while it can take the next one beside those under way.
   void start_queued(std::vector<uint64_t> &queue, image_rows::EncodeLog &log) {
@@ -437,13 +451,14 @@ class ImageStore {
       start_queued(queue, log);
       if (!tower_->encoding()) break;
       const double left_ms = budget_ms <= 0 ? 0 : budget_ms - ms_since(t0);
-      if (budget_ms > 0 && left_ms <= 0) break;  // the images not started wait for the next part
-      const bool idle = tower_->encode_advance(left_ms);
+      if (budget_ms > 0 && left_ms <= 0 && ran) break;  // the images not started wait for the next part
+      constexpr double kLeastMs = 1e-3;  // (0 would be all of them)
+      const bool idle = tower_->encode_advance(budget_ms <= 0 ? 0 : std::max(left_ms, kLeastMs));
       ran = true;
       for (const auto &f : tower_->take_finished()) encoded(f.tag, f.times, log);
       if (!idle) break;  // an encode under way used the part
     }
-    if (ran) {  // the wall time, not the images' own: images that ran at once overlap
+    if (ran && !beside()) {  // the wall time, not the images' own: images that ran at once overlap
       const double wall_ms = ms_since(t0), built_ms = image_rows::kernel_build_ms() - built0_ms;
       log.wall_ms += wall_ms, log.build_ms += built_ms, ++log.parts;
       std::lock_guard<std::mutex> lk(mu_);

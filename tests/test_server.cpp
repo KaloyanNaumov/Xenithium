@@ -1024,7 +1024,26 @@ class FakeModel final : public core::StepModel {
   std::vector<int32_t> in_todo_;
   bool in_pend_ = false;
   int in_left_ = 0, in_job_parts_ = 0, in_steps_ = 0;
+  // beside_ms > 0: the work runs beside the steps (StepModel::prefill_inputs_beside), an image after the other, beside_ms
+  // each from its turn; prefill calls of other prompts are no error then, one that names an image not done is.
+  int beside_ms = 0;
+  std::vector<int32_t> beside_;  // the images asked for, in order; the first runs since beside_t0_
+  std::chrono::steady_clock::time_point beside_t0_{};
+  bool prefill_inputs_beside() const override { return beside_ms > 0; }
+  bool beside_wants(const int32_t *t, int n) {
+    bool any = false;
+    for (int j = 0; j < n; ++j) {
+      if (t[j] < vocab_ || encoded_.count(t[j])) continue;
+      any = true;
+      if (std::find(beside_.begin(), beside_.end(), t[j]) == beside_.end()) {
+        if (beside_.empty()) beside_t0_ = std::chrono::steady_clock::now();
+        beside_.push_back(t[j]);
+      }
+    }
+    return any;
+  }
   bool prefill_inputs_begin(int s, const int32_t *t, int n) override {
+    if (beside_ms > 0) return ++inputs_begins, beside_wants(t, n);
     if (img_units <= 0) return false;
     if (in_pend_ || pend_ || s < 0 || s >= slots()) ++errors;
     in_todo_.clear();
@@ -1038,6 +1057,18 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   bool prefill_inputs_advance(double budget_ms) override {
+    if (beside_ms > 0) {
+      ++inputs_parts;
+      if (budget_ms <= 0) ++errors;
+      const auto end = beside_t0_ + std::chrono::milliseconds(beside_ms), now = std::chrono::steady_clock::now();
+      if (!beside_.empty() && now < end) std::this_thread::sleep_for(std::min<std::chrono::duration<double, std::milli>>(end - now, std::chrono::duration<double, std::milli>(budget_ms)));
+      if (!beside_.empty() && std::chrono::steady_clock::now() >= end) {
+        encoded_.insert(beside_.front());
+        beside_.erase(beside_.begin());
+        beside_t0_ = std::chrono::steady_clock::now();
+      }
+      return beside_.empty();
+    }
     if (!in_pend_) {
       ++errors;
       return true;
@@ -1056,6 +1087,11 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void prefill_inputs_abort() override {
+    if (beside_ms > 0) {
+      beside_.clear();
+      ++inputs_aborts;
+      return;
+    }
     if (!in_pend_) ++errors;
     in_pend_ = false;
     in_todo_.clear();
@@ -1063,6 +1099,10 @@ class FakeModel final : public core::StepModel {
   }
   // a prefill call naming an image not encoded yet encodes it itself (what a model without the work ahead does)
   void encode_inside(const int32_t *t, int n, int32_t next) {
+    if (beside_ms > 0) {
+      for (int j = 0; j < n; ++j) errors += t[j] >= vocab_ && !encoded_.count(t[j]);
+      return;
+    }
     if (img_units <= 0) return;
     for (int j = 0; j <= n; ++j) {
       const int32_t id = j < n ? t[j] : next;
@@ -10176,6 +10216,33 @@ void test_prefill_inputs() {
     expect(c.toks[2] == solo_p && c.toks[3] == solo_p, "batch engine: a prompt whose images were encoded ahead == the prompt alone");
     expect(fm.inputs_aborts == 1 && c.fin.count(4) == 1, "batch engine: a cancel while its images are encoded drops the work");
     expect(fm.errors == 0, "batch engine: no prefill call while a prompt's images are encoded");
+  }
+  {  // work that runs beside the cards: only the prompts it is for wait
+    FakeModel fm(4, 8192, 256, kVocab);
+    fm.beside_ms = 150;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    const auto done = [&](uint64_t id) {
+      std::lock_guard<std::mutex> lk(c.mu);
+      return c.fin.count(id) == 1;
+    };
+    e.submit(1, img_p, p);  // two images: 300 ms
+    while (fm.inputs_begins == 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    e.submit(2, img_q, p);  // one more behind them
+    e.submit(3, prompt_of(8, 300), p);  // no image: read and answered meanwhile
+    c.wait(1);
+    expect(done(3) && !done(1) && !done(2), "batch engine: a prompt without images is read and answered while others' images are encoded beside the cards");
+    const int begins = fm.inputs_begins;
+    e.submit(4, with_images(50, kVocab + 9, kVocab + 10), p);
+    while (fm.inputs_begins < begins + 20) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    e.cancel(4);  // drops the work of all three: the other two ask again
+    c.wait(4);
+    e.stop();
+    expect(c.toks[1] == solo_p && c.toks[2] == solo_q, "batch engine: prompts whose images were encoded beside the cards == the prompts alone");
+    expect(fm.inputs_aborts == 1 && fm.errors == 0, "batch engine: a cancel drops the work once, and no call names an image not encoded");
   }
   {  // nothing decoding: the work runs whole before the call; the call's time (the cost fit's sample) leaves it out
     FakeModel fm(2, 8192, 256, kVocab);

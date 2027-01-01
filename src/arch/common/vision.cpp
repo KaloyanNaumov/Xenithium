@@ -132,7 +132,22 @@ ScratchBytes scratch_bytes(const model::VisionConfig &v, int max_patches, int to
           .merged = r / static_cast<size_t>(merge_group(v)) * static_cast<size_t>(v.merged_dim()) * 2};
 }
 
-void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) {
+using Clock = std::chrono::steady_clock;
+double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+
+// The units an encode runs in (VisionTower::encode_advance), in order: the embedding, per block the q / k / v with
+// their copies, the attention and the projection + MLP, then the merger with its copies.
+enum class Unit : uint8_t { embed, qkv, attention, mlp, merge, done };
+constexpr size_t kUnits = static_cast<size_t>(Unit::done);
+// An attention unit's query rows are whole work-groups of vit_attention_xmx (32 items x 16 rows), so a cut leaves no
+// partial group but the slice's last.
+constexpr int kAttentionRowsQuantum = 512;
+// An attention not timed yet in an image first runs this share of its rows; that unit's time then sizes the others.
+constexpr int kFirstAttentionShare = 16;
+
+}  // namespace
+
+void read_vision_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) {
   const model::TensorInfo &t = ck.at(name);
   if (t.dtype != model::DType::bf16) throw std::runtime_error("vision tower: " + name + " is " + t.dtype_str + " (bf16 expected)");
   if (t.numel() != expect) throw std::runtime_error("vision tower: " + name + " has " + std::to_string(t.numel()) + " elements, " + std::to_string(expect) + " expected");
@@ -151,21 +166,6 @@ void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vect
   ::close(fd);
 }
 
-using Clock = std::chrono::steady_clock;
-double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
-
-// The units an encode runs in (VisionTower::encode_advance), in order: the embedding, per block the q / k / v with
-// their copies, the attention and the projection + MLP, then the merger with its copies.
-enum class Unit : uint8_t { embed, qkv, attention, mlp, merge, done };
-constexpr size_t kUnits = static_cast<size_t>(Unit::done);
-// An attention unit's query rows are whole work-groups of vit_attention_xmx (32 items x 16 rows), so a cut leaves no
-// partial group but the slice's last.
-constexpr int kAttentionRowsQuantum = 512;
-// An attention not timed yet in an image first runs this share of its rows; that unit's time then sizes the others.
-constexpr int kFirstAttentionShare = 16;
-
-}  // namespace
-
 // What one encode job (a prepare() call, or an encode ahead in parts) encoded, summed for its log line.
 std::string_view tower_op_name(TowerOp op) {
   static constexpr std::array<std::string_view, kTowerOps> kNames = {"upload", "embed", "norm", "qkv", "rope", "exchange",
@@ -175,7 +175,7 @@ std::string_view tower_op_name(TowerOp op) {
 
 EncodeTimes &EncodeTimes::operator+=(const EncodeTimes &o) {
   total_ms += o.total_ms, exchange_ms += o.exchange_ms, gather_ms += o.gather_ms, build_ms += o.build_ms;
-  cards = std::max(cards, o.cards);
+  cards = std::max(cards, o.cards), cpu_threads = std::max(cpu_threads, o.cpu_threads);
   parts += o.parts;
   if (o.op_ms) {
     if (!op_ms) op_ms.emplace();  // value-initialised: zeros
@@ -306,7 +306,7 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
   std::vector<uint16_t> buf;
   // One tensor read once and copied to every tower card: [card] -> its copy.
   auto bf16_on_cards = [&](const std::string &name, int64_t n) {
-    read_tensor(ck, "model.visual." + name, buf, n);
+    read_vision_tensor(ck, "model.visual." + name, buf, n);
     std::vector<bf16 *> out;
     for (const auto &C : cards_) {
       out.push_back(static_cast<bf16 *>(device_alloc(C->c, buf.size() * 2)));
@@ -316,7 +316,7 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
     return out;
   };
   auto f32_on_cards = [&](const std::string &name, int64_t n) {  // the norms' gamma and beta, widened for the norm kernel
-    read_tensor(ck, "model.visual." + name, buf, n);
+    read_vision_tensor(ck, "model.visual." + name, buf, n);
     std::vector<float> f(buf.size());
     for (size_t i = 0; i < buf.size(); ++i) f[i] = k::bf16_value(buf[i]);
     std::vector<float *> out;

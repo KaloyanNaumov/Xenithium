@@ -14,7 +14,7 @@
 // by bf16 rounding between card counts (bounded against the one-card rows in tests/test_vision.cpp), and are the same
 // run to run for one count.
 //
-// The image rows (VisionStore = ImageStore<VisionTower>, image_store.hpp) live on EVERY card of the fabric, because
+// The image rows (VisionStore = ImageStore<VisionEncoder>, image_store.hpp) live on EVERY card of the fabric, because
 // every card's embedding gather reads them (a four-card model gathers on all four).
 #pragma once
 
@@ -51,26 +51,54 @@ struct VisionTowerOptions {
   int min_patches_per_card = 1024;
 };
 
-class VisionTower {
+// A Qwen3-VL-family tower as the image store drives it, wherever it runs: on the cards (VisionTower) or on the host CPU
+// (HostVisionTower, host_vision_tower.hpp).
+//   can_begin: whether an image of `patches` patches can start beside those under way.
+//   encode_begin starts one: `in` -> dst[c] (device rows [tokens][out_hidden] bf16 on card c, every card of the fabric).
+//   Nothing need run yet; `in` must live until it ends; tag names it in take_finished().
+//   encode_advance: about budget_ms of every encode under way (<= 0: all of them); true once none is.
+//   take_finished: the encodes that ended since the last call (their rows are in dst).
+//   encode_drop discards every started encode.
+//   beside: the encodes run beside the cards' work, which need not stop for them (core::StepModel::prefill_inputs_beside).
+class VisionEncoder {
  public:
   using Input = model::VisionInput;
   using Config = model::VisionConfig;
+  struct Finished {
+    uint64_t tag = 0;
+    EncodeTimes times{};
+  };
+  virtual ~VisionEncoder() = default;
+  virtual int max_patches() const = 0;
+  virtual size_t values_per_patch() const = 0;
+  virtual int out_dim() const = 0;  // a projected row's width
+  virtual bool beside() const { return false; }
+  [[nodiscard]] virtual bool can_begin(int patches) const = 0;
+  virtual void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag) = 0;
+  [[nodiscard]] virtual bool encode_advance(double budget_ms) = 0;
+  [[nodiscard]] virtual std::vector<Finished> take_finished() = 0;
+  virtual void encode_drop() = 0;
+  [[nodiscard]] virtual bool encoding() const = 0;
+  [[nodiscard]] virtual int encodes_under_way() const = 0;
+};
 
+class VisionTower final : public VisionEncoder {
+ public:
   // max_patches: the largest image's patches (scratch sizing; preprocess() never exceeds it at the server's cap). Also
   // makes oneDNN's kernels for the linears at every row count an encode can give them (the cards at once, on the host:
   // ~0.7-1.4 s at 4,096-49,152 patches per card on B70s), so no encode generates one.
   VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches, VisionTowerOptions opts = {});
   VisionTower(const VisionTower &) = delete;
   VisionTower &operator=(const VisionTower &) = delete;
-  ~VisionTower();
+  ~VisionTower() override;
 
   // Bytes the tower would hold on card c of a `cards`-card fabric (weights + scratch), without loading: the serving
   // backend reserves them before the hot experts fill the VRAM. The same on every card the tower runs on; 0 past them.
   static size_t bytes_on(const model::VisionConfig &vc, int max_patches, int cards, int c, const VisionTowerOptions &opts = {});
   size_t bytes(int c) const;
-  int max_patches() const { return max_patches_; }
-  size_t values_per_patch() const { return static_cast<size_t>(vc_.patch_dim()); }
-  int out_dim() const { return vc_.out_hidden; }  // a projected row's width
+  int max_patches() const override { return max_patches_; }
+  size_t values_per_patch() const override { return static_cast<size_t>(vc_.patch_dim()); }
+  int out_dim() const override { return vc_.out_hidden; }
 
   // The cards an image of `patches` patches is split over: fewer than the tower's for a small image, where a card's
   // share of the work would be shorter than the copies between the cards.
@@ -91,17 +119,13 @@ class VisionTower {
   //   encode_drop discards every started encode.
   // The parts run the kernels of one encode on the same rows (only the attention is launched per range of query rows,
   // which keeps each row's bits), so the rows do not depend on the cut nor on what ran beside them.
-  [[nodiscard]] bool can_begin(int patches) const;
-  void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag = 0);
-  [[nodiscard]] bool encode_advance(double budget_ms);
-  struct Finished {
-    uint64_t tag = 0;
-    EncodeTimes times{};
-  };
-  [[nodiscard]] std::vector<Finished> take_finished();
-  void encode_drop();
-  [[nodiscard]] bool encoding() const { return !jobs_.empty(); }
-  [[nodiscard]] int encodes_under_way() const { return static_cast<int>(jobs_.size()); }
+  [[nodiscard]] bool can_begin(int patches) const override;
+  void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag = 0) override;
+  [[nodiscard]] bool encode_advance(double budget_ms) override;
+  [[nodiscard]] std::vector<Finished> take_finished() override;
+  void encode_drop() override;
+  [[nodiscard]] bool encoding() const override { return !jobs_.empty(); }
+  [[nodiscard]] int encodes_under_way() const override { return static_cast<int>(jobs_.size()); }
   double last_ms() const { return last_.total_ms; }
   const EncodeTimes &last_times() const { return last_; }  // the encode that ended last
 
@@ -155,6 +179,6 @@ class VisionTower {
 };
 
 // The image rows of this tower's images (image_store.hpp).
-using VisionStore = ImageStore<VisionTower>;
+using VisionStore = ImageStore<VisionEncoder>;
 
 }  // namespace xenithium::arch

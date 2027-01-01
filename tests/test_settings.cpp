@@ -253,6 +253,13 @@ void test_needs() {
   expect(unused_on("qwen38", "XEN_HOT", {}).empty(), "needs: the arch with the capability reads it");
   expect(unused_on("qwen38", "XEN_KV", {{"XEN_STUB", "1"}}) == "not used by the stub engine", "needs: the stub engine reads a few settings only");
   expect(unused_on("", "XEN_HOT", {}).empty(), "needs: the open profile reads every setting");
+  const st::Values image{{"XEN_VISION", "1"}}, on_cpu{{"XEN_VISION", "1"}, {"XEN_VISION_TOWER", "host"}};
+  expect(unused_on("qwen38", "XEN_VISION_TOWER", image).empty() && unused_on("qwen35", "XEN_VISION_TOWER", image).empty() &&
+             !unused_on("nemochonk", "XEN_VISION_TOWER", image).empty() && !unused_on("qwen38", "XEN_VISION_TOWER", {{"XEN_VISION", "0"}}).empty(),
+         "needs: the image encoder's place, with image input on an arch whose encoder runs on the CPU");
+  expect(unused_on("qwen38", "XEN_VISION_TOWER_THREADS", on_cpu).empty() && !unused_on("qwen38", "XEN_VISION_TOWER_THREADS", image).empty() &&
+             !unused_on("qwen38", "XEN_VISION_PROFILE", on_cpu).empty(),
+         "needs: its threads on the CPU, its profile on the cards");
   const st::Values launched = st::launch_values({{"XEN_QUEUE_POLICY", "fifo"}, {"XEN_QUEUE_AGING", "99"}}, xenithium::model::arch_settings("qwen35"));
   expect(launched.at("XEN_QUEUE_AGING") == st::catalog().default_of(*st::catalog().find("XEN_QUEUE_AGING")),
          "launch_values: an unused setting is launched at its default");

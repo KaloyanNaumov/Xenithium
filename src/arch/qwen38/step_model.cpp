@@ -84,6 +84,8 @@ void StepModelAdapter::prefill_inputs_abort() {
   if (m_.vision()) m_.vision()->encode_drop();
 }
 
+bool StepModelAdapter::prefill_inputs_beside() const { return m_.vision() && m_.vision()->beside(); }
+
 void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {
   m_.use_slot(slot);
   m_.prefill(

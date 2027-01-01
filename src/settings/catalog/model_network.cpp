@@ -10,6 +10,7 @@ namespace {
 constexpr Choice kChatTemplateChoices[] = {{"auto", "auto (checkpoint template)"}, {"builtin", "built-in renderer"},
     {"jinja", "checkpoint template only"}};
 constexpr Choice kHostChoices[] = {{"0.0.0.0", "0.0.0.0 (LAN)"}, {"127.0.0.1", "127.0.0.1 (this host)"}};
+constexpr Choice kVisionTowerChoices[] = {{"card", "on the cards"}, {"host", "on the CPU"}};
 constexpr Choice kVisionMaxPixelsChoices[] = {{"262144"}, {"1048576"}, {"4194304"}};
 constexpr Choice kVisionImagesChoices[] = {{"4"}, {"16"}, {"64"}};
 constexpr Choice kMediaDomainsNames[] = {{"", "any host"}};
@@ -77,6 +78,28 @@ constexpr Setting kEntries[] = {
          "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool. "
          "nemochonk: about 2 GiB per card on two cards (the encoder's layers split over the cards, the image rows on each), from the hot experts: with the "
          "shipped preset on two B70, 435 of 14,848 experts move to host RAM."},
+    {.key = "XEN_VISION_TOWER", .flag = "--vision-tower", .label = "Image encoder runs", .group = Group::model_network, .kind = Kind::choice,
+     .bounds = {.choices = kVisionTowerChoices}, .bind = bind<&serve::Options::vision_tower>(), .value_hint = "card|host",
+     .needs = {Capability::vision_tower_place}, .moves_memory = true, .file = FileScope::model,
+     .brief = "With image input on: where images are encoded.\n"
+         "\n"
+         "`card`  on the cards, with the encoder in VRAM\n"
+         "`host`  on the CPU: the cards hold only the encoded images\n"
+         "\n"
+         "Gives (host): + the encoder's VRAM on every card, for more hot experts (qwen38) or a larger auto KV pool (27B).\n"
+         "Takes (host): - seconds instead of milliseconds per new image, more with its size. Only the request that sent it waits; the others go on, "
+         "slower where they share the CPU's cores. - host RAM for the encoder, about what it takes on one card.\n"
+         "Output: a reply to an image can differ: the CPU computes the image in fp32, the cards in bf16.\n"
+         "Needs: a CPU with AVX2 and FMA, or AVX-512."},
+    {.key = "XEN_VISION_TOWER_THREADS", .flag = "--vision-tower-threads", .label = "Image encoder CPU threads", .group = Group::model_network,
+     .kind = Kind::integer, .bounds = {.lo = 0, .hi = 256}, .bind = bind<&serve::Options::vision_tower_threads>(), .unit = "threads", .value_hint = "N",
+     .needs = {Capability::vision_tower_place}, .file = FileScope::model,
+     .brief = "CPU threads for `XEN_VISION_TOWER` host. They run at a lower priority than the rest of the server.\n"
+         "\n"
+         "`0`  half the machine's hardware threads, less two\n"
+         "\n"
+         "Gives (more): + time to first token of a request with a new image.\n"
+         "Takes (more): - speed of the running streams while an image is encoded."},
     {.key = "XEN_VISION_MAX_PIXELS", .flag = "--vision-max-pixels", .label = "Image size cap", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 16777216, .choices = kVisionMaxPixelsChoices}, .bind = bind<&serve::Options::vision_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,
