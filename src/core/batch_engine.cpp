@@ -178,6 +178,9 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
     if (!cfg_.kv_spill_dir.empty())
       std::fprintf(stderr, "engine: KV offloading to the file-system tier on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
                    cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records, static_cast<long long>(cfg_.kv_spill_min_tokens));
+    if (cfg_.store_policy == "fast")  // nothing is ever written, so nothing can come back (unless the directory holds records of an earlier run)
+      std::fprintf(stderr, "engine: warning: KV offloading is on and the store policy is fast: no conversation is ever copied into the tier. "
+                           "--kv-store-policy ahead copies each from its second request on (kv.set store_policy while serving)\n");
     const std::string idx_path = spill_idx_path();  // "": the CPU tier alone keeps nothing across a restart
     if (!idx_path.empty()) idx_flush_.start(idx_path);  // index.bin is written on its own thread, never on the scheduler's
     const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
@@ -3017,6 +3020,8 @@ void BatchEngine::pc_evict(int slot) {
   c.ahead_rec = 0;
   c.ahead_pos = 0;
   c.head = -1;
+  c.turn = -1;
+  c.served = false;
   if (kv_shared_) m_.kv_release(slot);
 }
 
@@ -3130,6 +3135,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.kv_key = kv_key;
   e.kv_tokens = kv_key != 0 ? pos : 0;
   e.chain = c.chain;
+  e.turn = c.turn;
   const uint64_t rec = spill_idx_.add(std::move(e));
   if (ahead) {  // this sequence's copy is the newest one: the one it made before is a shorter state of the same sequence
     if (const int old = spill_idx_.find(c.ahead_rec); old >= 0 && c.ahead_rec != rec) {
@@ -3267,6 +3273,8 @@ void BatchEngine::pc_park(Req &r, Finish f) {
   c.hist.clear();
   c.pend = static_cast<int64_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prefilled);
   c.head = pc_head(r);
+  c.turn = r.params.prefix_mark > 0 ? std::min<int64_t>(r.params.prefix_mark, c.pend) : c.pend;
+  c.served = r.prefilled == r.prompt.size();
   if (r.prefilled == r.prompt.size()) {  // the prompt, then every emitted token (the last one not fed yet)
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
     c.hist.insert(c.hist.end(), r.out.begin(), r.out.end());
@@ -3318,6 +3326,23 @@ size_t BatchEngine::pc_next_snaps(int slot) const {
   const bool strict = m_.prefix_strict();
   while (n > 0 && (strict ? c.snaps[n - 1].pos >= c.pend : c.snaps[n - 1].pos > c.pend)) --n;
   return n;
+}
+
+// The next request of a conversation repeats the last prompt up to its reply header, so a parked sequence whose turn T holds whole is the
+// one T goes on from; the longest such turn, when several do. Where T's state comes from says nothing about it: the newest snapshot can
+// lie any distance before the last prompt's end (short turns leave none), and a tie takes any slot with the same head. A prompt that was
+// cancelled while it was read keeps the count for the request that repeats it, and adds nothing to it.
+int BatchEngine::pc_follows(const std::vector<int32_t> &T) const {
+  int64_t turn = 0;
+  int chain = 1;
+  for (size_t s = 0; s < pc_.size(); ++s) {
+    const SlotCache &c = pc_[s];
+    if (c.turn <= turn || c.turn > static_cast<int64_t>(std::min(T.size(), c.hist.size())) || busy(static_cast<int>(s))) continue;
+    if (!std::equal(c.hist.begin(), c.hist.begin() + static_cast<std::ptrdiff_t>(c.turn), T.begin())) continue;
+    turn = c.turn;
+    chain = std::max(1, c.chain + (c.served ? 1 : 0));
+  }
+  return chain;
 }
 
 // The prompt shares no more than the parked sequence's head (the system turns), and the sequence has a later state its own
@@ -3690,19 +3715,14 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     best = PcCand{};
     dst = pick_free(-1);
   }
-  // kv store policy: a request that continues the sequence the source's last request left (its live state, or its last prompt's snapshot)
-  // is that sequence's next request; one that only shares a prefix other sequences have (a system prompt) starts a sequence of its own.
-  // Read before the evictions below clear the source's entry.
-  int src_chain = 0;
-  bool same_seq = false;
-  if (best.src >= 0) {
-    const SlotCache &sc = pc_[static_cast<size_t>(best.src)];
-    src_chain = sc.chain;
-    same_seq = !busy(best.src) && sc.pend > 0 && (best.snap < 0 || best.R + std::max(1, m_.snap_align()) >= sc.pend);
-  } else if (best.src == -2) {
-    if (const model::KvSpillIndex::Entry *re = spill_idx_.get(spill_idx_.find(best.rec))) src_chain = std::max(1, re->chain);
-    same_seq = true;
-  }
+  // kv store policy: how many requests of its conversation this one makes (pc_follows, or the record it reloads); one that only shares a
+  // prefix other sequences have (a system prompt) starts at 1. Read before the evictions below clear the parked entries.
+  const int parked_chain = spill_on_ && use_cache ? pc_follows(T) : 1;
+  int rec_chain = 1;
+  if (best.src == -2)
+    if (const model::KvSpillIndex::Entry *re = spill_idx_.get(spill_idx_.find(best.rec));
+        re && (re->turn < 0 || lcp2(T, re->hist.data(), re->hist.size(), {}) >= re->turn))
+      rec_chain = std::max(1, re->chain) + 1;
   // 3. pages: positions [0, need) on dst, evicting other parked sequences while the pool is short (the source's too, when
   //    it is not dst); first check that it can work at all, so nothing is evicted for a request that waits anyway. A fork
   //    keeps its source's pages: when that is what the pool lacks, the request runs in place on a parked source or from
@@ -3765,6 +3785,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   dc.live = -1;
   dc.pend = -1;
   dc.head = -1;
+  dc.turn = -1;
+  dc.served = false;
   dc.tick = ++pc_tick_;
   lend_pressure(dst, need, dst, keep_src);
   // (prefix_fork_unshared: a sharing fork maps [0, R) onto the source's pages first, then reserves the rest)
@@ -3800,7 +3822,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     if (!pc_tier2_in(best, dst, T, tier, start)) best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
   place_ext_ = best.src == -2;
-  dc.chain = best.src != -1 && same_seq ? src_chain + 1 : 1;  // (a reload that failed left no source: a sequence of its own)
+  dc.chain = std::max(parked_chain, best.src == -2 ? rec_chain : 1);  // (a reload that failed left no record to count from)
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.prefix_queries += static_cast<uint64_t>(TN);

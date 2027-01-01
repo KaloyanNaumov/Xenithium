@@ -399,8 +399,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_KV_STORE_AFTER_REQUESTS", .flag = "--kv-store-after-requests", .label = "KV offloading: requests before the copy", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 1048576, .choices = kKvStoreAfterChoices}, .bind = bind<&serve::Options::kv_store_after_requests>(), .unit = "requests", .value_hint = "N",
      .needs = {Capability::kv_offload},
-     .brief = "With `XEN_KV_STORE_POLICY` `ahead`: the request of a conversation at which its parked state is first copied. A request counts when it continues the state the one "
-         "before it left (a tool round, a follow-up message); a request that only shares a prompt prefix with another conversation starts a count of its own.\n"
+     .brief = "With `XEN_KV_STORE_POLICY` `ahead`: the request of a conversation at which its parked state is first copied. A request counts when it repeats the whole prompt of the one "
+         "before it and goes on (a tool round, a follow-up message); a request that only shares a prompt prefix with another conversation starts a count of its own.\n"
          "\n"
          "`1`  copy after every request, a one-shot prompt too\n"
          "`2`  the second request of a conversation (the default): a prompt that gets no follow-up is never copied\n"

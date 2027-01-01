@@ -97,7 +97,10 @@ class SpillModel final : public core::StepModel {
   int64_t capacity() const override { return cap_; }
   int64_t vocab() const override { return kVocab; }
   int max_rows() const override { return slots(); }
-  int prefill_chunk() const override { return 64; }
+  int prefill_chunk() const override { return chunk_; }
+  int snap_align() const override { return align_; }
+  // before the engine starts: snapshots at multiples of `align`, calls of up to `chunk` rows, a store of `snaps`
+  void set_shape(int align, int chunk, int snaps) { align_ = align, chunk_ = chunk, snap_cap_ = snaps; }
 
   void begin(int s) override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -178,10 +181,10 @@ class SpillModel final : public core::StepModel {
   }
 
   // the prefix cache: a snapshot is a copy of the slot's history
-  int snap_capacity() const override { return 64; }
+  int snap_capacity() const override { return snap_cap_; }
   int snap_save(int s) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (snaps_.size() >= 64) return -1;
+    if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
     const int id = next_snap_++;
     snaps_[id] = hist_.at(static_cast<size_t>(s));
     return id;
@@ -484,6 +487,7 @@ class SpillModel final : public core::StepModel {
   std::vector<std::vector<int32_t>> hist_;
   std::vector<int64_t> held_;
   int64_t cap_, pool_;
+  int align_ = 1, chunk_ = 64, snap_cap_ = 64;
   int pf_slot_ = 0;
   std::vector<int32_t> picks_;
   std::map<int, std::vector<int32_t>> snaps_;
@@ -961,6 +965,42 @@ std::vector<int32_t> turn_of(const std::vector<int32_t> &prompt, const Got &g) {
   return t;
 }
 
+// A model like the served ones: snapshots at multiples of 64, calls of up to 1,024 rows, the server's mark policy.
+core::BatchConfig cfg_chat(const std::string &dir, const char *policy) {
+  core::BatchConfig bc = cfg_store(dir, 32, policy);
+  bc.prefix_min_tokens = 256;
+  bc.prefix_mark_min = 256;
+  bc.kv_spill_min_tokens = 256;
+  bc.prefix_mark_last = bc.prefix_mark_head = bc.prefix_slot_reserve = true;
+  return bc;
+}
+
+// A chat as the server renders it: the system head (the same in every chat), then user and assistant messages, the last of them the
+// open header of the reply. The next turn renders everything before that header the same way and the reply in another form.
+struct Chat {
+  static constexpr int kHead = 320, kOpen = 6;
+  std::vector<int32_t> body;  // everything before the open header
+  explicit Chat(uint32_t seed, int user) {
+    body = prompt_of(kHead, 1, 5);
+    say(seed, user);
+  }
+  void say(uint32_t seed, int n) {
+    const auto m = prompt_of(n, static_cast<int32_t>(3 + seed % 7), seed);
+    body.insert(body.end(), m.begin(), m.end());
+  }
+  std::vector<int32_t> prompt() const {
+    std::vector<int32_t> p = body;
+    for (int k = 0; k < kOpen; ++k) p.push_back(2);
+    return p;
+  }
+  core::SamplingParams params(int max_tokens) const {
+    core::SamplingParams sp = greedy(max_tokens);
+    sp.prefix_head = kHead;
+    sp.prefix_mark = static_cast<int32_t>(body.size());
+    return sp;
+  }
+};
+
 core::CtlResult kv_set(core::BatchEngine &e, const char *key, core::CtlValue v) {
   core::CtlArgs a;
   a.emplace_back(key, std::move(v));
@@ -1062,6 +1102,53 @@ void test_store_ahead_rollback_waits() {
   expect(fm.copy_races() == 0, "store ahead rollback: the edit wrote into no page the copy still read (" + std::to_string(fm.copy_races()) + ")");
   expect(g3.facts && g3.facts->save_defers >= 1, "store ahead rollback: the edit waited for the copy of its own slot (" + std::to_string(g3.facts ? g3.facts->save_defers : 0) + " deferrals)");
   expect(s.kv_state_retries == 0 && fm.bad_tokens() == 0, "store ahead rollback: the model never refused a call");
+}
+
+// K6. Chats as the server sends them: the snapshot a turn continues from sits 64 to 127 tokens before the last prompt's end, or further back
+// when the turns between were short, and the next turn differs from the last prompt in its reply header. Each chat is copied from its second
+// request on. A prompt that shares the system head alone is a chat of its own, whichever slot its head comes from.
+void test_store_ahead_chats(int user, const char *what) {
+  const std::string w = std::string("store chats (") + what + "): ";
+  TmpDir dir;
+  SpillModel fm(16, 8192, 0);
+  fm.set_shape(64, 1024, 48);
+  fm.set_async(true, 1);
+  core::BatchEngine e(fm, cfg_chat(dir.path, "ahead"));
+  Collect sink;
+  e.start(&sink);
+  uint64_t id = 0;
+  bool right = true;
+  auto ask = [&](const Chat &c) {
+    e.submit(++id, c.prompt(), c.params(8));
+    right &= sink.wait_all({id}, 20);
+    std::lock_guard<std::mutex> lk(sink.mu);
+    right &= sink.by[id].toks == reference(c.prompt(), 8);
+  };
+  std::vector<Chat> chats;
+  for (uint32_t k = 0; k < 3; ++k) chats.emplace_back(100 + k, 150);
+  for (const Chat &c : chats) ask(c);
+  const auto first = e.stats();
+  expect(first.store_copies_ahead == 0 && first.store_skipped_one_shot == 3, w + "no first request is copied (" + std::to_string(first.store_copies_ahead) + " copies, " +
+                                                                                 std::to_string(first.store_skipped_one_shot) + " skipped)");
+  auto turn = [&](uint32_t t) {
+    for (uint32_t k = 0; k < chats.size(); ++k) {
+      chats[k].say(200 + 10 * t + k, user);  // the reply as the template renders it back, and the new message
+      ask(chats[k]);
+    }
+  };
+  turn(0);
+  const auto second = e.stats();
+  expect(second.store_copies_ahead == 3 && second.store_skipped_one_shot == 3, w + "every chat's second request is copied (" + std::to_string(second.store_copies_ahead) + " copies, " +
+                                                                                    std::to_string(second.store_skipped_one_shot) + " skipped)");
+  for (uint32_t t = 1; t < 4; ++t) turn(t);
+  const auto later = e.stats();
+  expect(later.store_skipped_one_shot == 3, w + "no later turn counts as a first request (" + std::to_string(later.store_skipped_one_shot) + " skipped)");
+  for (uint32_t k = 0; k < 6; ++k) ask(Chat(900 + k, 150));
+  const auto shots = e.stats();
+  expect(shots.store_copies_ahead == later.store_copies_ahead && shots.store_skipped_one_shot == 9, w + "six prompts that share the system head alone are not copied (" +
+                                                                                                         std::to_string(shots.store_copies_ahead - later.store_copies_ahead) + " copies)");
+  expect(right && fm.copy_races() == 0, w + "every answer is a cold prefill's");
+  e.stop();
 }
 
 // K3. fast never copies at eviction and never waits: the evicted sequence is prefilled again on its next request; its eviction counts without a copy.
@@ -1194,6 +1281,8 @@ int main() {
     test_store_fast();
     test_store_reload_identical();
     test_store_runtime_keys();
+    test_store_ahead_chats(150, "long turns");
+    test_store_ahead_chats(30, "short turns");
     bool covered_fast = false, covered_ahead = false;
     for (int attempt = 0; attempt < 3 && !covered_fast; ++attempt) covered_fast = test_soak(attempt, false, "fast");
     expect(covered_fast, "soak fast: preemptions and evictions happened with no copy at all (up to 3 runs)");
