@@ -32,6 +32,7 @@ struct Waiter {
   size_t left = 0;     // its tokens not yet read (> 0)
   uint64_t admit = 0;  // admission order (earlier = smaller)
   uint64_t served = 0; // the loop stamp of its last call (0 = none yet)
+  double waited_ms = 0; // since its last call started, or since it was admitted when it had none
 };
 
 struct Call {
@@ -52,9 +53,12 @@ inline int budget_rows(const Policy &p, int decode_rows) {
 // A prompt with at most this many tokens left is a small one: about one call, whatever its exact length.
 inline constexpr size_t kSmallRows = 512;
 
+// A prompt with more than kSmallRows left that has had no call for this long takes the next one from the small prompts (pick).
+inline constexpr double kLongWaitMs = 2000;
+
 // The ordering every pick uses. Small prompts first, among themselves as they were admitted: by length, a small prompt would be passed by
 // every shorter one that comes after it, for as long as they come. Then the others: fewest tokens left, then earliest admitted, then
-// position. Nothing bounds how long those wait: as long as small prompts come as fast as they are read, a long one is not read.
+// position. How long the others wait behind small ones is bounded in pick, not here.
 inline bool shorter(const Waiter &a, size_t ia, const Waiter &b, size_t ib) {
   const bool sa = a.left <= kSmallRows, sb = b.left <= kSmallRows;
   if (sa != sb) return sa;
@@ -66,11 +70,19 @@ inline bool shorter(const Waiter &a, size_t ia, const Waiter &b, size_t ib) {
 
 // The waiter whose call runs next. The first `max_partial` waiters in the order above are the partial prefills in flight; the one served
 // longest ago among them goes (ties: the first in the order). With max_partial 1 that is the first in the order.
-inline int pick(const Policy &p, const std::vector<Waiter> &w) {
+//
+// Where that would start with a small prompt, a long one (more than kSmallRows left) that has waited kLongWaitMs takes this call
+// instead: the one with the fewest tokens left, in the first `max_partial` or not. Not twice in a row: `after_long` says the last
+// call went to a long prompt, and then the small ones get theirs first. So under a stream of small prompts the calls alternate at
+// worst, and a long prompt has a call about every kLongWaitMs. Among long prompts alone the order is unchanged.
+inline int pick(const Policy &p, const std::vector<Waiter> &w, bool after_long = false) {
   if (w.empty()) return -1;
   std::vector<size_t> order(w.size());
   for (size_t i = 0; i < w.size(); ++i) order[i] = i;
   std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return shorter(w[a], a, w[b], b); });
+  if (!after_long && w[order[0]].left <= kSmallRows)  // a small one is waiting (they are first in the order)
+    for (const size_t c : order)
+      if (w[c].left > kSmallRows && w[c].waited_ms >= kLongWaitMs) return static_cast<int>(c);
   const size_t k = std::min(order.size(), static_cast<size_t>(std::max(1, p.max_partial)));
   size_t best = order[0];
   for (size_t j = 1; j < k; ++j) {
@@ -106,9 +118,9 @@ inline int parts(double call_ms, double part, int layers) {
 }
 
 // The next call beside `decode_rows` decoding rows.
-inline Call plan(const Policy &p, int decode_rows, const std::vector<Waiter> &w) {
+inline Call plan(const Policy &p, int decode_rows, const std::vector<Waiter> &w, bool after_long = false) {
   Call c;
-  c.index = pick(p, w);
+  c.index = pick(p, w, after_long);
   if (c.index < 0) return c;
   const Waiter &x = w[static_cast<size_t>(c.index)];
   c.rows = static_cast<int>(std::min<size_t>(x.left, static_cast<size_t>(rows_cap(p, x, decode_rows))));

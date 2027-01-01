@@ -7,7 +7,8 @@
 //   2. drop requests past the queue deadline, admit waiting requests into free slots (the
 //      admission policy: fifo or sjf, core/admission.hpp);
 //   3. one prefill call: the admitted requests with at most 512 prompt tokens left in the order they came, then the
-//      one with the fewest left (so prompts finish one after another instead of all at the end; pfplan::shorter).
+//      one with the fewest left (so prompts finish one after another instead of all at the end; pfplan::shorter). A
+//      longer one that had no call for pfplan::kLongWaitMs takes the next from the short ones, never twice in a row.
 //      While other requests decode, the call is sized to the stall budget (prefill_stall_ms): the
 //      decoding streams wait at most about that long per loop. With max_num_batched_tokens the call is instead
 //      the loop's token budget less the decode rows, and with max_num_partial_prefills above 1 the prompts in flight
@@ -866,6 +867,7 @@ class BatchEngine final : public Engine {
     std::vector<int> tree;  // their parent rows when they are a tree (StepModel::draft_parents)
     clock::time_point t_submit, t_admit;
     uint64_t pf_served = 0;            // the loop stamp of this request's last prefill call (pf_seq_); prompts in flight rotate on it
+    clock::time_point pf_t{};          // when that call started: a long prompt waiting too long since then (or since t_admit) gets one (pfplan::pick)
     RequestFacts fx;                   // what it alone saw (core/request_facts.hpp): plain counters, the engine thread's, sent on its last event
     clock::time_point t_first{};       // XEN_REQ_LOG: its first emitted token
     size_t cached = 0;                 // prompt tokens continued from the prefix cache (first event, XEN_REQ_LOG)
@@ -1319,6 +1321,7 @@ class BatchEngine final : public Engine {
   std::deque<std::pair<int, double>> pf_samples_;  // recent prefill calls: (rows, ms)
   bool pf_skipped_ = false;  // the last call's sample was left out of the fit (record_prefill)
   uint64_t pf_seq_ = 0;      // prefill calls started (stamps Req::pf_served)
+  bool pf_long_last_ = false;  // the last one went to a prompt with more than pfplan::kSmallRows left (pfplan::pick)
   struct PfPending {  // a prefill call split into parts
     bool active = false;
     uint64_t id = 0;   // its request

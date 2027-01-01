@@ -204,6 +204,10 @@ struct Collect final : core::EventSink {
     cv.wait_for(lk, std::chrono::seconds(20), [&] { return by[id].fin != core::Finish::none; });
     return by[id];
   }
+  bool ended(uint64_t id) {
+    std::lock_guard<std::mutex> lk(mu);
+    return by[id].fin != core::Finish::none;
+  }
 };
 
 core::SamplingParams greedy(int n) {
@@ -306,11 +310,44 @@ void test_small_prompts_by_arrival() {
   expect(m.reads() == std::vector<int>({70, 450, 130, 100, 110, 900}), "small prompts: read in the order they came, the 900-token one after them (" + got + " )");
 }
 
+// A prompt of more than 512 tokens under small ones that do not stop gets its call after about 2 s.
+void test_long_prompt_among_small() {
+  SharedModel m(1);
+  core::BatchConfig bc;
+  bc.eos_ids = {kEos};
+  bc.log_interval_s = 0;
+  bc.adaptive_depth = false;
+  core::BatchEngine e(m, bc);
+  Collect sink;
+  e.start(&sink);
+  uint64_t next = 100, done = 100;
+  const auto small = [&] {
+    auto p = text(100, static_cast<uint32_t>(next));
+    e.submit(next++, p, greedy(1));
+  };
+  for (int i = 0; i < 5; ++i) small();
+  e.submit(2, text(900, 7), greedy(1));
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto since = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+  double first = -1;
+  while (since() < 8000) {  // one more each time one is read
+    sink.wait(done++);
+    small();
+    if (first < 0 && sink.ended(2)) first = since();
+  }
+  while (done < next) sink.wait(done++);
+  sink.wait(2);
+  if (first < 0) first = since();
+  e.stop();
+  expect(first < 5000, "a 900-token prompt under a stream of small ones: read after " + std::to_string(static_cast<int>(first)) + " ms of an 8000 ms stream");
+}
+
 }  // namespace
 
 int main() {
   try {
     test_small_prompts_by_arrival();
+    test_long_prompt_among_small();
     for (const int pad : {1, 64})
       for (const int leaver : {0, 1})
         for (const bool retry : {true, false}) test_cancel(pad, leaver, retry);
