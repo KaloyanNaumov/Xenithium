@@ -325,6 +325,8 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
       kw.set("enable_thinking", Value::boolean(*type == "enabled"));
       chat.set("chat_template_kwargs", std::move(kw));
     }
+    // the API's cap on the reasoning: this server's reasoning-token budget (a request's own field below wins)
+    if (const Value *b = th->get("budget_tokens"); type && *type == "enabled" && b && b->is_number()) chat.set("thinking_token_budget", *b);
   }
   if (const Value *oc = r.get_object("output_config"))  // effort: read by the server (messages::effort_level)
     if (const Value *f = oc->get("format"); f && !f->is_null()) {
@@ -338,8 +340,9 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
   // A client names a Claude model (Claude Code's background calls do) whatever the server serves: those run on the
   // served model. Any other name has to be the served one (the chat path answers 404 otherwise).
   if (const std::string *m = r.get_string("model"); m && m->rfind("claude-", 0) != 0) chat.set("model", Value::string(*m));
-  for (const char *k : {"max_tokens", "stream", "temperature", "top_p", "top_k", "tool_grammar", "constraint_in_prompt"})
-    if (const Value *v = r.get(k)) chat.set(k, *v);
+  for (const char *k : {"max_tokens", "stream", "temperature", "top_p", "top_k", "tool_grammar", "constraint_in_prompt", "thinking_token_budget", "cjk_mask", "xen_speculative",
+                        "vllm_xargs"})
+    if (const Value *v = r.get(k); v && !v->is_null()) chat.set(k, *v);
   return true;
 }
 

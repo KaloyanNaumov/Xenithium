@@ -34,6 +34,12 @@ tests/test_thinking_effort_host.cpp carry that header, and the budget's engine s
 b-line's. The request field `thinking_token_budget` and its validation follow vLLM
 (https://github.com/vllm-project/vllm, Apache License 2.0); no vLLM source code is included.
 
+Requests and tool calls — from b-line (https://github.com/nxtlvlyt/b-line, Copyright 2026 nxtlvltech, Apache License 2.0):
+a tool call the output ends inside of is text (commit cf810e12; cut_off in src/text/chat/parser_qwen3.cpp, its cases in
+tests/test_chat.cpp and tests/data/chat_golden.json), argument types behind a local $ref (77e009e4;
+src/text/chat/parse_args.cpp), the streamed call ids in response.completed (77e009e4; src/server/responses.cpp) and one
+seed per choice (b4ab8dc1; src/server/server.cpp).
+
 ggml / llama.cpp — the GGUF quantisation formats that the GGUF expert paths read.
 Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
 Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,

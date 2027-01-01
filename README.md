@@ -144,6 +144,7 @@ scripts/launch.sh
 <summary><b>Docker</b></summary>
 
 ```bash
+mkdir -p .cache build/launch ~/.local/state/xenithium   # once: folders the container writes to; Docker would create them owned by root
 docker compose build
 docker compose up -d server
 ```

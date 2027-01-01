@@ -25,10 +25,15 @@ constexpr int kMaxLits = 64;  // literals per enum / const set, properties per o
 constexpr size_t kMaxConfigs = 256;  // live configurations of a state: one per alternative of an anyOf until the bytes tell them apart
 constexpr size_t kMaxMasks = 2048;  // cached states per spec (~31 KB each at 248K tokens)
 constexpr size_t kMaxSchemaRegexStates = 16384;  // all of a schema's pattern DFAs (1 KB each state: 16 MB at most)
+constexpr size_t kMaxNodes = 50000;  // compiled nodes per schema
+constexpr size_t kMaxUnionSteps = 10000000;  // the work of opening a schema's unions (resolve_unions)
 constexpr size_t kMaxPatterns = 128;  // distinct patterns per schema
 // all of a schema's pattern work: compiles (json_regex.hpp's units), the escape tables, and the length tables of a
 // pattern with minLength / maxLength (states x maxLength); about 0.4 s at most
 constexpr int64_t kSchemaRegexWork = 40000000;
+// One mask's work: a configuration fed one byte of the vocabulary's trie costs one. About a second, where a request's
+// matching time ends too (core::MatchBudget); that bound is read between masks, and the step waits for every mask.
+constexpr int64_t kMaxMaskWork = 8000000;
 
 // ---------------------------------------------------------------- the compiled schema
 
@@ -56,12 +61,13 @@ struct Node {
   struct LenTab {
     std::vector<uint64_t> fits;  // with maxLength: bit [state * (max_len + 1) + chars so far] = a match can end in bounds
     std::vector<int32_t> longest;  // minLength only: per state, the most characters a match can still add (INT32_MAX: any)
+    std::vector<int32_t> run_start, run_end;  // with maxLength: the lengths around each one at which `fits` is the same for every state
   };
   std::shared_ptr<const LenTab> len;
   // literals: raw bytes each (JSON text, or a guided_choice's text)
   std::vector<std::string> lits;
   // union
-  std::vector<int> branches;
+  std::vector<int> branches;  // after resolve_unions: distinct nodes that are no unions
 };
 
 bool is_ws(uint8_t b) { return b == ' ' || b == '\n' || b == '\t' || b == '\r'; }
@@ -157,8 +163,40 @@ class Compiler {
   std::string err;
 
   int add(Node n) {
+    if (nodes_.size() >= kMaxNodes) return fail("the schema is too large (an object's properties count once per anyOf / oneOf alternative beside them)");
     nodes_.push_back(std::move(n));
     return static_cast<int>(nodes_.size()) - 1;
+  }
+
+  // Every union's branches as the distinct nodes it stands for, unions in unions ($ref among them) opened. A value then
+  // starts one configuration per node: without this a union met again on another path is walked again, once per path
+  // (nested anyOf over shared $defs: 8^7 walks from 1.3 KB of schema), and one that leads back to itself never ends.
+  bool resolve_unions() {
+    std::vector<std::vector<int>> flat(nodes_.size());
+    std::vector<size_t> seen(nodes_.size(), nodes_.size());  // the union that met the node last
+    size_t steps = 0;
+    for (size_t u = 0; u < nodes_.size(); ++u) {
+      if (nodes_[u].k != K::union_) continue;
+      std::vector<int> todo{static_cast<int>(u)};
+      seen[u] = u;
+      while (!todo.empty()) {
+        if (++steps > kMaxUnionSteps) return fail("the schema's anyOf / oneOf are too many to open"), false;
+        const int at = todo.back();
+        todo.pop_back();
+        const Node &n = nodes_[static_cast<size_t>(at)];
+        if (n.k != K::union_) {
+          flat[u].push_back(at);
+          continue;
+        }
+        for (size_t i = n.branches.size(); i-- > 0;)  // (a stack: the first branch is opened first)
+          if (const int b = n.branches[i]; seen[static_cast<size_t>(b)] != u) seen[static_cast<size_t>(b)] = u, todo.push_back(b);
+      }
+      if (flat[u].empty()) return fail("a $ref that leads only back to itself describes no value"), false;
+      if (flat[u].size() > kMaxConfigs) return fail("nested anyOf / oneOf with more than " + std::to_string(kMaxConfigs) + " alternatives"), false;
+    }
+    for (size_t u = 0; u < nodes_.size(); ++u)
+      if (nodes_[u].k == K::union_) nodes_[u].branches = std::move(flat[u]);
+    return true;
   }
 
   // pat: a pattern from an enclosing anyOf / oneOf / allOf (the same value: its strings must match it too), -1 = none
@@ -208,7 +246,8 @@ class Compiler {
         if (a->arr.size() > kMaxConfigs) return fail(std::string(k) + " has more than " + std::to_string(kMaxConfigs) + " alternatives");
         Node n;
         n.k = K::union_;
-        for (const auto &b : a->arr) n.branches.push_back(compile(b, depth + 1, pat));
+        const bool object_rules = s.get("properties") || s.get("required") || s.get("additionalProperties");
+        for (const auto &b : a->arr) n.branches.push_back(object_rules ? compile(with_branch(s, k, b), depth + 1, pat) : compile(b, depth + 1, pat));
         return add(std::move(n));
       }
     if (const json::Value *a = s.get_array("allOf")) {
@@ -323,6 +362,16 @@ class Compiler {
           if (lo <= hi && pre[hi + 1] > pre[lo]) tab->fits[(s * W + a) >> 6] |= 1ull << ((s * W + a) & 63);
         }
       }
+      // the runs of lengths with the same column of `fits` (minLength starts a run of its own: the string may end from there)
+      auto fit = [&](size_t s, size_t a) { return (tab->fits[(s * W + a) >> 6] >> ((s * W + a) & 63)) & 1; };
+      tab->run_start.assign(W, 0);
+      tab->run_end.assign(W, 0);
+      for (size_t a = 1; a < W; ++a) {
+        bool same = static_cast<int64_t>(a) != n.min_len;
+        for (size_t s = 0; same && s < N; ++s) same = fit(s, a) == fit(s, a - 1);
+        tab->run_start[a] = same ? tab->run_start[a - 1] : static_cast<int32_t>(a);
+      }
+      for (size_t a = W; a-- > 0;) tab->run_end[a] = a + 1 < W && tab->run_start[a + 1] == tab->run_start[a] ? tab->run_end[a + 1] : static_cast<int32_t>(a);
     } else {
       // the longest completion, in characters: no limit from a state that reaches a cycle (every state is live, and a
       // cycle adds at least one character); else the longest path through the DAG (an iterative DFS)
@@ -373,17 +422,45 @@ class Compiler {
     return 0;
   }
 
-  int compile_ref(const std::string &ref, int depth) {
-    if (const auto it = refs_.find(ref); it != refs_.end()) return it->second;
-    const json::Value *v = nullptr;
-    for (const char *pre : {"#/$defs/", "#/definitions/"}) {
-      const std::string p = pre;
-      if (ref.rfind(p, 0) == 0) {
-        const json::Value *defs = root_.get_object(p.substr(2, p.size() - 3));
-        v = defs ? defs->get(ref.substr(p.size())) : nullptr;
+  // An object schema with anyOf / oneOf beside its own properties, for one branch: both hold, so the branch's properties
+  // and required names join the schema's. A property both describe takes the branch's description (a variant's tag).
+  json::Value with_branch(const json::Value &s, const std::string &keyword, const json::Value &branch) {
+    const json::Value *b = &branch;
+    for (int hops = 0; b && b->is_object() && b->get_string("$ref"); ++hops) b = hops < kMaxDepth ? resolve(*b->get_string("$ref")) : nullptr;
+    json::Value out = s;
+    out.erase(keyword);
+    if (b && b->is_bool() && b->b) return out;
+    if (!b || !b->is_object()) return fail(keyword + " next to properties: a branch is not an object schema"), out;
+    for (const auto &[key, rule] : b->obj) {
+      json::Value *had = out.get(key);
+      if (key == "properties" && had && had->is_object() && rule.is_object()) {
+        for (const auto &[name, sub] : rule.obj) had->set(name, sub);
+      } else if (key == "required" && had && had->is_array() && rule.is_array()) {
+        for (const auto &x : rule.arr)
+          if (std::none_of(had->arr.begin(), had->arr.end(), [&](const json::Value &h) { return h.str == x.str; })) had->push(x);
+      } else if (key == "additionalProperties" && had && had->is_bool() && !had->b) {
+        // stays false
+      } else if (had && key != "title" && key != "description" && !(key == "additionalProperties" && rule.is_bool() && !rule.b) && json::dump(*had) != json::dump(rule)) {
+        return fail(keyword + " next to properties: a branch has another '" + key + "'"), out;
+      } else {
+        out.set(key, rule);
       }
     }
-    if (ref == "#") v = &root_;
+    return out;
+  }
+
+  // What a "$ref" names, or null.
+  const json::Value *resolve(const std::string &ref) const {
+    if (ref == "#") return &root_;
+    for (const std::string defs : {"$defs", "definitions"})
+      if (const std::string head = "#/" + defs + "/"; ref.rfind(head, 0) == 0)
+        if (const json::Value *d = root_.get_object(defs)) return d->get(ref.substr(head.size()));
+    return nullptr;
+  }
+
+  int compile_ref(const std::string &ref, int depth) {
+    if (const auto it = refs_.find(ref); it != refs_.end()) return it->second;
+    const json::Value *v = resolve(ref);
     if (!v) return fail("$ref '" + ref + "' does not resolve (only #, #/$defs/X and #/definitions/X)");
     // a placeholder first, so a recursive reference resolves to this node
     const int id = add(Node{});
@@ -488,8 +565,8 @@ struct Frame {
   uint16_t a = 0;  // obj: chosen property (O_KEY_DONE / O_VALUE), 0xffff = an additional key; arr: items; str: chars; num: digits; lit / key: position
   uint16_t b = 0;  // obj: next property index (ordered); str: 1 = a key string of the object below
   uint16_t u = 0;  // str with a pattern: the \uXXXX escape's digits so far
-  uint32_t rs = 0;  // str with a pattern: the DFA state (no implicit padding: frames are compared and hashed as bytes)
-  uint64_t m = 0;  // lit / key: candidate mask
+  uint32_t rs = 0;  // str with a pattern: the DFA state; a free key: its bytes so far (no implicit padding: frames are compared and hashed as bytes)
+  uint64_t m = 0;  // lit / key: candidate mask; a free key: the declared names it may still become
 };
 static_assert(sizeof(Frame) == 24, "Frame has no padding bytes");
 
@@ -592,7 +669,8 @@ struct Grammar {
     } else if (p.t == F_ARR) {
       const Node &n = nodes[p.node];
       p.ph = A_AFTER;
-      if (n.min_items > 0 || n.max_items >= 0) p.a = static_cast<uint16_t>(std::min<int>(p.a + 1, 65535));
+      // without maxItems a count past minItems changes nothing: kept there, so later items meet the states of earlier ones
+      if (n.min_items > 0 || n.max_items >= 0) p.a = static_cast<uint16_t>(std::min<int64_t>(p.a + 1, n.max_items >= 0 ? 65535 : n.min_items));
     }
     c.ws = 0;
     add(out, c);
@@ -636,6 +714,8 @@ struct Grammar {
       f.t = F_STR;
       f.node = 3;
       f.b = 1;
+      // never a declared name: its value would escape the name's own schema, and a required one would still be due
+      f.m = n.props.size() >= 64 ? ~0ull : (1ull << n.props.size()) - 1;
       add(out, k);
     }
   }
@@ -788,6 +868,9 @@ struct Grammar {
               if (bounded && f.a < n.min_len) return;
               if (re && !re->accept[f.rs]) return;
               if (f.b == 1) {  // a free key: the object below takes it
+                const Node &o = nodes[c.f[c.depth - 2].node];
+                for (size_t i = 0; i < o.props.size(); ++i)
+                  if (((f.m >> i) & 1) && o.props[i].name.size() == f.rs) return;
                 --c.depth;
                 c.top().ph = O_KEY_DONE;
                 c.ws = 0;
@@ -800,7 +883,16 @@ struct Grammar {
             if (b < 0x20) return;
             if (bounded && (b & 0xC0) != 0x80) {  // a new character
               if (n.max_len >= 0 && f.a >= n.max_len) return;
-              f.a = static_cast<uint16_t>(std::min<int>(f.a + 1, 65535));
+              // without maxLength a length past minLength changes nothing: kept there (one state, one mask)
+              f.a = static_cast<uint16_t>(std::min<int64_t>(f.a + 1, n.max_len >= 0 ? 65535 : n.min_len));
+            }
+            if (f.m) {  // a free key that is still the start of a declared name
+              const Node &o = nodes[c.f[c.depth - 2].node];
+              uint64_t keep = 0;
+              for (size_t i = 0; b != '\\' && i < o.props.size(); ++i)
+                if (((f.m >> i) & 1) && o.props[i].name.size() > f.rs && static_cast<uint8_t>(o.props[i].name[f.rs]) == b) keep |= 1ull << i;
+              f.m = keep;
+              f.rs = keep ? f.rs + 1 : 0;
             }
             if (b == '\\') {
               if (re && !escapable()) return;
@@ -992,6 +1084,8 @@ struct ConstraintVocab::Impl {
   // the tokens without a quote, backslash or control byte (free inside a plain string), as a mask,
   // and the trie of the others
   std::vector<uint64_t> plain;
+  std::vector<uint16_t> chars;  // per id: the characters it adds to a string (its bytes that are no UTF-8 continuation)
+  int longest = 0;  // the most of them
   std::vector<TNode> s_nodes;
   std::vector<std::pair<uint8_t, uint32_t>> s_edges;
   std::vector<int32_t> s_tok_ids;
@@ -1047,6 +1141,7 @@ std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &t
   m.eos = eos;
   m.bytes.assign(static_cast<size_t>(model_vocab), {});
   m.plain.assign(static_cast<size_t>((model_vocab + 63) / 64), 0);
+  m.chars.assign(static_cast<size_t>(model_vocab), 0);
   std::vector<std::pair<std::string, int32_t>> all, special;
   const int32_t n = std::min<int64_t>(tok.vocab_size(), model_vocab);
   for (int32_t id = 0; id < n; ++id) {
@@ -1055,7 +1150,10 @@ std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &t
     tok.decode_piece(id, s, false);
     if (s.empty()) continue;
     bool plain = true;
-    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20;
+    int chars = 0;
+    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20, chars += (ch & 0xC0) != 0x80;
+    m.chars[static_cast<size_t>(id)] = static_cast<uint16_t>(std::min(chars, 65535));
+    m.longest = std::max(m.longest, chars);
     if (plain) m.plain[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63);
     else special.push_back({s, id});
     all.push_back({s, id});
@@ -1084,6 +1182,9 @@ class Constraint final : public core::TokenConstraint {
   void forced(std::vector<int32_t> &out, int max) override;
   std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<Constraint>(*this); }
   bool failed() const override { return failed_; }
+  std::string failure() const override {
+    return too_much_ ? "the schema has too many alternatives at one place to match them in time (simplify its anyOf / oneOf)" : core::TokenConstraint::failure();
+  }
   bool complete() const;
   int computed = 0;
 
@@ -1091,6 +1192,7 @@ class Constraint final : public core::TokenConstraint {
   const Spec &s_;
   int32_t wait_;
   bool failed_ = false;
+  bool too_much_ = false;  // failed on a mask past kMaxMaskWork
   std::vector<Config> set_;
   std::shared_ptr<const std::vector<uint64_t>> mask_;  // keeps the cached mask alive
 };
@@ -1102,8 +1204,10 @@ class Spec final : public core::ConstraintSpec {
   const Grammar &grammar() const { return g_; }
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }
 
-  // The mask of a state, cached by its configurations.
-  std::shared_ptr<const std::vector<uint64_t>> mask(const std::vector<Config> &set, bool &computed) const {
+  // The mask of a state, cached by its configurations; null when it takes more than kMaxMaskWork.
+  std::shared_ptr<const std::vector<uint64_t>> mask(const std::vector<Config> &state, bool &computed) const {
+    std::vector<Config> set = state;
+    for (Config &c : set) same_length(c);
     std::string key;
     for (const auto &c : set) c.key(key);
     {
@@ -1114,7 +1218,8 @@ class Spec final : public core::ConstraintSpec {
       }
     }
     computed = true;
-    auto m = std::make_shared<std::vector<uint64_t>>(compute(set));
+    auto m = std::make_shared<std::vector<uint64_t>>();
+    if (!compute(set, *m)) m = nullptr;
     std::lock_guard<std::mutex> lk(mu_);
     if (cache_.size() >= kMaxMasks) cache_.clear();
     cache_.emplace(std::move(key), m);
@@ -1133,34 +1238,58 @@ class Spec final : public core::ConstraintSpec {
   }
 
  private:
-  std::vector<uint64_t> compute(const std::vector<Config> &set) const {
+  // A string's length where no token can tell it from a shorter one: the shortest such length, so that a long string
+  // with maxLength meets one mask and not one per character.
+  void same_length(Config &c) const {
+    if (c.done || c.depth == 0) return;
+    Frame &f = c.top();
+    if (f.t != F_STR) return;
+    const Node &n = g_.nodes[f.node];
+    if (n.max_len < 0) return;  // (Grammar::feed keeps the count at minLength)
+    const int64_t reach = vocab().longest;
+    if (n.len && !n.len->run_start.empty()) {
+      if (n.len->run_end[f.a] - f.a >= reach) f.a = static_cast<uint16_t>(n.len->run_start[f.a]);
+    } else if (n.max_len - f.a >= reach) {
+      if (f.a >= n.min_len) f.a = static_cast<uint16_t>(n.min_len);
+      else if (n.min_len - f.a > reach) f.a = 0;
+    }
+  }
+
+  bool compute(const std::vector<Config> &set, std::vector<uint64_t> &m) const {
     const auto &V = vocab();
-    std::vector<uint64_t> m(static_cast<size_t>((V.vocab + 63) / 64), 0);
+    m.assign(static_cast<size_t>((V.vocab + 63) / 64), 0);
     auto allow = [&](int32_t id) { m[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63); };
-    // A plain string (no length bounds or pattern, not in an escape): every plain token keeps it; walk only the
-    // tokens with a quote / backslash / control byte.
-    bool plain = set.size() == 1 && !set[0].done && set[0].depth > 0;
-    if (plain) {
-      const Frame &f = set[0].f[set[0].depth - 1];
-      const Node &n = g_.nodes[f.node];
-      plain = f.t == F_STR && f.ph == S_NORMAL && n.min_len == 0 && n.max_len < 0 && n.re < 0;
+    // Inside a string without a pattern (and not in an escape) every plain token that fits its maxLength keeps it: no
+    // walk for those, only for the tokens with a quote / backslash / control byte.
+    std::vector<Config> strings, others;
+    int64_t room = -1;  // the most characters one of the strings still takes
+    for (const Config &c : set) {
+      const Frame *f = c.done || c.depth == 0 ? nullptr : &c.f[c.depth - 1];
+      const Node *n = f ? &g_.nodes[f->node] : nullptr;
+      const bool string = f && f->t == F_STR && f->ph == S_NORMAL && n->re < 0;
+      if (string) room = std::max(room, n->max_len < 0 ? INT64_MAX : n->max_len - f->a);
+      (string ? strings : others).push_back(c);
     }
-    if (plain) {
-      m = V.plain;
-      walk(set, V.s_nodes, V.s_edges, V.s_tok_ids, allow);
-    } else {
-      walk(set, V.nodes, V.edges, V.tok_ids, allow);
+    int64_t work = kMaxMaskWork;
+    if (!strings.empty()) {
+      if (room >= V.longest) m = V.plain;
+      else
+        for (size_t w = 0; w < V.plain.size(); ++w)
+          for (uint64_t b = V.plain[w]; b; b &= b - 1)
+            if (const size_t id = w * 64 + static_cast<size_t>(std::countr_zero(b)); V.chars[id] <= room) m[w] |= b & -b;
+      if (!walk(strings, V.s_nodes, V.s_edges, V.s_tok_ids, allow, work)) return false;
     }
+    if (!others.empty() && !walk(others, V.nodes, V.edges, V.tok_ids, allow, work)) return false;
     if (can_end(set))
       for (int32_t e : V.eos)
         if (e >= 0 && e < V.vocab) allow(e);
-    return m;
+    return true;
   }
 
   template <class Allow>
-  void walk(const std::vector<Config> &root, const std::vector<ConstraintVocab::Impl::TNode> &nodes,
-            const std::vector<std::pair<uint8_t, uint32_t>> &edges, const std::vector<int32_t> &ids, Allow allow) const {
-    if (nodes.empty()) return;
+  bool walk(const std::vector<Config> &root, const std::vector<ConstraintVocab::Impl::TNode> &nodes,
+            const std::vector<std::pair<uint8_t, uint32_t>> &edges, const std::vector<int32_t> &ids, Allow allow, int64_t &work) const {
+    if (nodes.empty()) return true;
     std::vector<std::vector<Config>> level(2);
     level[0] = root;
     struct It {
@@ -1178,12 +1307,14 @@ class Spec final : public core::ConstraintSpec {
       ++it.e;
       const size_t d = st.size();
       if (level.size() <= d) level.resize(d + 1);
+      if ((work -= static_cast<int64_t>(level[d - 1].size())) < 0) return false;
       feed_all(level[d - 1], b, level[d]);
       if (level[d].empty()) continue;
       const auto &cn = nodes[child];
       for (uint32_t k = 0; k < cn.nids; ++k) allow(ids[cn.ids + k]);
       if (cn.nchild) st.push_back({child, 0});
     }
+    return true;
   }
 
   Grammar g_;
@@ -1200,6 +1331,10 @@ const uint64_t *Constraint::allowed() {
   bool computed = false;
   mask_ = s_.mask(set_, computed);
   if (computed) ++this->computed;
+  if (!mask_) {
+    failed_ = too_much_ = true;
+    return nullptr;
+  }
   return mask_->data();
 }
 
@@ -1232,7 +1367,7 @@ void Constraint::forced(std::vector<int32_t> &out, int max) {
   while (F.size() < kMaxBytes && !s_.can_end(st)) {
     bool computed = false;
     const auto m = s_.mask(st, computed);
-    if (!few_allowed(*m, kFew, ids) || ids.empty()) break;  // a free string, a number, ...: not forced
+    if (!m || !few_allowed(*m, kFew, ids) || ids.empty()) break;  // a free string, a number, ...: not forced
     int first = -1;
     bool one = true;
     for (int32_t t : ids) {
@@ -1254,7 +1389,7 @@ void Constraint::forced(std::vector<int32_t> &out, int max) {
   while (at < F.size() && static_cast<int>(out.size()) < max) {
     bool computed = false;
     const auto m = s_.mask(cur, computed);
-    if (!few_allowed(*m, kFew, ids)) break;
+    if (!m || !few_allowed(*m, kFew, ids)) break;
     int32_t best = -1;
     size_t blen = 0;
     for (int32_t t : ids) {
@@ -1326,7 +1461,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
   } else {
     Compiler c(schema);
     const int root = c.compile(schema, 0);
-    if (!c.err.empty()) {
+    if (!c.err.empty() || !c.resolve_unions()) {
       err = c.err;
       return nullptr;
     }

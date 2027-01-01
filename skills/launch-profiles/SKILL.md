@@ -145,6 +145,8 @@ The `kernels/...` headers are under `include/xenithium/`; each kernel's launch i
   `test_launch_shapes.cpp`.
 - A wave argument carried from another card by analogy: a split that saves a wave on 20 cores can be slower on a B70
   where no wave is saved. Time both before a rule picks it, and pin the B70's pick.
+- A pass, tile or row-block size picked by timing on one card (a whole number of waves there) is a card choice too:
+  write it as a function of the profile and the call, or limit it to the cards it was timed on.
 - Reading an emulated or profiled run's tok/s as the small card's speed: without the thread cap it times a B70.
 - Several form changes measured together say nothing about each one. Measure one rule at a time.
 

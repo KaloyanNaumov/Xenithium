@@ -44,6 +44,11 @@ void expect(bool ok, const std::string &what) {
 float bfr(float v) { return k::bf16_value(k::bf16_bits(v)); }
 const char *kv_name(k::QsaKv kv) { return kv == k::QsaKv::i8 ? "int8" : kv == k::QsaKv::i8v4 ? "int8-v4" : "bf16"; }
 
+// The per-row kernel and the attention groups sum the same terms in a different fp order, and the output is rounded
+// twice (bf16(o), then the gate). Each rounding can move an element by one bf16 ulp (2^-7 of its magnitude), so a
+// different device compiler can legitimately put two ulps between them: 2 x 2^-7.
+constexpr double kPerRowVsGroupsBound = 1.0 / 64;
+
 struct BoundCmp {
   double scaled = 0, w_dev = 0, w_ref = 0, sum_err2 = 0, sum_ref2 = 0;
   size_t off = 0, n = 0;
@@ -584,8 +589,8 @@ void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards, 
   }
   {  // every attention group (2 / 4 / 8 rows, 128 / 256 GRF, two 2-row segments) == groups of
      // one row, bit for bit (attn and out of every row), at P and across the tiles-per-split change at 4,096 tokens
-     // (rows at 4,094..4,097 and 4,090..4,097 straddle it: two classes); the per-row kernel of within
-     // the fp-order bound of it. 8 rows at 4,090 would take the decode fa body under `auto` (DecodeFaScope).
+     // (rows at 4,094..4,097 and 4,090..4,097 straddle it: two classes); the per-row kernel is within
+     // kPerRowVsGroupsBound of the groups. 8 rows at 4,090 would take the decode fa body under `auto` (DecodeFaScope).
     const DecodeFaScope segment_kernels(false);
     const size_t ok = cards[0].s.o_k();
     auto attn_of = [&](int rows) { return rd16(*cards[0].q, cards[0].sc.attn, static_cast<size_t>(rows) * ok); };
@@ -657,7 +662,7 @@ void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards, 
         const auto old = attn_of(rows);
         BoundCmp bc;
         for (int r = 0; r < rows; ++r) bc.add_rowf(&ref[static_cast<size_t>(r) * ok], &old[static_cast<size_t>(r) * ok], static_cast<int>(ok));
-        expect(bc.ok(1.0 / 128, 0.005), label + " " + std::to_string(rows) + " rows at " + std::to_string(at) + ": per-row kernel (rounds 07-13) vs groups: " + bc.text());
+        expect(bc.ok(kPerRowVsGroupsBound, 0.005), label + " " + std::to_string(rows) + " rows at " + std::to_string(at) + ": per-row kernel vs groups: " + bc.text());
       }
     }
     // The decode attention numerics (GqaShape:dec_qk / dec_p_lo, grp 6): every group (1 row at

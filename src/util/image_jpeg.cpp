@@ -62,14 +62,21 @@ struct BitReader {
   uint64_t buf = 0;
   int bits = 0;
   bool marker = false;
+  bool cut = false;  // bits past the end of the file were decoded (not those a marker stops)
+  int past_end = 0;  // the buffered bits that come after the end of the file
   void fill() {
     while (bits <= 56) {
       uint64_t b = 0;
+      if (!marker && pos >= n) past_end += 8;
       if (!marker && pos < n) {
         b = d[pos];
         if (b == 0xFF) {
           const uint8_t nx = pos + 1 < n ? d[pos + 1] : 0xD9;
-          if (nx == 0x00) {
+          if (pos + 1 >= n) {
+            pos = n;  // half a marker or half a stuffed byte: the end
+            past_end += 8;
+            b = 0;
+          } else if (nx == 0x00) {
             pos += 2;
           } else {
             marker = true;  // leave pos at the marker
@@ -90,6 +97,7 @@ struct BitReader {
   void skip(int k) {
     buf <<= k;
     bits -= k;
+    if (bits < past_end) cut = true, past_end = bits;
   }
   uint32_t get(int k) {
     if (k == 0) return 0;
@@ -121,7 +129,7 @@ struct BitReader {
   }
   // a restart: drop the buffered bits, consume the RSTn marker
   void restart() {
-    buf = 0, bits = 0, marker = false;
+    buf = 0, bits = 0, past_end = 0, marker = false;
     while (pos + 1 < n && !(d[pos] == 0xFF && d[pos + 1] >= 0xD0 && d[pos + 1] <= 0xD7)) {
       if (d[pos] == 0xFF && d[pos + 1] != 0 && d[pos + 1] != 0xFF) return;  // another marker: leave it
       ++pos;
@@ -357,7 +365,7 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err, Wo
   HuffTable dc[4], ac[4];
   std::vector<Comp> comps;
   int W = 0, H = 0, hmax = 1, vmax = 1, mcux = 0, mcuy = 0, restart = 0;
-  bool progressive = false, frame = false;
+  bool progressive = false, frame = false, scanned = false;
   int adobe = -1;  // the Adobe marker's transform (-1: none)
   int orientation = 1;
   int64_t scan_blocks_left = 0;  // kMaxScanPasses over the frame's blocks, less what the scans so far decoded
@@ -577,6 +585,8 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err, Wo
             if (mx + 1 < mcux || my + 1 < mcuy) restart_point();
           }
       }
+      if (br.cut) return fail("truncated image data");
+      scanned = true;
       if (bad_dc) return fail("corrupt DC code (a difference category past 16)");
       // continue after the entropy-coded data: the next marker that is not a restart
       p = br.pos;
@@ -586,6 +596,7 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err, Wo
     }
   }
   if (!frame) return fail("no frame");
+  if (!scanned) return fail("no image data (the file has no scan)");
   for (auto &k : comps) {
     k.pix.clear(), k.pix.resize(static_cast<size_t>(k.bw) * 8 * k.bh * 8);
     workers.for_ranges(k.bh, kBlockRowsPerRangeMin, [&](int64_t by0, int64_t by1) { idct_block_rows(k, qt[k.tq], by0, by1); });

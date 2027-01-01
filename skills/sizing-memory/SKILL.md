@@ -59,6 +59,9 @@ which setting is refused. The plan never promises more than the load gives: its 
 
 - A constant fitted over the whole gap hides the next drift: the next buffer that grows breaks the plan silently.
   Fit only after every sizable buffer is counted, and fit with all of them in.
+- A buffer only one kernel form or one feature uses is booked and allocated under the same condition that picks it
+  (the launch rule's pick for the card, a forced form, the setting). Why: on every other card and setting the plan
+  and the load must stay as they were (`CONTRIBUTING.md`: switched off, a feature books no VRAM).
 - A fitted remainder that grows with the slots is usually a counted part one sizing path leaves out (the state a pool
   grows over): compare it with the per-slot parts before keeping it. Graphs a load records after its pool grows take
   what the load keeps free down to the VRAM floor; they need no part of their own.

@@ -40,13 +40,14 @@ while read -r pid args; do
   echo "start-server: a xenithium-server is already running (pid $pid)$([[ "$tp" == 1 ]] && echo " on card $card or both cards")" >&2
   exit 1
 done < <(pgrep -a -x xenithium-serve || true)
+source scripts/containers.sh
 if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-  echo "start-server: port $port is in use" >&2
+  holder=$(containers_publishing "$port")
+  echo "start-server: port $port is in use${holder:+ by container $holder}; set another with XEN_PORT or --port N" >&2
   exit 1
 fi
 # other containers hold the cards (a server in one of this project's was caught by the check above). Unseen, the
 # server starts as on a host without Docker: the compose `server` service never gets the host's Docker socket.
-source scripts/containers.sh
 if [[ "$stub" != 1 ]]; then
   if ! others=$(foreign_containers); then
     echo "start-server: $others; not checking whether one holds the cards" >&2

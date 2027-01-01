@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -405,22 +406,15 @@ bool port_in_use(int port) {
   return used;
 }
 
-std::vector<std::string> docker_containers(bool &docker_ok) {
-  std::vector<std::string> out;
-  const RunResult r = run_capture({"docker", "ps", "--format", "{{.Label \"org.xenithium\"}}\t{{.Names}}"}, {}, "", 3000);
+std::vector<std::string> docker_containers(const std::string &root, bool &docker_ok) {
+  // one `docker ps`, then one `docker inspect` per foreign container
+  constexpr int kContainerCheckTimeoutMs = 10'000;
+  const RunResult r =
+      run_capture({"bash", "-c", "source scripts/containers.sh && foreign_containers"}, {}, root, kContainerCheckTimeoutMs);
   docker_ok = r.status == 0;
-  if (!docker_ok) return out;
+  if (!docker_ok) return {};
   std::istringstream in(r.out);
-  std::string l;
-  while (std::getline(in, l)) {
-    const size_t tab = l.find('\t');
-    if (tab == std::string::npos) continue;
-    // this project's own containers (label org.xenithium from docker/Dockerfile: compose.yaml's server / launch / tools)
-    // are not counted: they share the host's process table, so a server in one shows up as a server process
-    if (l.rfind("1\t", 0) == 0) continue;
-    out.push_back(l.substr(tab + 1));
-  }
-  return out;
+  return {std::istream_iterator<std::string>(in), std::istream_iterator<std::string>()};
 }
 
 std::string lan_ip() {

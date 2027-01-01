@@ -86,11 +86,15 @@ dense 27B is in `docs/kernel-map.md`.
    divided by the card's read floor (`floor_gbs` in `include/xenithium/util/cards.hpp`), per card. Done when the PR
    states the time, the floor and the card.
 6. **Wire it into the model** behind the interface its caller already uses, then run the model-level gate. Done when
-   the gate from `skills/checking-model-output/SKILL.md` passes.
+   the gate from `skills/checking-model-output/SKILL.md` passes and the step's speed A/B follows the speed-claim rule
+   in `CONTRIBUTING.md` (interleaved arms, ranges).
 
 ## Pitfalls
 
 - Constant or low-entropy test data hides layout bugs and reads up to twice the real bandwidth.
+- A test that passes only with spare room after its buffers is hiding an out-of-bounds write. Fix the kernel, or
+  make its real write extent (rows rounded up to the kernel's shape) a named size that the memory plan and the test
+  both use. Room added in the test alone leaves the write in production.
 - A kernel test that never runs the 8-row or 16-row shape passes while that shape is broken.
 - `break`, `return` or a runtime-index `if` inside a `#pragma unroll` ESIMD loop can miscompile or crash the device
   compiler on another IGC version even when it builds here: unroll by hand or predicate.

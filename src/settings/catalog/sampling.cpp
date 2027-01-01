@@ -132,7 +132,9 @@ constexpr Setting kEntries[] = {
          "Gives: + with `off`, shorter and sooner replies.\n"
          "Output: the template's no-thinking prompt for the requests it applies to.\n"
          "Note: whether the model calls a tool more or less often without thinking depends on the prompt; try both on your own requests. "
-         "`XEN_THINKING_DEFAULT` is read as this setting.",
+         "`XEN_THINKING_DEFAULT` is read as this setting.\n"
+         "Tip: Qwen3.8 Flash-Next's template reasons at effort `xhigh` when a request sends no `reasoning_effort`: long reasoning. "
+         "A client that wants less sends `reasoning_effort` `medium` or `low`.",
      .former_keys = kThinkingFormerKeys},
     {.key = "XEN_THINKING_BUDGET", .flag = "--thinking-budget", .label = "Thinking budget", .group = Group::sampling, .kind = Kind::integer,
      .bounds = {.lo = 0}, .names = kThinkingBudgetNames, .bind = bind<&serve::Options::thinking_budget>(), .unit = "tokens", .value_hint = "N",

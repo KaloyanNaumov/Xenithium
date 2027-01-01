@@ -50,6 +50,7 @@
 #include "xenithium/server/vllm_parity_metrics.hpp"
 #include "xenithium/server/spec_metrics.hpp"
 #include "xenithium/server/grammar_checker.hpp"
+#include "xenithium/server/lane_workers.hpp"
 #include "xenithium/server/local_caller.hpp"
 #include "xenithium/server/messages.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
@@ -365,6 +366,19 @@ struct XgRequest {
   bool client_text = true;     // the source holds text a client wrote (SpecCache::Lane::single)
 };
 
+// A request's structured output as prepare() read it, for attach_constraint to compile.
+struct ConstraintRequest {
+  Value schema;  // the JSON schema; with raw_choice, an object whose "enum" holds the choices
+  bool raw_choice = false;
+  XgRequest xg;
+  std::string calls_only;       // tool_choice required in the chat format's own calls (the JSON when that has no grammar in time)
+  std::string calls_or_answer;  // the client's format is the answer's; the reply may call tools instead (the grammar of that)
+};
+
+// Where prepare() left a request: ready to commit, refused (Prepared::err), or waiting for the worker of a grammar lane
+// (Prepared::grammar_lane), which compiles its grammar and finishes it.
+enum class PrepareStep : uint8_t { ready, refused, deferred };
+
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
 // the decoded text must follow; guided_regex / guided_grammar, structured_outputs regex / grammar / structural_tag
 // and response_format structural_tag become an xgrammar request (`xg`).
@@ -628,6 +642,7 @@ struct Server::Impl final : core::EventSink {
     int32_t draft_depth_max = 0;                      // the most drafts one of its steps carried
     std::shared_ptr<const core::RequestFacts> facts;  // what the engine counted for it alone (its last event; null until then)
     bool engine_cancelled = false;                    // the server ended it (a stop string) and cancelled the engine request: its last event comes later
+    bool engine_ended = false;                        // ... and came while other choices of the request still ran
     int64_t drafted_tokens = 0, accepted_tokens = 0;
     const char* finish = "stop";
     text::Detokenizer detok;
@@ -727,6 +742,7 @@ struct Server::Impl final : core::EventSink {
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
     bool responses = false;  // POST /v1/responses
     Value resp_request;  // its original request (echoed in the response object)
+    responses::ToolNames resp_tool_names;  // what the prompt's tool names stand for (namespaced, custom)
     bool anthropic = false;   // POST /v1/messages (or /v1/messages/count_tokens)
     bool count_only = false;  // /v1/messages/count_tokens: the prompt's token count, no generation
     std::string client;  // who sent it (Impl::client_of)
@@ -737,6 +753,17 @@ struct Server::Impl final : core::EventSink {
     // The client left while the job waited or ran (close_conn): prepare stops before its next image or video, so a
     // gone client's media work frees its lane at the part it is on.
     std::atomic<bool> abandoned{false};
+    std::chrono::steady_clock::time_point prep_started{};  // prep_s counts from here, a grammar lane's wait included
+    std::optional<ConstraintRequest> constraint_request;   // the structured output asked for (attach_constraint)
+    std::optional<SpecCache::Lane> grammar_lane;           // PrepareStep::deferred: the lane whose worker finishes it
+
+    // `e` is the answer instead of a generation.
+    PrepareStep refuse(ApiError e) {
+      err = std::move(e);
+      err.anthropic = anthropic;
+      return PrepareStep::refused;
+    }
+    [[nodiscard]] double seconds_preparing() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - prep_started).count(); }
   };
 
   Config cfg;
@@ -816,7 +843,10 @@ struct Server::Impl final : core::EventSink {
   int media_lanes = 1;  // max(1, prepare_threads - 1)
   int media_running = 0;  // under prep_mu
   std::vector<std::unique_ptr<Prepared>> prep_done;  // under ev_mu
-
+  // A client grammar that is not compiled yet leaves its prepare thread for the worker of its lane (SpecCache::Lane),
+  // which compiles it and hands the request back as a prepare thread does: a slow grammar, or one waiting behind it,
+  // never holds a prepare thread. One still queued after SpecCache::max_wait is answered busy then. Made in run().
+  std::optional<LaneWorkers<std::unique_ptr<Prepared>>> grammar_workers;
   // Sentinels for epoll_event.data.ptr.
   char listen_tag = 0, wake_tag = 0;
 
@@ -910,7 +940,7 @@ struct Server::Impl final : core::EventSink {
   // An xgrammar constraint (regex, grammar, structural tag, or a JSON schema the native grammar refuses), shared as
   // the native ones by its source text. lane: single for a source a client wrote.
   SpecCache::Result constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after, SpecCache::Lane lane,
-                                  text::StartWith start_with = {}) {
+                                  SpecCache::Wait wait, text::StartWith start_with = {}) {
     if (lane != SpecCache::Lane::open && source.size() > kMaxGrammarBytes)
       return {.spec = nullptr, .err = "longer than " + std::to_string(kMaxGrammarBytes) + " bytes (" + std::to_string(source.size()) + ")"};
     std::shared_ptr<const text::XgrammarVocab> xv;
@@ -935,7 +965,7 @@ struct Server::Impl final : core::EventSink {
                          if (v.outcome == GrammarChecker::Outcome::refused) return e = v.err, nullptr;
                        }
                        return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with);
-                     });
+                     }, wait);
   }
 
   // cfg.grammar_check with the vocabulary xvocab was built with
@@ -1062,6 +1092,8 @@ struct Server::Impl final : core::EventSink {
 
   void run() {
     media_lanes = std::max(1, cfg.prepare_threads - 1);
+    grammar_workers.emplace(SpecCache::kLanes, specs.max_wait(),
+                            [this](std::unique_ptr<Prepared> p, bool expired) { finish_constraint(std::move(p), expired); });
     for (int i = 0; i < cfg.prepare_threads; ++i) prep_threads.emplace_back([this] { prepare_loop(); });
     std::vector<epoll_event> events(256);
     std::vector<core::Event> batch;
@@ -1120,7 +1152,8 @@ struct Server::Impl final : core::EventSink {
     graveyard.clear();
   }
 
-  // Joins the prepare threads; connections still waiting on one are closed by now and deleted here.
+  // Joins the prepare threads, then the grammar workers (no prepare thread posts to them any more); connections still
+  // waiting on either are closed by now and deleted here.
   void stop_prepare() {
     {
       std::lock_guard<std::mutex> lk(prep_mu);
@@ -1130,6 +1163,7 @@ struct Server::Impl final : core::EventSink {
     for (auto& t : prep_threads) t.join();
     prep_threads.clear();
     std::vector<std::unique_ptr<Prepared>> left;
+    if (grammar_workers) left = grammar_workers->stop();
     for (auto& p : prep_jobs) left.push_back(std::move(p));
     prep_jobs.clear();
     {
@@ -1155,7 +1189,7 @@ struct Server::Impl final : core::EventSink {
         if (p->media_lane) ++media_running;
       }
       const bool media_lane = p->media_lane;
-      p->ok = prepare(*p);
+      const PrepareStep step = guarded(*p, [&] { return prepare(*p); });
       if (media_lane) {
         {
           std::lock_guard<std::mutex> lk(prep_mu);
@@ -1163,14 +1197,48 @@ struct Server::Impl final : core::EventSink {
         }
         prep_cv.notify_all();  // a media job may have waited for this lane
       }
-      bool signal = false;
-      {
-        std::lock_guard<std::mutex> lk(ev_mu);
-        prep_done.push_back(std::move(p));
-        if (!ev_signaled) signal = ev_signaled = true;
-      }
-      if (signal) wake();
+      pass_on(std::move(p), step);
     }
+  }
+
+  // A step of a request's preparation off the loop thread: an exception (out of memory on a large picture) is that
+  // request's answer, not the end of the server.
+  template <class Step>
+  static PrepareStep guarded(Prepared& p, Step&& step) {
+    std::string what;
+    try {
+      return step();
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    std::fprintf(stderr, "server: a request could not be prepared: %s\n", what.c_str());
+    return p.refuse({500, "the request could not be prepared: " + what, "InternalServerError"});
+  }
+
+  // Off the loop thread: a deferred request goes to its grammar lane's worker, any other back to the loop.
+  void pass_on(std::unique_ptr<Prepared> p, PrepareStep step) {
+    if (step == PrepareStep::deferred) {
+      const auto lane = static_cast<size_t>(p->grammar_lane.value());
+      grammar_workers->post(lane, std::move(p));
+      return;
+    }
+    p->ok = step == PrepareStep::ready;
+    bool signal = false;
+    {
+      std::lock_guard<std::mutex> lk(ev_mu);
+      prep_done.push_back(std::move(p));
+      if (!ev_signaled) signal = ev_signaled = true;
+    }
+    if (signal) wake();
+  }
+
+  // Grammar worker: compiles the deferred request's grammar here, or answers it busy when it waited for its lane past
+  // SpecCache::max_wait, as a bounded wait does. A client that left meanwhile is not compiled for.
+  void finish_constraint(std::unique_ptr<Prepared> p, bool expired) {
+    const PrepareStep step = p->abandoned ? p->refuse({400, "not prepared, the client closed its connection"})
+                                          : guarded(*p, [&] { return attach_constraint(*p, expired ? SpecCache::Wait::expired : SpecCache::Wait::bounded); });
+    if (step == PrepareStep::ready) p->prep_s = p->seconds_preparing();
+    pass_on(std::move(p), step);
   }
 
   // Under prep_mu: the oldest job a thread may take now: any text job, a media job only while a media lane is free.
@@ -1200,10 +1268,16 @@ struct Server::Impl final : core::EventSink {
     // Anthropic image blocks carry no image_url key: the block's own "image" type names them
     p->media_lane = mentions_media(req.body) || (anthropic && req.body.find("\"image\"") != std::string::npos);
     p->body = std::move(req.body);
-    if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
-      p->ok = prepare(*p);
-      if (p->ok) commit(c, *p);
-      else send_error(c, p->err, p->ka);
+    if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread, but for a grammar it defers
+      if (const PrepareStep step = prepare(*p); step != PrepareStep::deferred) {
+        p->ok = step == PrepareStep::ready;
+        if (p->ok) commit(c, *p);
+        else send_error(c, p->err, p->ka);
+        return;
+      }
+      c->preparing = true;
+      c->prep = p.get();
+      pass_on(std::move(p), PrepareStep::deferred);
       return;
     }
     c->preparing = true;
@@ -1753,6 +1827,7 @@ struct Server::Impl final : core::EventSink {
     return is_admin_route(req.path);
   }
   static bool is_admin_route(std::string_view p) {
+    if (p == "/runtime_control" || p.starts_with("/runtime_control/")) return true;
     if (!p.starts_with(kConsolePrefix)) return false;
     const std::string_view route = p.substr(kConsolePrefix.size());
     return route == "requests" || route == "drain" || route == "events";
@@ -2917,13 +2992,13 @@ struct Server::Impl final : core::EventSink {
     t.finish = r.finish;
     t.parent = g.parent;
     int waiting = 0;
-    for (const auto& ch : g.choices) waiting += ch->engine_cancelled && !ch->facts;
+    for (const auto& ch : g.choices) waiting += ch->engine_cancelled && !ch->engine_ended;
     if (waiting > 0 && late_spans.size() < kLateSpansMax) {  // its engine facts are still on their way
       LateSpan& late = late_spans[g.id];
       late.t = std::move(t);
       late.waiting = waiting;
       for (const auto& ch : g.choices)
-        if (ch->engine_cancelled && !ch->facts) late_by_engine[ch->engine_id] = g.id;
+        if (ch->engine_cancelled && !ch->engine_ended) late_by_engine[ch->engine_id] = g.id;
       return;
     }
     exporter->submit(otel::build_span(t));
@@ -3598,14 +3673,11 @@ struct Server::Impl final : core::EventSink {
       if (left_out_seen.size() >= kMaxTypes) return;
       const std::string cut = type.substr(0, kMaxTypeBytes);
       if (!left_out_seen.insert(cut).second) continue;
-      std::fprintf(stderr, "server: /v1/responses: tools of type %s are left out of the prompt, only function tools are served (logged once per type)\n",
+      std::fprintf(stderr, "server: /v1/responses: tools of type %s are left out of the prompt, only function, custom and namespace tools are offered (logged once per type)\n",
                    json::dump(Value::string(cut)).c_str());
     }
   }
 
-  // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
-  // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
-  // inline with prepare_threads 0. False: p.err is the answer.
   // The request's Han mask (Config::cjk_mask): its own `cjk_mask` (top level, or in vllm_xargs as the vLLM line takes it; a bool,
   // 0 / 1 or a word: else 400 with param cjk_mask) wins; else the launch default; else, in auto, the user's latest turn (a chat)
   // or the prompt's tokens (no turns). With the mask off at the launch the field is checked and nothing more.
@@ -3662,14 +3734,13 @@ struct Server::Impl final : core::EventSink {
     return true;
   }
 
-  bool prepare(Prepared& p) {
-    const auto t_prep = std::chrono::steady_clock::now();
+  // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
+  // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
+  // inline with prepare_threads 0. A client grammar not compiled yet is deferred to its lane's worker.
+  PrepareStep prepare(Prepared& p) {
+    p.prep_started = std::chrono::steady_clock::now();
     const bool chat = p.chat;
-    auto send_error = [&p](const ApiError& e) {
-      p.err = e;
-      p.err.anthropic = p.anthropic;
-      return false;
-    };
+    auto send_error = [&p](const ApiError& e) { return p.refuse(e); };
     Value r;
     std::string perr;
     if (!json::parse(p.body, r, &perr) || !r.is_object())
@@ -3680,7 +3751,7 @@ struct Server::Impl final : core::EventSink {
       Value chat_req;
       std::string rerr, rparam;
       std::vector<std::string> left_out;
-      if (!responses::to_chat(r, chat_req, rerr, rparam, &left_out)) return send_error({400, rerr, "BadRequestError", rparam});
+      if (!responses::to_chat(r, chat_req, rerr, rparam, &left_out, &p.resp_tool_names)) return send_error({400, rerr, "BadRequestError", rparam});
       log_left_out_tools(left_out);
       p.resp_request = std::move(r);
       r = std::move(chat_req);
@@ -3762,6 +3833,12 @@ struct Server::Impl final : core::EventSink {
         if (!et) et = off ? &kFalse : &kTrue;
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
+      Value effort_word;  // the effort as a level this format has
+      if (opt.reasoning_effort && opt.reasoning_effort->is_string())
+        if (const std::string_view level = chat_fmt->effort_level(opt.reasoning_effort->str); !level.empty()) {
+          effort_word = Value::string(level);
+          opt.reasoning_effort = &effort_word;
+        }
       // A Jinja chat template (Muse runs with XEN_CHAT_TEMPLATE=jinja) may reject the client's
       // reasoning_effort="none" even though thinking is off. With thinking disabled the effort is
       // irrelevant, so drop it before rendering instead of failing the request.
@@ -4001,41 +4078,7 @@ struct Server::Impl final : core::EventSink {
           constraint_schema = params_of(tools->arr[0]);
         } else {
           forced = 2;
-          Value any = Value::array(), defs = Value::object();
-          for (const Value& t : tools->arr) {
-            const Value* f = t.get_object("function");
-            const std::string* nm = f ? f->get_string("name") : nullptr;
-            if (!nm) continue;
-            Value ps = params_of(t);
-            if (const Value* d = ps.get_object("$defs")) {
-              for (const auto& [k, v] : d->obj) defs.set(k, v);
-              ps.erase("$defs");
-            }
-            Value name_s = Value::object(), en = Value::array();
-            name_s.set("type", Value::string("string"));
-            en.push(Value::string(*nm));
-            name_s.set("enum", en);
-            Value props = Value::object();
-            props.set("name", name_s);
-            props.set("parameters", ps);
-            Value req = Value::array();
-            req.push(Value::string("name"));
-            req.push(Value::string("parameters"));
-            Value br = Value::object();
-            br.set("properties", props);
-            br.set("required", req);
-            any.push(br);
-          }
-          Value items = Value::object();
-          items.set("type", Value::string("object"));
-          items.set("anyOf", any);
-          Value s = Value::object();
-          s.set("type", Value::string("array"));
-          s.set("minItems", Value::integer(1));
-          if (!parallel_calls) s.set("maxItems", Value::integer(1));
-          s.set("items", items);
-          if (!defs.obj.empty()) s.set("$defs", defs);
-          constraint_schema = s;
+          constraint_schema = text::required_calls_schema(*tools, parallel_calls);
           // Muse told to write this JSON without thinking first often fills in the first tool with placeholders. After
           // thinking it does not, and the JSON holds every rule of the schemas (its own calls: MuseForm's)
           if (frame && !thinking && text::xgrammar_available())
@@ -4138,82 +4181,6 @@ struct Server::Impl final : core::EventSink {
             break;
           }
     }
-    if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
-      const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
-      const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
-      const int32_t after = chat && thinking && !headers ? think_end : -1;
-      auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
-        ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
-        if (c.busy) e.retry_after_s = 1;
-        return send_error(e);
-      };
-      SpecCache::Result own;
-      if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single);
-      if (own.spec) {
-        sp.constraint = own.spec;
-        forced = 0;  // read as any reply's calls
-      } else if (headers && !framed) {
-        // a reply that goes on inside a message has no header to follow: unconstrained
-      } else if (xg.on) {
-        // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
-        // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
-        text::StartWith with;
-        if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
-        const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, with);
-        sp.constraint = c.spec;
-        sp.constraint_optional = xg.server_chosen;
-        // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
-        // request unconstrained (reported once) instead of failing it
-        if (!sp.constraint && xg.server_chosen) {
-          static std::once_flag told;
-          std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", c.err.c_str()); });
-        } else if (!sp.constraint) {
-          return refuse(c, xg.param);
-        }
-      } else {
-        const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-        // the native grammar takes a number of any size: a schema that limits one goes to xgrammar, when it is built in
-        const bool limits = !raw_choice && text::xgrammar_available() && text::has_number_limits(s);
-        SpecCache::Result c = constraint_for(s, raw_choice, after);
-        const SpecCache::Result without = c;
-        if (limits && c.spec) c = {.spec = nullptr, .err = "number limits"};
-        // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
-        // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
-        // tool call goes on without the rule: the call is what the client asked for.
-        const std::string dropped = !c.spec && !raw_choice && forced == 0 ? text::unenforced_schema_rule(s) : std::string();
-        if (!dropped.empty()) {
-          c.err = "the schema rule " + dropped + " cannot be enforced";
-        } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
-          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single);
-          if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
-          c = std::move(x);
-          // xgrammar only adds the number limits here: a forced call (what the client asked for), or a check that could not
-          // judge the schema (the checker did not start, its answer was unreadable), goes on with the native grammar
-          if (!c.spec && without.spec && (forced != 0 || c.undecided)) {
-            static std::once_flag told;
-            std::call_once(told, [&] { std::fprintf(stderr, "server: number limits not enforced (%s); said once\n", c.err.c_str()); });
-            c = without;
-          }
-        }
-        sp.constraint = c.spec;
-        if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : forced ? "tool_choice" : "response_format");
-      }
-      // no </think> to wait for: the format is the answer message's, after the reasoning message
-      bool either = false;
-      // the reply's end for the calls-or-answer grammar: an end token that does not also end a reasoning message
-      const auto reply_end = frame ? std::ranges::find_if(cfg.eos_ids, [&](int32_t id) { return id != frame->end; }) : cfg.eos_ids.end();
-      if (framed && !calls_or_answer.empty() && sp.constraint && reply_end != cfg.eos_ids.end()) {
-        const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single);
-        // the server chose this grammar: busy, the format holds the whole answer and the reply makes no calls (said once)
-        if (c.busy) {
-          static std::once_flag told;
-          std::call_once(told, [&] { std::fprintf(stderr, "server: calls-or-answer grammar busy (%s); such a request answers in its format, without calls\n", c.err.c_str()); });
-        }
-        if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, frame_answer_marker, *reply_end);
-      }
-      if (framed && thinking && !headers && !either)
-        sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
-    }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
     if (!chat && !read_bool(r, "echo", echo, err)) return send_error(err);
@@ -4225,8 +4192,113 @@ struct Server::Impl final : core::EventSink {
     if (sp.prompt_logprobs >= 0 && !model.prompt_logprobs)
       return send_error({400, "prompt logprobs (prompt_logprobs, or echo with logprobs) are not supported by this engine yet",
                             "BadRequestError", "prompt_logprobs"});
-    p.prep_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prep).count();
-    return true;
+    if (constrained)
+      p.constraint_request = ConstraintRequest{.schema = std::move(constraint_schema),
+                                               .raw_choice = raw_choice,
+                                               .xg = std::move(xg),
+                                               .calls_only = std::move(calls_only),
+                                               .calls_or_answer = std::move(calls_or_answer)};
+    const PrepareStep step = attach_constraint(p, grammar_workers ? SpecCache::Wait::defer : SpecCache::Wait::bounded);
+    if (step == PrepareStep::ready) p.prep_s = p.seconds_preparing();
+    return step;
+  }
+
+  // The request's structured output as a constraint on p.sp, its specs from the cache or compiled here. With Wait::defer
+  // (prepare threads) a client grammar its lane must compile comes back deferred, p.grammar_lane set; that lane's worker
+  // calls this again with Wait::bounded (or Wait::expired). Each call rebuilds p.sp's constraint from the start, so the
+  // second call gives the constraint the first would have, its specs from the cache or compiled on the worker.
+  PrepareStep attach_constraint(Prepared& p, SpecCache::Wait wait) {
+    if (!p.constraint_request) return PrepareStep::ready;
+    const auto& [constraint_schema, raw_choice, xg, calls_only, calls_or_answer] = *p.constraint_request;
+    const bool chat = p.chat, thinking = p.thinking;
+    const std::vector<int32_t>& prompt = p.prompt;
+    int& forced = p.forced;
+    core::SamplingParams& sp = p.sp;
+    sp.constraint = nullptr;
+    const auto deferred = [&p](const SpecCache::Result& c) {
+      p.grammar_lane = c.deferred;
+      return c.deferred.has_value();
+    };
+    // a thinking chat is constrained after its reasoning ends (</think>)
+    const bool framed = frame && chat && prompt.size() >= frame_prompt.size() && std::equal(frame_prompt.rbegin(), frame_prompt.rend(), prompt.rbegin());
+    const bool headers = xg.on && xg.server_chosen && frame;  // Muse's tool grammar: the whole reply, its message headers included
+    const int32_t after = chat && thinking && !headers ? think_end : -1;
+    auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
+      ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
+      if (c.busy) e.retry_after_s = 1;
+      return p.refuse(e);
+    };
+    SpecCache::Result own;
+    if (framed && !calls_only.empty()) own = constraint_xg(text::XgrammarKind::structural_tag, calls_only, -1, SpecCache::Lane::single, wait);
+    if (deferred(own)) return PrepareStep::deferred;
+    if (own.spec) {
+      sp.constraint = own.spec;
+      forced = 0;  // read as any reply's calls
+    } else if (headers && !framed) {
+      // a reply that goes on inside a message has no header to follow: unconstrained
+    } else if (xg.on) {
+      // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
+      // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
+      text::StartWith with;
+      if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
+      const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, wait, with);
+      if (deferred(c)) return PrepareStep::deferred;
+      sp.constraint = c.spec;
+      sp.constraint_optional = xg.server_chosen;
+      // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
+      // request unconstrained (reported once) instead of failing it
+      if (!sp.constraint && xg.server_chosen) {
+        static std::once_flag told;
+        std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", c.err.c_str()); });
+      } else if (!sp.constraint) {
+        return refuse(c, xg.param);
+      }
+    } else {
+      const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
+      // the native grammar takes a number of any size: a schema that limits one goes to xgrammar, when it is built in
+      const bool limits = !raw_choice && text::xgrammar_available() && text::has_number_limits(s);
+      SpecCache::Result c = constraint_for(s, raw_choice, after);
+      const SpecCache::Result without = c;
+      if (limits && c.spec) c = {.spec = nullptr, .err = "number limits"};
+      // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
+      // Not one with a rule xgrammar would drop: a 400 instead of a reply that may break the client's schema. A forced
+      // tool call goes on without the rule: the call is what the client asked for.
+      const std::string dropped = !c.spec && !raw_choice && forced == 0 ? text::unenforced_schema_rule(s) : std::string();
+      if (!dropped.empty()) {
+        c.err = "the schema rule " + dropped + " cannot be enforced";
+      } else if (!c.spec && !raw_choice && text::xgrammar_available()) {
+        SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, without.spec ? SpecCache::Lane::limits : SpecCache::Lane::single, wait);
+        if (deferred(x)) return PrepareStep::deferred;
+        if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
+        c = std::move(x);
+        // xgrammar only adds the number limits here: a forced call (what the client asked for), or a check that could not
+        // judge the schema (the checker did not start, its answer was unreadable), goes on with the native grammar
+        if (!c.spec && without.spec && (forced != 0 || c.undecided)) {
+          static std::once_flag told;
+          std::call_once(told, [&] { std::fprintf(stderr, "server: number limits not enforced (%s); said once\n", c.err.c_str()); });
+          c = without;
+        }
+      }
+      sp.constraint = c.spec;
+      if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : forced ? "tool_choice" : "response_format");
+    }
+    // no </think> to wait for: the format is the answer message's, after the reasoning message
+    bool either = false;
+    // the reply's end for the calls-or-answer grammar: an end token that does not also end a reasoning message
+    const auto reply_end = frame ? std::ranges::find_if(cfg.eos_ids, [&](int32_t id) { return id != frame->end; }) : cfg.eos_ids.end();
+    if (framed && !calls_or_answer.empty() && sp.constraint && reply_end != cfg.eos_ids.end()) {
+      const SpecCache::Result c = constraint_xg(text::XgrammarKind::structural_tag, calls_or_answer, -1, SpecCache::Lane::single, wait);
+      if (deferred(c)) return PrepareStep::deferred;
+      // the server chose this grammar: busy, the format holds the whole answer and the reply makes no calls (said once)
+      if (c.busy) {
+        static std::once_flag told;
+        std::call_once(told, [&] { std::fprintf(stderr, "server: calls-or-answer grammar busy (%s); such a request answers in its format, without calls\n", c.err.c_str()); });
+      }
+      if ((either = c.spec != nullptr)) sp.constraint = text::answer_or_calls_constraint(std::move(sp.constraint), c.spec, frame_answer_marker, *reply_end);
+    }
+    if (framed && thinking && !headers && !either)
+      sp.constraint = text::frame_constraint(std::move(sp.constraint), frame);
+    return PrepareStep::ready;
   }
 
   // The loop thread's part: the queue cap, the Gen, the stream head, submit.
@@ -4310,6 +4382,7 @@ struct Server::Impl final : core::EventSink {
       g->meta.model = model.name;
       g->meta.created = g->created;
       g->meta.request = std::move(p.resp_request);
+      g->meta.tool_names = std::move(p.resp_tool_names);
       g->meta.temperature = sp.temperature;
       g->meta.top_p = sp.top_p;
       g->meta.max_output_tokens = sp.max_tokens;
@@ -4366,7 +4439,8 @@ struct Server::Impl final : core::EventSink {
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;
-      const core::SamplingParams& csp = sp;
+      core::SamplingParams csp = sp;
+      if (csp.has_seed) csp.seed += static_cast<uint64_t>(i);  // every draw is a function of (seed, position): one seed gives n equal choices
       slots.emplace(ch->engine_id, std::make_pair(gp, static_cast<size_t>(i)));
       const uint64_t id = ch->engine_id;
       gp->choices.push_back(std::move(ch));
@@ -4843,7 +4917,7 @@ struct Server::Impl final : core::EventSink {
     const Choice& ch = *g.choices[0];
     std::vector<responses::Call> calls;
     for (const auto& k : ch.calls) calls.push_back({k.id, k.name, k.arguments});
-    output = responses::output_items(ch.reasoning, ch.content, ch.lp_content, g.top_n >= 0, calls);
+    output = responses::output_items(ch.reasoning, ch.content, ch.lp_content, g.top_n >= 0, calls, g.meta.tool_names);
     const long long reasoning = ch.reasoning.empty() ? 0 : static_cast<long long>(tok.encode(ch.reasoning).size());
     use = responses::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens, reasoning);
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
@@ -4870,7 +4944,12 @@ struct Server::Impl final : core::EventSink {
     }
     Gen& g = *sit->second.first;
     Choice& ch = *g.choices[sit->second.second];
-    if (!ch.done) note_progress(ch, ev);
+    if (!ch.done) {
+      note_progress(ch, ev);
+    } else if (ev.finish != core::Finish::none) {
+      ch.engine_ended = true;
+      if (ev.facts) ch.facts = ev.facts;
+    }
     if (g.trace && !ch.done && ev.n > 0) return emit_traced(ev, ch.steps, std::chrono::duration<double, std::milli>(clock::now() - *ch.t_first).count());
     emit_event(ev);
   }
@@ -5089,7 +5168,7 @@ struct Server::Impl final : core::EventSink {
               g.rstream.content(x.text, g.pending_lp, sse);
               if (!x.text.empty()) g.pending_lp.clear();
               break;
-            case text::Delta::tool_start: g.rstream.tool_start(x.text, x.index, sse); break;
+            case text::Delta::tool_start: g.rstream.tool_start(responses::resolve_tool(g.meta.tool_names, x.text), x.index, sse); break;
             case text::Delta::tool_args: g.rstream.tool_args(x.text, sse); break;
           }
         }
@@ -5176,19 +5255,22 @@ struct Server::Impl final : core::EventSink {
 
     // This choice is over.
     ch.done = true;
-    slots.erase(sit);
+    // ended by a stop string with other choices still running: its entry waits for the engine's last event (its facts)
+    if (final_event || !c || g.remaining == 1) slots.erase(sit);
     if (!final_event && c) {  // a stop string ended it: free the slot now
       engine.cancel(ch.engine_id);
       ch.engine_cancelled = true;
     }
     if (--g.remaining > 0) return;
+    for (const auto& x : g.choices)
+      if (x->engine_cancelled && !x->engine_ended) slots.erase(x->engine_id);  // (late_spans takes that event from here)
 
     // Last choice: finish the response.
     if (c && g.anthropic) {
       const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
-      const int status = g.expired ? 503 : 500;
+      const int status = g.expired ? 503 : g.err_status != 0 ? g.err_status : 500;
       const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
-                                         : ev.error.empty() ? std::string("engine error") : ev.error;
+                                         : g.err_status != 0 ? g.err_msg : ev.error.empty() ? std::string("engine error") : ev.error;
       if (g.stream) {
         std::string sse;
         if (err) {

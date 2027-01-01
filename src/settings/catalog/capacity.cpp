@@ -279,7 +279,8 @@ constexpr Setting kEntries[] = {
          "`empty`  the default placement, nothing recorded\n"
          "\n"
          "Note: nothing is needed before the first start. That run uses the default placement and creates the file.\n"
-         "Tip: `scripts/make-hot-rank.sh` (the Experts tab) seeds it from sample chats. Delete the file to start over."},
+         "Tip: `scripts/make-hot-rank.sh` (the Experts tab) seeds it from sample chats. Delete the file to start over.\n"
+         "Tip: the file is read at start. After the first run has served your usual traffic for a few minutes, restart once: the next start places the experts that traffic used. With the CPU path on (`XEN_MOE_CPU`), the set stays as placed at start until then."},
     {.key = "XEN_MOE_CPU", .flag = "--moe-cpu", .label = "CPU computes cold experts", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kMoeCpuChoices}, .bind = bind<&serve::Options::moe_cpu>(), .value_hint = "off|auto|avx512|avx2",
      .needs = {Capability::expert_tiering}, .output = Output::numerics,
@@ -294,6 +295,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + decode speed when part of the experts are cold (big contexts, a fresh ranking).\n"
          "Takes: - CPU: one block of cores per card, fully busy while decoding.\n"
+         "Tip: the AVX2 path can be slower than `off`. On a CPU without AVX-512 BF16, compare `auto` with `off` on your own prompts before keeping `auto`.\n"
          "Output: changes in the last bits (another summation order)."},
     {.key = "XEN_MOE_CPU_THREADS", .flag = "--moe-cpu-threads", .label = "CPU threads per card", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 64, .choices = kMoeCpuThreadsChoices}, .bind = bind<&serve::Options::moe_cpu_threads>(), .unit = "threads",

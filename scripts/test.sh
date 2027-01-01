@@ -15,7 +15,7 @@ source scripts/containers.sh
 if ! others=$(foreign_containers); then
   echo "GPU gates skipped: $others"; exit $rc
 elif [[ -n $others ]]; then
-  echo "GPU gates skipped: containers are running ($others)"; exit $rc
+  echo "GPU gates skipped: containers can reach the GPU ($others)"; exit $rc
 fi
 ctest --test-dir "$build" -L gpu --output-on-failure "$@" || rc=1
 exit $rc

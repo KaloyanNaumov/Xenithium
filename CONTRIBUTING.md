@@ -22,7 +22,7 @@ own can be given the file paths). A reviewer checks the pull request against the
 | Any change on the path a model's tokens take (an arch's runtime, the loader, the sampler, the KV cache, the batch engine, the tokenizer, a chat template or parser), refactors included | [checking-model-output](skills/checking-model-output/SKILL.md) |
 | A server setting: a new flag or `XEN_*` key, a default, a range, a refusal, a rename | [adding-a-setting](skills/adding-a-setting/SKILL.md) |
 | A buffer in VRAM added, resized or removed | [sizing-memory](skills/sizing-memory/SKILL.md) |
-| A kernel launch whose shape depends on the card's Xe core count | [launch-profiles](skills/launch-profiles/SKILL.md) |
+| A kernel launch whose shape depends on the card's Xe core count, or a launch constant (rows per pass, tiles, threads) tuned on one card | [launch-profiles](skills/launch-profiles/SKILL.md) |
 | LoRA adapter support: a module, a model, an adapter variant | [lora-adapter-support](skills/lora-adapter-support/SKILL.md) |
 | `README.md` or a page under `docs/` | [documentation-maintenance](skills/documentation-maintenance/SKILL.md) |
 
@@ -56,6 +56,9 @@ own can be given the file paths). A reviewer checks the pull request against the
   boolean passed through several signatures (group options in a struct).
 - A new feature is opt-in. Switched off, it reads nothing, books no VRAM, launches nothing extra and leaves every
   output byte-equal to the build before it.
+- A speed change that keeps every output byte-equal may be on by default, once the identity gate of
+  [checking-model-output](skills/checking-model-output/SKILL.md) passes on the default settings with inputs that reach
+  the new path.
 - A setting is parsed in one place (the settings catalog) and carried in the options struct; a combination that is
   not supported is refused with its reason.
 - A change that alters a model's output (another precision, another summation order) stays behind a switch, off by
@@ -85,6 +88,9 @@ own can be given the file paths). A reviewer checks the pull request against the
   names for them.
 - Every number in a pull request or in the docs was measured, and says on what hardware, with which settings and by
   which method. An estimate is labelled as one.
+- A speed claim compares the base build and the new one on the same host, interleaved (base, new, new, base), at
+  least three runs each, and gives the ranges. Ranges that overlap are no gain, and a gain under 0.5 % is not claimed.
+  Why: run-to-run spread can be as large as one change's gain, and only ranges show which it is.
 - Code, tests and docs do not name other inference engines: write "the reference" (the implementation a result was
   matched against) or name the technique. Attribution belongs in [NOTICE](NOTICE).
 

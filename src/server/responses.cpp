@@ -11,6 +11,19 @@ namespace {
 
 using json::Value;
 
+// The item of one call, without its id and status. input: a custom tool's text, a function's arguments.
+Value call_item(const ToolRef &tool, const std::string &call_id, const std::string &input) {
+  Value it = Value::object();
+  it.set(tool.custom ? "input" : "arguments", Value::string(input));
+  it.set("call_id", Value::string(call_id));
+  it.set("name", Value::string(tool.name));
+  if (!tool.ns.empty()) it.set("namespace", Value::string(tool.ns));
+  it.set("type", Value::string(tool.custom ? "custom_tool_call" : "function_call"));
+  return it;
+}
+
+const char *call_id_prefix(const ToolRef &tool) { return tool.custom ? "ctc_" : "fc_"; }
+
 bool fail(std::string &err, std::string &param, std::string m, std::string p) {
   err = std::move(m);
   param = std::move(p);
@@ -18,6 +31,75 @@ bool fail(std::string &err, std::string &param, std::string m, std::string p) {
 }
 
 bool truthy(const Value *v) { return v && v->is_bool() && v->b; }
+
+// Responses content parts as the chat parts they mean; anything else is kept for the chat path to judge.
+bool chat_content(const Value &content, const std::string &where, Value &out, std::string &err, std::string &param) {
+  if (!content.is_array()) {
+    out = content;
+    return true;
+  }
+  out = Value::array();
+  for (const Value &p : content.arr) {
+    const std::string *type = p.is_object() ? p.get_string("type") : nullptr;
+    if (type && (*type == "input_text" || *type == "output_text")) {
+      Value t = Value::object();
+      t.set("type", Value::string("text"));
+      if (const Value *tx = p.get("text")) t.set("text", *tx);
+      out.push(std::move(t));
+    } else if (type && *type == "input_file") {
+      return fail(err, param, where + ": input_file parts are not supported", "input");
+    } else {
+      out.push(p);
+    }
+  }
+  return true;
+}
+
+// The conversation's last turn when it is an assistant's, else null.
+Value *last_assistant(Value &messages) {
+  if (messages.arr.empty()) return nullptr;
+  Value &last = messages.arr.back();
+  const std::string *role = last.get_string("role");
+  return role && *role == "assistant" ? &last : nullptr;
+}
+
+// A past call: joins the assistant turn before it, else opens one.
+void add_call(Value &messages, const std::string &call_id, const std::string &name, const std::string &arguments) {
+  Value fn = Value::object();
+  fn.set("name", Value::string(name));
+  fn.set("arguments", Value::string(arguments));
+  Value tc = Value::object();
+  tc.set("id", Value::string(call_id));
+  tc.set("type", Value::string("function"));
+  tc.set("function", std::move(fn));
+  if (!last_assistant(messages)) {
+    Value m = Value::object();
+    m.set("role", Value::string("assistant"));
+    messages.push(std::move(m));
+  }
+  Value &turn = messages.arr.back();
+  Value *calls = turn.get("tool_calls");
+  if (!calls || !calls->is_array()) calls = &turn.set("tool_calls", Value::array());
+  calls->push(std::move(tc));
+}
+
+// What one Codex agent wrote to another, as text. The part named encrypted_content holds the message itself when the
+// provider is one that does not encrypt, as here. false: a part of neither kind.
+bool agent_message_text(const Value &content, std::string &text) {
+  for (const Value &part : content.arr) {
+    const std::string *type = part.is_object() ? part.get_string("type") : nullptr;
+    if (!type || (*type != "input_text" && *type != "encrypted_content")) return false;
+    const std::string *piece = part.get_string(*type == "input_text" ? "text" : "encrypted_content");
+    if (!piece) return false;
+    text += *piece;
+  }
+  return true;
+}
+
+std::string_view namespace_of(const Value &item) {
+  const std::string *ns = item.get_string("namespace");
+  return ns ? std::string_view(*ns) : std::string_view();
+}
 
 // The text of an assistant item's content (the first part's text).
 const std::string *first_text(const Value &content) {
@@ -28,7 +110,7 @@ const std::string *first_text(const Value &content) {
 
 }  // namespace
 
-bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, std::vector<std::string> *left_out) {
+bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, std::vector<std::string> *left_out, ToolNames *names) {
   chat = Value::object();
   if (const Value *v = r.get("previous_response_id"); v && !v->is_null())
     return fail(err, param, "previous_response_id is not supported: this server stores no responses; send the whole conversation in input",
@@ -51,12 +133,9 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
   }
   const Value *input = r.get("input");
   if (!input || input->is_null()) return fail(err, param, "input is required", "input");
-  auto prev_assistant = [&]() -> Value * {
-    if (messages.arr.empty()) return nullptr;
-    Value &last = messages.arr.back();
-    const std::string *role = last.get_string("role");
-    return role && *role == "assistant" ? &last : nullptr;
-  };
+  ToolCatalog catalog;
+  if (const Value *tools = r.get("tools"); tools && !tools->is_null())
+    if (!catalog.add(*tools, "tools", err, left_out)) return fail(err, param, err, "tools");
   if (input->is_string()) {
     Value m = Value::object();
     m.set("role", Value::string("user"));
@@ -74,7 +153,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
           const Value *c = item.get("content");
           const std::string *text = c ? first_text(*c) : nullptr;
           if (!text) return fail(err, param, where + ": an assistant message needs text content", "input");
-          if (Value *pa = prev_assistant(); pa && (!pa->get("content") || pa->get("content")->is_null())) {
+          if (Value *pa = last_assistant(messages); pa && (!pa->get("content") || pa->get("content")->is_null())) {
             pa->set("content", Value::string(*text));
             continue;
           }
@@ -87,25 +166,9 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
         Value m = Value::object();
         m.set("role", Value::string(*role));
         if (const Value *c = item.get("content")) {
-          if (c->is_array()) {  // the Responses parts as the chat parts they mean
-            Value parts = Value::array();
-            for (const Value &p : c->arr) {
-              const std::string *pt = p.is_object() ? p.get_string("type") : nullptr;
-              if (pt && (*pt == "input_text" || *pt == "output_text")) {
-                Value t = Value::object();
-                t.set("type", Value::string("text"));
-                if (const Value *tx = p.get("text")) t.set("text", *tx);
-                parts.push(std::move(t));
-              } else if (pt && *pt == "input_file") {
-                return fail(err, param, where + ": input_file parts are not supported", "input");
-              } else {
-                parts.push(p);
-              }
-            }
-            m.set("content", std::move(parts));
-          } else {
-            m.set("content", *c);
-          }
+          Value content;
+          if (!chat_content(*c, where, content, err, param)) return false;
+          m.set("content", std::move(content));
         }
         messages.push(std::move(m));
         continue;
@@ -114,36 +177,35 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
       if (*type == "function_call") {
         const std::string *call_id = item.get_string("call_id"), *name = item.get_string("name"), *args = item.get_string("arguments");
         if (!call_id || !name || !args) return fail(err, param, where + ": a function_call needs call_id, name and arguments (strings)", "input");
-        std::string fname = *name;
-        if (const std::string *ns = item.get_string("namespace"); ns && !ns->empty()) fname = *ns + "." + *name;
-        Value fn = Value::object();
-        fn.set("name", Value::string(fname));
-        fn.set("arguments", Value::string(*args));
-        Value tc = Value::object();
-        tc.set("id", Value::string(*call_id));
-        tc.set("type", Value::string("function"));
-        tc.set("function", std::move(fn));
-        if (Value *pa = prev_assistant()) {
-          Value *calls = pa->get("tool_calls");
-          if (!calls || !calls->is_array()) calls = &pa->set("tool_calls", Value::array());
-          calls->push(std::move(tc));
-          continue;
-        }
-        Value m = Value::object();
-        m.set("role", Value::string("assistant"));
-        Value calls = Value::array();
-        calls.push(std::move(tc));
-        m.set("tool_calls", std::move(calls));
-        messages.push(std::move(m));
-      } else if (*type == "function_call_output") {
+        add_call(messages, *call_id, prompt_tool_name(namespace_of(item), *name), *args);
+      } else if (*type == "custom_tool_call") {
+        const std::string *call_id = item.get_string("call_id"), *name = item.get_string("name"), *text = item.get_string("input");
+        if (!call_id || !name || !text) return fail(err, param, where + ": a custom_tool_call needs call_id, name and input (strings)", "input");
+        add_call(messages, *call_id, prompt_tool_name(namespace_of(item), *name), custom_arguments(*text));
+      } else if (*type == "function_call_output" || *type == "custom_tool_call_output") {
         const std::string *call_id = item.get_string("call_id");
         const Value *out = item.get("output");
-        if (!call_id || !out) return fail(err, param, where + ": a function_call_output needs call_id and output", "input");
+        if (!call_id || !out) return fail(err, param, where + ": a " + *type + " needs call_id and output", "input");
+        Value content;
+        if (!chat_content(*out, where, content, err, param)) return false;
         Value m = Value::object();
         m.set("role", Value::string("tool"));
-        m.set("content", *out);
+        m.set("content", std::move(content));
         m.set("tool_call_id", Value::string(*call_id));
         messages.push(std::move(m));
+      } else if (*type == "agent_message") {  // from a sub-agent or to one: input to this turn
+        const Value *content = item.get_array("content");
+        std::string text;
+        if (!content || !agent_message_text(*content, text))
+          return fail(err, param, where + ": an agent_message needs input_text / encrypted_content parts", "input");
+        Value m = Value::object();
+        m.set("role", Value::string("user"));
+        m.set("content", Value::string(text));
+        messages.push(std::move(m));
+      } else if (*type == "additional_tools") {  // tools declared inside the conversation
+        const Value *tools = item.get("tools");
+        if (!tools) return fail(err, param, where + ": an additional_tools item needs tools", "input");
+        if (!catalog.add(*tools, where + ".tools", err, left_out)) return fail(err, param, err, "input");
       } else if (*type == "reasoning") {
         if (const Value *enc = item.get("encrypted_content"); enc && !enc->is_null())
           return fail(err, param, "Encrypted content is not supported.", "input");
@@ -152,7 +214,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
         const Value *summary = item.get_array("summary");
         if (content && !content->arr.empty() && content->arr[0].get_string("text")) text = *content->arr[0].get_string("text");
         else if (summary && !summary->arr.empty() && summary->arr[0].get_string("text")) text = *summary->arr[0].get_string("text");
-        if (Value *pa = prev_assistant(); pa && !pa->get("reasoning")) {
+        if (Value *pa = last_assistant(messages); pa && !pa->get("reasoning")) {
           pa->set("reasoning", Value::string(text));
           continue;
         }
@@ -169,48 +231,23 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
   }
   chat.set("messages", std::move(messages));
 
-  bool no_tool_left = false;  // the request sent tools, none of them a function tool
-  if (const Value *tools = r.get("tools"); tools && !tools->is_null()) {
-    if (!tools->is_array()) return fail(err, param, "tools must be a list", "tools");
-    Value out = Value::array();
-    for (size_t i = 0; i < tools->arr.size(); ++i) {
-      const Value &t = tools->arr[i];
-      const std::string where = "tools[" + std::to_string(i) + "]";
-      if (!t.is_object()) return fail(err, param, where + ": a tool must be an object", "tools");
-      const std::string *type = t.get_string("type");
-      if (!type || type->empty()) return fail(err, param, where + ": a tool needs a type", "tools");
-      // Left out of the prompt, not refused: some clients (Codex) send such tools with every request, beside the function
-      // tools they work with. This server has no hosted tools (web_search) to run, and the chat format has no form for
-      // the other kinds a client runs itself (namespace, custom).
-      if (*type != "function") {
-        if (left_out) left_out->push_back(*type);
-        continue;
-      }
-      const std::string *name = t.get_string("name");
-      if (!name) return fail(err, param, "a function tool needs a name", "tools");
-      Value fn = Value::object();
-      for (const auto &kv : t.obj)
-        if (kv.first != "type") fn.set(kv.first, kv.second);
-      Value ct = Value::object();
-      ct.set("type", Value::string("function"));
-      ct.set("function", std::move(fn));
-      out.push(std::move(ct));
-    }
-    no_tool_left = out.arr.empty() && !tools->arr.empty();
-    if (!out.arr.empty()) chat.set("tools", std::move(out));
-  }
+  Value offered = catalog.chat_tools();
+  const bool no_tool_left = offered.arr.empty() && catalog.declared();
+  if (!offered.arr.empty()) chat.set("tools", std::move(offered));
+  if (names) *names = catalog.names();
   if (const Value *tc = r.get("tool_choice"); tc && !tc->is_null()) {
     // the chat path takes a forced call without tools as a plain answer: the client would wait for a call in vain
     if (no_tool_left && (tc->is_object() || (tc->is_string() && tc->str == "required")))
-      return fail(err, param, "tool_choice asks for a tool call, but none of the request's tools is a function tool", "tool_choice");
+      return fail(err, param, "tool_choice asks for a tool call, but none of the request's tools can be called here", "tool_choice");
     if (tc->is_string()) {
       chat.set("tool_choice", *tc);
     } else if (tc->is_object()) {
       const std::string *type = tc->get_string("type");
       const std::string *name = tc->get_string("name");
-      if (!type || *type != "function" || !name) return fail(err, param, "tool_choice: only \"auto\", \"none\", \"required\" or {\"type\": \"function\", \"name\": ...}", "tool_choice");
+      if (!type || (*type != "function" && *type != "custom") || !name)
+        return fail(err, param, "tool_choice: only \"auto\", \"none\", \"required\" or {\"type\": \"function\" or \"custom\", \"name\": ...}", "tool_choice");
       Value fn = Value::object();
-      fn.set("name", Value::string(*name));
+      fn.set("name", Value::string(prompt_tool_name(namespace_of(*tc), *name)));
       Value o = Value::object();
       o.set("type", Value::string("function"));
       o.set("function", std::move(fn));
@@ -265,7 +302,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
 }
 
 json::Value output_items(const std::string &reasoning, const std::string &content, const std::string &lp_items, bool with_lp,
-                         const std::vector<Call> &calls) {
+                         const std::vector<Call> &calls, const ToolNames &names) {
   Value out = Value::array();
   if (!reasoning.empty()) {
     Value part = Value::object();
@@ -305,12 +342,9 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
     out.push(std::move(it));
   }
   for (const Call &c : calls) {
-    Value it = Value::object();
-    it.set("arguments", Value::string(c.arguments));
-    it.set("call_id", Value::string(c.call_id));
-    it.set("name", Value::string(c.name));
-    it.set("type", Value::string("function_call"));
-    it.set("id", Value::string("fc_" + util::random_hex(32)));
+    const ToolRef tool = resolve_tool(names, c.name);
+    Value it = call_item(tool, c.call_id, tool.custom ? custom_input(c.arguments) : c.arguments);
+    it.set("id", Value::string(call_id_prefix(tool) + util::random_hex(32)));
     it.set("status", Value::string("completed"));
     out.push(std::move(it));
   }
@@ -442,10 +476,8 @@ void Stream::open(State s, std::string &sse) {
     pe.set("part", std::move(part));
     emit("response.reasoning_part.added", std::move(pe), sse);
   } else if (s == State::tool) {
-    item.set("arguments", Value::string(""));
-    item.set("call_id", Value::string(call_id_));
-    item.set("name", Value::string(name_));
-    item.set("type", Value::string("function_call"));
+    item = call_item(tool_, call_id_, "");
+    item.set("id", Value::string(item_id_));
     item.set("status", Value::string("in_progress"));
     ev.set("item", std::move(item));
     emit("response.output_item.added", std::move(ev), sse);
@@ -514,21 +546,31 @@ void Stream::close(std::string &sse) {
     od.set("output_index", Value::integer(output_index_));
     emit("response.output_item.done", std::move(od), sse);
   } else {
-    if (tool_delta_) {
+    const std::string input = tool_.custom ? custom_input(text_) : text_;
+    if (tool_.custom) {
       Value d = Value::object();
-      d.set("arguments", Value::string(text_));
+      d.set("call_id", Value::string(call_id_));
+      d.set("delta", Value::string(input));
       d.set("item_id", Value::string(item_id_));
-      d.set("name", Value::string(name_));
+      d.set("output_index", Value::integer(output_index_));
+      emit("response.custom_tool_call_input.delta", std::move(d), sse);
+      Value done = Value::object();
+      done.set("input", Value::string(input));
+      done.set("item_id", Value::string(item_id_));
+      done.set("output_index", Value::integer(output_index_));
+      emit("response.custom_tool_call_input.done", std::move(done), sse);
+    } else if (tool_delta_) {
+      Value d = Value::object();
+      d.set("arguments", Value::string(input));
+      d.set("item_id", Value::string(item_id_));
+      d.set("name", Value::string(tool_.name));
       d.set("output_index", Value::integer(output_index_));
       emit("response.function_call_arguments.done", std::move(d), sse);
     }
-    Value item = Value::object();
-    item.set("arguments", Value::string(text_));
-    item.set("call_id", Value::string(call_id_));
-    item.set("name", Value::string(name_));
-    item.set("type", Value::string("function_call"));
+    Value item = call_item(tool_, call_id_, input);
     item.set("id", Value::string(item_id_));
     item.set("status", Value::string("completed"));
+    calls_.emplace_back(call_id_, item_id_);
     Value od = Value::object();
     od.set("item", std::move(item));
     od.set("output_index", Value::integer(output_index_));
@@ -570,10 +612,10 @@ void Stream::content(std::string_view text, std::string_view lp_items, std::stri
   emit("response.output_text.delta", std::move(d), sse);
 }
 
-void Stream::tool_start(std::string_view name, int index, std::string &sse) {
+void Stream::tool_start(ToolRef tool, int index, std::string &sse) {
   close(sse);
   call_id_ = "call_" + util::random_hex(32);
-  name_ = std::string(name);
+  tool_ = std::move(tool);
   tool_index_ = index;
   tool_delta_ = false;
   open(State::tool, sse);
@@ -582,6 +624,7 @@ void Stream::tool_start(std::string_view name, int index, std::string &sse) {
 void Stream::tool_args(std::string_view args, std::string &sse) {
   if (st_ != State::tool || args.empty()) return;
   text_ += args;
+  if (tool_.custom) return;
   tool_delta_ = true;
   Value d = Value::object();
   d.set("delta", Value::string(args));
@@ -590,9 +633,17 @@ void Stream::tool_args(std::string_view args, std::string &sse) {
   emit("response.function_call_arguments.delta", std::move(d), sse);
 }
 
-void Stream::completed(const Meta &m, const char *status, const json::Value &output, const json::Value &usage_v,
+void Stream::completed(const Meta &m, const char *status, const json::Value &output_v, const json::Value &usage_v,
                        const json::Value *timings, std::string &sse) {
   close(sse);
+  Value output = output_v;  // its calls carry the ids the stream gave them: a client answers with either
+  size_t n = 0;
+  for (Value &it : output.arr)
+    if (const std::string *t = it.get_string("type"); t && (*t == "function_call" || *t == "custom_tool_call") && n < calls_.size()) {
+      it.set("call_id", Value::string(calls_[n].first));
+      it.set("id", Value::string(calls_[n].second));
+      ++n;
+    }
   Value ev = Value::object();
   Value resp;
   json::parse(response_json(m, status, &output, &usage_v, timings), resp);

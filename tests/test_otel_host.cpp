@@ -911,6 +911,25 @@ void test_server_end_to_end() {
     const Reply m = call(port, "GET", "/metrics");
     expect(m.body.find("xenithium:otel_spans_exported_total{model_name=\"test-model\"} 2") != std::string::npos, "server facts: two spans exported, none held back");
   }
+  {  // two choices on one slot, each ended by a stop string: the first one's last engine event comes while the second still runs
+    core::StubConfig fc = sc;
+    fc.request_facts = std::make_shared<core::RequestFacts>(fake_facts());
+    fc.slots = 1;
+    fc.tokens_per_step = 1;
+    Sink sink;
+    core::StubEngine stub(fc);
+    Running r;
+    start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
+      cfg.otlp_traces_endpoint = "http://collector.invalid:4318/v1/traces";
+      cfg.otlp_protocol = otel::Protocol::json;
+      cfg.otel_flush_ms = 30;
+      cfg.otel_sender = sink.sender();
+    });
+    const Reply a = call(r.srv->port(), "POST", "/v1/chat/completions", chat_headers, "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me.\"}],\"n\":2,\"max_tokens\":400,\"stop\":[\"answer\"]}");
+    expect(a.status == 200 && wait_spans(sink, 1), "server facts: several choices ended on a stop string one after the other still send their span");
+    const std::vector<json::Value> spans = sent_spans(sink);
+    expect(!spans.empty() && attr_num(spans[0], "xenithium.prefill.calls") == 6, "server facts: ... with the facts of both");
+  }
   {  // an engine that sends no facts: the span is as before
     Sink sink;
     core::StubEngine stub(sc);

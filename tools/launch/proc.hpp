@@ -64,9 +64,9 @@ double proc_age(pid_t pid);
 // server loads, the checkpoint bytes it has taken in. nullopt when unknown (gone, another user's).
 std::optional<uint64_t> proc_read_bytes(pid_t pid);
 bool port_in_use(int port);
-// Names of running Docker containers; docker_ok = false when docker could not be asked.
-// Running containers' names, except this project's own (label org.xenithium); docker_ok = the docker CLI answered.
-std::vector<std::string> docker_containers(bool &docker_ok);
+// Names of the other containers that can reach a GPU: what <root>/scripts/containers.sh answers, so the launcher and the
+// scripts follow one rule. docker_ok = false when docker could not be asked.
+std::vector<std::string> docker_containers(const std::string &root, bool &docker_ok);
 // The first non-loopback IPv4 address (for the LAN URL), "" when none.
 std::string lan_ip();
 
