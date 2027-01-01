@@ -463,6 +463,23 @@ void release_x(xenithium::Fabric &f, Card &cd, bf16 *x) {
   f.release(x);
   cd.mem.erase(std::find(cd.mem.begin(), cd.mem.end(), static_cast<void *>(x)));
 }
+// Whether `call` is refused with nothing launched: y, which a call's first launch (the projection) writes, keeps its
+// bytes. The card is waited for either way, so a launch in front of a refusal fails this check instead of reading buffers
+// the test frees next.
+template <class Call>
+bool refused_before_launch(Card &cd, float *y, Call &&call) {
+  constexpr size_t kWatchedFloats = 64;
+  constexpr float kUntouched = -12345.f;
+  cd.q->fill(y, kUntouched, kWatchedFloats).wait();
+  bool threw = false;
+  try {
+    call();
+  } catch (const std::invalid_argument &) {
+    threw = true;
+  }
+  cd.q->wait_and_throw();
+  return threw && std::ranges::count(rd(*cd.q, y, kWatchedFloats), kUntouched) == static_cast<std::ptrdiff_t>(kWatchedFloats);
+}
 // One card's context from position `from` to `to`: steps of up to 4 random rows on the auto group (under the decode
 // fa body's row thresholds, so the cache is the same with the body on or off). Returns the context's new end.
 int extend_context(Run &run, std::mt19937 &rng, int from, int to) {
@@ -1190,13 +1207,7 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards) {
     gate("fa attention, int8 q.k (qk 1)", k::kGqaAttnFa, true, 1, 1.0 / 8, false);
     gate("fa attention, int8 q.k + P hi only (int8-fast)", k::kGqaAttnFa, false, 1, 1.0 / 8, false);
     gate("fa attention, qk 2 + P hi only", k::kGqaAttnFa, false, 2, 1.0 / 32, false);
-    bool refused = false;
-    try {
-      chunk(237, 300, x2, k::kGqaAttnStaged);
-    } catch (const std::exception &) {
-      refused = true;
-    }
-    expect(refused, label + " the staged body refuses int8-v4");
+    expect(refused_before_launch(cards[0], rs[0].y, [&] { chunk(237, 300, x2, k::kGqaAttnStaged); }), label + " the staged body refuses int8-v4, nothing launched");
     if (ncards > 1) {
       uint32_t err[2];
       for (int c = 0; c < 2; ++c) cards[c].q->memcpy(&err[c], cards[c].wire.error, 4).wait();
@@ -1301,21 +1312,9 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards) {
     for (int r = 0; r < 237; ++r) bc.add_rowf(&o_fa_hi[static_cast<size_t>(r) * ok], &o_q2[static_cast<size_t>(r) * ok], static_cast<int>(ok));
     for (size_t e = 0; e < o_q2.size(); ++e) same += o_q2[e] == o_fa_hi[e];
     expect(bc.ok(1.0 / 32, 0.25), label + " qk 2 vs bf16 q.k (both P hi only): " + bc.text() + ", " + std::to_string(same) + " of " + std::to_string(o_q2.size()) + " equal");
-    bool threw = false;
-    try {
-      chunk(237, 300, x2, k::kGqaAttnFa, 0, true, 2);
-    } catch (const std::invalid_argument &) {
-      threw = true;
-    }
-    expect(threw, label + " qk 2 with P hi + lo is refused");
+    expect(refused_before_launch(cards[0], rs[0].y, [&] { chunk(237, 300, x2, k::kGqaAttnFa, 0, true, 2); }), label + " qk 2 with P hi + lo is refused, nothing launched");
   } else {
-    bool threw = false;
-    try {
-      chunk(237, 300, x2, k::kGqaAttnFa, 0, true, 1);
-    } catch (const std::invalid_argument &) {
-      threw = true;
-    }
-    expect(threw, label + " int8 q.k on the bf16 KV is refused");
+    expect(refused_before_launch(cards[0], rs[0].y, [&] { chunk(237, 300, x2, k::kGqaAttnFa, 0, true, 1); }), label + " int8 q.k on the bf16 KV is refused, nothing launched");
   }
   {  // a decode step after the chunks reads what gqa_rows wrote
     Run run{f, cards};
@@ -1577,16 +1576,9 @@ void test_rows_select(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int cap
     expect(sets.block == far_sets.block && cmp.ok(kv8 ? 1.0 / 8 : 1.0 / 32, 1.0),
            label + (kv8 ? " int8 q.k + P hi only (int8-fast)" : " P hi only (fast)") + ": the exact numerics' page sets, attn vs the softmax over them: " + cmp.text());
   }
-  auto refused = [&](int body, Numerics nm) {
-    try {
-      run(far, B, 0, nm, body);
-    } catch (const std::invalid_argument &) {
-      return true;
-    }
-    return false;
-  };
-  expect(refused(k::kGqaAttnStaged, {}), label + " the staged body refuses page selection");
-  expect(refused(k::kGqaAttnFa, kv == k::QsaKv::i8 ? Numerics{false, 2} : Numerics{true, 1}), label + " a numerics mode without a selected instance is refused");
+  auto refused = [&](int body, Numerics nm) { return refused_before_launch(cd, rs.y, [&] { run(far, B, 0, nm, body); }); };
+  expect(refused(k::kGqaAttnStaged, {}), label + " the staged body refuses page selection, nothing launched");
+  expect(refused(k::kGqaAttnFa, kv == k::QsaKv::i8 ? Numerics{false, 2} : Numerics{true, 1}), label + " a numerics mode without a selected instance is refused, nothing launched");
   k::gqa_attn_fa_set_tail(tail0);
   free_card(f, cd);
 }

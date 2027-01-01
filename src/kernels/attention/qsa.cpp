@@ -1831,6 +1831,13 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
   check_v_mean(s, w, "qsa_rows");
   check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
+  const bool owner = rs.between && (to_owner || rs.sel_hi > rs.sel_lo);
+  if (owner && !to_owner && (rs.sel_lo % kM || rs.sel_lo < 0 || rs.sel_hi > m))
+    throw std::invalid_argument("qsa_rows: the owner rows [sel_lo, sel_hi) of the call (sel_lo on a 4-row slice)");
+  if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
+    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head, or with the split by "
+                                "tokens one kv head and its 12 (this card: " + std::to_string(s.lgrp()) + " q heads per kv head, " +
+                                std::to_string(s.kv_ways()) + " KV ways), and its q codes' buffer");
   // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
   const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m), 1, s.idx_ways()));
   QsaEvents e;
@@ -1921,7 +1928,6 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     return static_cast<int>(std::max<size_t>(kQsaRowsBatch, rows_fit / kQsaRowsBatch * kQsaRowsBatch));
   };
   // the selects of this card's rows first, then the caller's share, then every row's attention
-  const bool owner = rs.between && (to_owner || rs.sel_hi > rs.sel_lo);
   if (to_owner) {
     const int batch = select_batch(rs.part_rows);
     for (int b = 0; b < m; b += batch) {
@@ -1931,7 +1937,6 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     e.merge_sel = traced(QsaStage::select, index_lists_to_owner(q, s, m, index.lists, *rs.index_send, rs.nblk, rs.sel, rs.sel_n));
     (*rs.between)(&e.merge_sel);
   } else if (owner) {
-    if (rs.sel_lo % kM || rs.sel_lo < 0 || rs.sel_hi > m) throw std::invalid_argument("qsa_rows: the owner rows [sel_lo, sel_hi) of the call (sel_lo on a 4-row slice)");
     bool any = false;
     for (int b = rs.sel_lo; b < rs.sel_hi; b += kQsaRowsBatch) any |= select_rows(b, std::min(kQsaRowsBatch, rs.sel_hi - b));
     (*rs.between)(any ? &e.merge_sel : nullptr);
@@ -1941,10 +1946,6 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // (attn's kWhole): one launch over the call's rows after every select, no partials and no fold. With the decode's
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
-  if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
-    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head, or with the split by "
-                                "tokens one kv head and its 12 (this card: " + std::to_string(s.lgrp()) + " q heads per kv head, " +
-                                std::to_string(s.kv_ways()) + " KV ways), and its q codes' buffer");
   // the integer-XMX form (qsa_pf_xmx.cpp) at the prefill's tiling: a work-group per row ends the row itself or, with the
   // split, sends its states to the pair (per batch, at the batch's rows of the call)
   const bool xmx = rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1;
