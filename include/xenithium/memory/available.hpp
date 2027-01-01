@@ -54,8 +54,9 @@ struct ReadOptions {
   CardFigures figures = CardFigures::measured;
 };
 
-// The setup's cards and the host RAM. A card sysman cannot read (no driver stack, fewer cards visible than the setup
-// names) takes the card table's idle figure, marked so.
+// The setup's cards and the host RAM. The cards are the server's: indices into the Level Zero loader's device list
+// (ZE_AFFINITY_MASK applied), each read from sysman by its PCI address. A card sysman cannot read (no driver stack,
+// fewer cards visible than the setup names) takes the card table's idle figure, marked so.
 [[nodiscard]] Available read_available(const ReadOptions &opt);
 
 // The host's RAM now (/proc/meminfo).

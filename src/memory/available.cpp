@@ -1,8 +1,10 @@
 // Xenithium · the memory a load can have (memory/available.hpp): Level Zero sysman for each card's free VRAM, loaded
 // with dlopen (a host without the GPU stack plans with the card table), /proc/meminfo for the host.
+// Which sysman device is which card of the setup comes from the Level Zero loader's device list (enumerated, not opened).
 #include "xenithium/memory/available.hpp"
 
 #include <dlfcn.h>
+#include <level_zero/ze_api.h>
 #include <level_zero/zes_api.h>
 
 #include <algorithm>
@@ -22,6 +24,13 @@ struct SysmanCard {
   uint32_t pci_id = 0;
   double size_gib = 0, free_gib = 0;
 };
+
+// "0000:0a:00.0"
+std::string pci_text(uint32_t domain, uint32_t bus, uint32_t device, uint32_t function) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%04x:%02x:%02x.%x", domain, bus, device, function);
+  return b;
+}
 
 // The sysman entry points this reader calls, resolved from the loader library; empty when it cannot be opened.
 struct Sysman {
@@ -78,8 +87,8 @@ bool read_device_memory(const Sysman &s, zes_device_handle_t d, SysmanCard &card
   return any;
 }
 
-// Every Battlemage card sysman lists, in PCI address order: the order the Level Zero loader gives the server its
-// devices (card 0 = the lowest address; the server's "card N:" lines name each address).
+// Every Battlemage card sysman lists, in PCI address order. Sysman lists the whole machine: ZE_AFFINITY_MASK does not
+// filter it, so an index into this list is not the server's card index (loader_addresses).
 std::vector<SysmanCard> sysman_cards() {
   const Sysman &s = sysman();
   std::vector<SysmanCard> out;
@@ -109,10 +118,51 @@ std::vector<SysmanCard> sysman_cards() {
   return out;
 }
 
-std::string pci_text(const SysmanCard &c) {
-  char b[32];
-  std::snprintf(b, sizeof b, "%04x:%02x:%02x.%x", c.domain, c.bus, c.device, c.function);
-  return b;
+// The PCI addresses of this process's devices in the Level Zero loader's order: what the server's card indices
+// (serve::cards_for) point into, ZE_AFFINITY_MASK applied. Enumeration only: no context, no allocation. Empty when the
+// loader cannot say (no library, no device, no PCI properties); the cards are then taken by index from sysman's list.
+std::vector<std::string> loader_addresses() {
+  void *lib = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);  // never closed: the driver stays loaded
+  if (!lib) return {};
+  decltype(&zeInit) init = nullptr;
+  decltype(&zeDriverGet) driver_get = nullptr;
+  decltype(&zeDeviceGet) device_get = nullptr;
+  decltype(&zeDevicePciGetPropertiesExt) pci_properties = nullptr;
+  const auto take = [lib](auto &fn, const char *name) { fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name)); };
+  take(init, "zeInit");
+  take(driver_get, "zeDriverGet");
+  take(device_get, "zeDeviceGet");
+  take(pci_properties, "zeDevicePciGetPropertiesExt");
+  if (!init || !driver_get || !device_get || !pci_properties || init(ZE_INIT_FLAG_GPU_ONLY) != ZE_RESULT_SUCCESS) return {};
+  uint32_t nd = 0;
+  if (driver_get(&nd, nullptr) != ZE_RESULT_SUCCESS) return {};
+  std::vector<ze_driver_handle_t> drivers(nd);
+  if (driver_get(&nd, drivers.data()) != ZE_RESULT_SUCCESS) return {};
+  std::vector<std::string> out;
+  for (ze_driver_handle_t drv : drivers) {
+    uint32_t n = 0;
+    if (device_get(drv, &n, nullptr) != ZE_RESULT_SUCCESS) return {};
+    std::vector<ze_device_handle_t> devs(n);
+    if (device_get(drv, &n, devs.data()) != ZE_RESULT_SUCCESS) return {};
+    for (ze_device_handle_t d : devs) {
+      ze_pci_ext_properties_t pci{};
+      pci.stype = ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES;
+      if (pci_properties(d, &pci) != ZE_RESULT_SUCCESS) return {};
+      out.push_back(pci_text(pci.address.domain, pci.address.bus, pci.address.device, pci.address.function));
+    }
+  }
+  return out;
+}
+
+// The sysman reading of the setup's card `index`: the device at the address the loader gives that index, else (no loader
+// list) sysman's device at the index. nullptr: not readable.
+const SysmanCard *card_at(const std::vector<SysmanCard> &found, const std::vector<std::string> &addresses, int index) {
+  if (index < 0) return nullptr;
+  const auto i = static_cast<size_t>(index);
+  if (addresses.empty()) return i < found.size() ? &found[i] : nullptr;
+  if (i >= addresses.size()) return nullptr;
+  const auto it = std::ranges::find_if(found, [&](const SysmanCard &c) { return pci_text(c.domain, c.bus, c.device, c.function) == addresses[i]; });
+  return it == found.end() ? nullptr : &*it;
 }
 
 // The card indices a setup opens: the XEN_CARD spec expanded for its card count (util::card_plan, the same expansion
@@ -130,7 +180,7 @@ std::vector<int> setup_cards(const ReadOptions &opt) {
 // (util::card_view: the nominal GB difference), and an idle card of its kind has the emulated card's free memory.
 CardMemory measured_card(const SysmanCard &c, const util::CardSpec *emu) {
   const util::CardSpec *phys = util::card_by_pci(c.pci_id);
-  CardMemory m{.pci = pci_text(c), .kind = phys ? phys->key : "", .free_gib = c.free_gib, .idle_free_gib = phys ? phys->free_gib : c.size_gib,
+  CardMemory m{.pci = pci_text(c.domain, c.bus, c.device, c.function), .kind = phys ? phys->key : "", .free_gib = c.free_gib, .idle_free_gib = phys ? phys->free_gib : c.size_gib,
                .source = Source::measured};
   if (emu && emu != phys) {
     const int phys_gb = util::nominal_vram_gb(phys, static_cast<uint64_t>(c.size_gib * kGiB));
@@ -157,11 +207,12 @@ HostMemory read_host() {
 Available read_available(const ReadOptions &opt) {
   Available a{.host = read_host()};
   const std::vector<SysmanCard> found = opt.figures == CardFigures::measured ? sysman_cards() : std::vector<SysmanCard>{};
+  const std::vector<std::string> addresses = found.empty() ? std::vector<std::string>{} : loader_addresses();
   for (const int index : setup_cards(opt)) {
     // the card it is emulated as; nullptr: as it is
     const util::CardSpec *emu = util::card_by_key(util::emu_card_key(opt.emu_card, static_cast<size_t>(std::max(index, 0))));
-    if (index >= 0 && static_cast<size_t>(index) < found.size()) {
-      a.cards.push_back(measured_card(found[static_cast<size_t>(index)], emu));
+    if (const SysmanCard *c = card_at(found, addresses, index)) {
+      a.cards.push_back(measured_card(*c, emu));
     } else {  // the card table's idle figure: the card it is emulated as, else this machine's card in sysfs
       const util::CardSpec &table_card = emu ? *emu : util::sysfs_card();
       a.cards.push_back({.kind = table_card.key, .free_gib = table_card.free_gib, .idle_free_gib = table_card.free_gib, .source = Source::card_table});

@@ -82,6 +82,14 @@ target_sources(xenithium-test-stack-trace PRIVATE stack_trace_dwarf5.cpp)
 set_source_files_properties(test_stack_trace.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=4)
 set_source_files_properties(stack_trace_dwarf5.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=5)
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
+# read_available's card choice against a stand-in libze_loader.so.1 (found before the system's by LD_LIBRARY_PATH)
+add_library(xenithium-fake-ze-loader SHARED fake_ze_loader.cpp)
+xenithium_host(xenithium-fake-ze-loader)
+set_target_properties(xenithium-fake-ze-loader PROPERTIES OUTPUT_NAME ze_loader VERSION 1 SOVERSION 1
+                      LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/fake_ze)
+xenithium_test(available-cards LIBS xenithium_memory)  # the free-VRAM read takes the server's cards, not sysman's first by index
+add_dependencies(xenithium-test-available-cards xenithium-fake-ze-loader)
+set_tests_properties(available-cards PROPERTIES ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:${CMAKE_CURRENT_BINARY_DIR}/fake_ze")
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels (one thread and several), every PNG row filter, EXIF offsets, the inflate output cap
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
