@@ -2306,16 +2306,17 @@ void test_rows_members(xenithium::Fabric &f, const Model &m, k::QsaKv kv, bool x
   expect(shared.attn == alone.attn && shared.out == alone.out, who + "the o_proj input and out == each sequence's own call, bit for bit");
   expect(shared.k == alone.k && shared.v == alone.v && bytes(shared.ks, alone.ks) && bytes(shared.vs, alone.vs) && shared.kc == alone.kc && shared.ring == alone.ring,
          who + "the cache of every slot == after each sequence's own call");
-  auto refused = [&](std::vector<k::QsaMember> mem) {
+  auto refused = [&](std::vector<k::QsaMember> mem) {  // a call that is not refused ends before its memory is freed
     try {
       k::qsa_rows(*d.q, s, M, x, d.w, all, d.rope, wd, k::kSegRec, 0, d.sc, rs, nullptr, 0, out, std::nullopt, mem);
     } catch (const std::invalid_argument &) {
       return true;
     }
+    d.q->wait_and_throw();
     return false;
   };
   auto deep = members, gap = members;
-  deep.back().pos0 += 4;
+  std::ranges::max_element(deep, {}, [](const k::QsaMember &mb) { return mb.pos0 + mb.rows; })->pos0 += 4;  // the one that ends on the last position
   gap.back().row0 += 1;
   expect(refused(deep) && refused(gap), who + "a sequence that would need the selection, and a gap between the rows, are refused");
   free_card(f, d);
