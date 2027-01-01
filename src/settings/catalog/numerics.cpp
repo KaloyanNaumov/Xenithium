@@ -676,16 +676,6 @@ constexpr Setting kEntries[] = {
          "Gives (more): + prompt reading speed.\n"
          "Takes (more): - VRAM for the attention's partial results (`simd`) or the queries' codes (`xmx`) of that many rows (allocated before the KV pool).\n"
          "Output: identical at any value."},
-    {.key = "XEN_QSA_PF_SCORE_XL", .label = "Prompt indexer: tiled score and tile-pruned select", .group = Group::numerics, .kind = Kind::toggle,
-     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
-     .brief = "qwen38: a prompt batch of 8 rows or more over 8,192 index blocks or more (32K tokens) scores its blocks in 2-D tiles from the "
-         "256-GRF kernel library (64 query rows x 256 keys a work-group, the queries loaded once) and, from 12,288 blocks, selects each row's "
-         "512 blocks among only the 16-key tiles whose largest key reaches the K-th largest tile maximum. On only with the value `1`; off by "
-         "default. From b-line (nxtlvlyt, f7577af5). bf16 indexer keys only (`XEN_QSA_INDEX_KEYS=int8` runs as without).\n"
-         "\n"
-         "Gives: + long-context prompt speed in the indexer (b-line's measure on its tree, not ours).\n"
-         "Output: meant to be identical (the same keys from the same DPAS steps, an exact select); a card window compares it before it is "
-         "turned on."},
 };
 
 }  // namespace
