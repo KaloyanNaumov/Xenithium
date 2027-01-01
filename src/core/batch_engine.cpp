@@ -2128,6 +2128,15 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
   }
 }
 
+void BatchEngine::pc_give_up(int slot, size_t k) {
+  SlotCache &c = pc_[static_cast<size_t>(slot)];
+  const bool last = c.snaps.size() == 1 && !busy(slot);
+  m_.snap_free(c.snaps[k].id);
+  c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
+  --pc_count_;
+  if (last && c.live < 0) pc_evict(slot);
+}
+
 void BatchEngine::pc_evict(int slot) {
   pc_free_snaps(slot);
   SlotCache &c = pc_[static_cast<size_t>(slot)];
@@ -2238,12 +2247,7 @@ bool BatchEngine::pc_free_balanced(int current) {
     if (n > most || (n == most && c.tick < pc_[static_cast<size_t>(victim)].tick)) most = n, victim = s;
   }
   if (victim < 0) return false;
-  SlotCache &c = pc_[static_cast<size_t>(victim)];
-  const size_t k = pc_victim(c);
-  m_.snap_free(c.snaps[k].id);
-  c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
-  --pc_count_;
-  if (c.snaps.empty() && c.live < 0 && !busy(victim)) pc_evict(victim);
+  pc_give_up(victim, pc_victim(pc_[static_cast<size_t>(victim)]));
   return true;
 }
 
@@ -2265,11 +2269,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
       }
     }
     if (vs >= 0) {
-      SlotCache &c = pc_[static_cast<size_t>(vs)];
-      m_.snap_free(c.snaps[vk].id);
-      c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(vk));
-      --pc_count_;
-      if (c.snaps.empty() && c.live < 0 && !busy(vs)) pc_evict(vs);
+      pc_give_up(vs, vk);
       return true;
     }
   }
@@ -2293,12 +2293,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     if (better) victim = s;
   }
   if (victim < 0) return false;
-  SlotCache &c = pc_[static_cast<size_t>(victim)];
-  const size_t k = pick(victim);
-  m_.snap_free(c.snaps[k].id);
-  c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
-  --pc_count_;
-  if (c.snaps.empty() && c.live < 0 && !busy(victim)) pc_evict(victim);
+  pc_give_up(victim, pick(victim));
   return true;
 }
 
@@ -2392,27 +2387,32 @@ int BatchEngine::tier_for(int64_t n, int64_t rem) const {
   return tiers_ - 1;
 }
 
+// Whether a prompt of TN tokens may continue a state at R (the tokens before R being the same): the calls from R keep a
+// cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and the cold run's last call does
+// not start at R.
+bool BatchEngine::pc_continues(int64_t R, int64_t TN) const {
+  const int64_t chunk = std::max(1, m_.prefill_chunk());
+  const bool own_last = m_.prefill_min_rows() <= 0;  // a cold prefill's short last call may start at R
+  return R >= cfg_.prefix_min_tokens && R < TN && (TN - R >= pc_tail_rows() || (own_last && R == (TN - 1) / chunk * chunk));
+}
+
 // The longest usable cached prefix of T: a parked slot's live state or any slot's snapshot (src -1: none).
 BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier) const {
   PcCand best;
   const bool strict = m_.prefix_strict();
   const int64_t TN = static_cast<int64_t>(T.size());
-  const int64_t al = pc_tail_rows(), chunk = std::max(1, m_.prefill_chunk());
-  const bool own_last = m_.prefill_min_rows() <= 0;  // a cold prefill's short last call may start at R
   for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
     const SlotCache &c = pc_[static_cast<size_t>(s)];
     const Req *b = busy(s);
     if (tiers_ > 1 && c.tier != tier) continue;  // another YaRN tier's rows
     if (b ? c.snaps.empty() : (c.hist.empty() || (c.live < 0 && c.snaps.empty()))) continue;
     const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out) : lcp2(T, c.hist.data(), c.hist.size(), {});
-    // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
-    // the cold run's last call does not start at R
-    auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
-    auto usable = [&](int64_t R) { return continues(R) && (TN - R >= al || (own_last && R == (TN - 1) / chunk * chunk)); };
+    auto shares = [&](int64_t R) { return strict ? R < L : R <= L; };
+    auto usable = [&](int64_t R) { return shares(R) && pc_continues(R, TN); };
     // prefix_live gives up a cold prefill's numerics for the live state already (its rows past the prompt came from
     // decode steps), so it continues a prompt however few rows follow it; refusing a short follow-up turn re-reads
     // it from an older snapshot, or from position 0 once a full store has given the slot's snapshots up
-    auto live_usable = [&](int64_t R) { return cfg_.prefix_live ? continues(R) : usable(R); };
+    auto live_usable = [&](int64_t R) { return cfg_.prefix_live ? shares(R) && R >= cfg_.prefix_min_tokens && R < TN : usable(R); };
     // ties: a parked slot's live state (nothing to copy), then its snapshot, then a running slot's snapshot
     auto better = [&](int64_t R, int rank) { return best.src < 0 || R > best.R || (R == best.R && rank > best.rank); };
     if (!b && c.live >= 0 && live_usable(c.live) && better(c.live, 2)) best = {s, c.live, -1, 2};

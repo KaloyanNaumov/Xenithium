@@ -827,6 +827,7 @@ class BatchEngine final : public Engine {
   void pc_evict(int slot);          // a free slot's cache and pages dropped
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
   void pc_free_snaps(int slot);     // every snapshot of the slot
+  void pc_give_up(int slot, size_t k);  // the slot's snapshot k, for another one's room; the pages too when it was the last state
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int64_t pc_tail_rows() const;        // the prompt rows a continuation needs after it (prefill_min_rows, else snap_align)
@@ -840,6 +841,7 @@ class BatchEngine final : public Engine {
     int snap = -1;  // index in the source's snapshots; -1 = its live state
     int rank = -1;  // 2 a parked slot's live state, 1 its snapshot, 0 a running slot's snapshot
   };
+  bool pc_continues(int64_t R, int64_t TN) const;  // a prompt of TN tokens may continue a state at R
   PcCand pc_find(const std::vector<int32_t> &T, int tier) const;
   Req *pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
