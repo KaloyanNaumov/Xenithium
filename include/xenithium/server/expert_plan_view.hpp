@@ -18,7 +18,7 @@
 //   xenithium:expert_reads_total{phase}        counter reads counted since the start (decode: one per expert per step; prefill: one per routed pick)
 //   xenithium:expert_load_weight{phase}        gauge  what the planning load multiplies each phase by (decode_token_weight, prefill_token_weight)
 //   xenithium:expert_planner_paused            gauge  1 while no round runs and the ranking file is not rewritten
-//   xenithium:expert_rounds_deferred_prefill_total counter rounds put off because a prompt call was in flight
+//   xenithium:expert_rounds_deferred_prefill_total counter rounds put off because a prompt part was in flight
 //   xenithium:expert_state_saves_total         counter the ranking file's writes
 //   xenithium:expert_state_age_seconds         gauge  since the last write (absent before the first)
 // The series appear whenever the load is measured (also with the exchange off or every expert in VRAM). The movement
@@ -96,7 +96,7 @@ inline void append_expert_plan_metrics(std::string &s, const core::Stats &st, co
   line("xenithium:expert_load_weight", base + "phase=\"decode\"}", num(p->decode_weight));
   line("xenithium:expert_load_weight", base + "phase=\"prefill\"}", num(p->prefill_weight));
   one("xenithium:expert_planner_paused", "gauge", "1 while the planner is paused: the load is measured, no round runs, the ranking file is kept.", p->paused ? 1 : 0);
-  one("xenithium:expert_rounds_deferred_prefill_total", "counter", "Planner rounds put off because a prompt call was in flight.", static_cast<double>(p->deferred_prefill));
+  one("xenithium:expert_rounds_deferred_prefill_total", "counter", "Planner rounds put off because a prompt part was in flight.", static_cast<double>(p->deferred_prefill));
   if (!p->state_path.empty()) {
     one("xenithium:expert_state_saves_total", "counter", "Writes of the ranking file (the load, for the next start).", static_cast<double>(p->state_saves));
     if (p->state_age_s >= 0) one("xenithium:expert_state_age_seconds", "gauge", "Seconds since the ranking file was last written.", p->state_age_s);

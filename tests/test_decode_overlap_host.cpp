@@ -8,6 +8,8 @@
 //     through Fabric::wait_compute (a compute(c).wait() there is the decode queue's inside a decode scope and would leave a
 //     prefill part running through a KV resize, a lend, an expert swap or a graph eviction): the function bodies are read
 //     from the source tree;
+//   that no stage of the expert exchange or of the expert cache runs beside a prompt part in flight (it would change a blob
+//     the part reads), while a prompt call that is only between its parts holds none off;
 //   that the decode path takes the second QSA scratch: the step's qsa_decode and the drafter's passes name qsc_decode(),
 //     the prompt's qsa_rows keep qsc (the one scratch a part and a step both took).
 // What two queues do on a card (that the kernels overlap, that the step's graph replays on the other queue) is the card's.
@@ -49,6 +51,12 @@ std::string body_of(const std::string &src, const std::string &head) {
   if (at == std::string::npos) return {};
   const size_t end = src.find("\n}\n", at);
   return src.substr(at, end == std::string::npos ? std::string::npos : end - at);
+}
+
+int count_of(const std::string &s, const std::string &part) {
+  int n = 0;
+  for (size_t at = s.find(part); at != std::string::npos; at = s.find(part, at + part.size())) ++n;
+  return n;
 }
 
 void test_queue_rule() {
@@ -109,6 +117,20 @@ void test_sources() {
   expect(drafter.find("qsa_pair_region(K.qsc_decode(),") != std::string::npos && drafter.find("qsa_pair_region(K.qsc,") == std::string::npos,
          "the drafter's decode pass takes the decode scratch");
   expect(prefill.find("pos0, K.qsc,") != std::string::npos && prefill.find("K.qsc_decode()") == std::string::npos, "the prompt's qsa_rows keep the prompt scratch");
+  // every stage that moves an expert waits for the part in flight, not for the whole prompt call
+  const std::string cache = read_file("src/arch/qwen38/expert_cache.cpp");
+  const std::string header = read_file("include/xenithium/arch/qwen38/model.hpp");
+  expect(header.find("bool exchange_boundary() { return !pf_part_pending_ && copy_queues_idle(); }") != std::string::npos,
+         "a boundary for the exchange: no prompt part in flight, the copies done");
+  const std::string tick = body_of(model, "void Model::exchange_tick() {");
+  expect(!tick.empty() && count_of(tick, "if (!exchange_boundary())") == 2 && count_of(tick, "if (pf_part_pending_ || ") == 1,
+         "the exchange's three stages are put off while a prompt part is in flight");
+  expect(!tick.empty() && tick.find("pf_run_slot()") == std::string::npos, "a prompt call between its parts puts no exchange round off");
+  for (const char *head : {"void Model::cache_round_begin() {", "void Model::cache_round_finish() {"}) {
+    const std::string b = body_of(cache, head);
+    expect(count_of(b, "if (!exchange_boundary())") == 1 && b.find("pf_run_slot()") == std::string::npos,
+           std::string(head) + " waits for the part in flight, not for the call");
+  }
   // verify_batch refuses a step beside a pending part that is not in the decode stream, or that holds the part's slot
   const std::string vb = body_of(model, "void Model::verify_batch(const std::vector<SeqRows> &segs) {");
   expect(vb.find("pf_part_pending_") != std::string::npos && vb.find("current_stream() != rt::Stream::decode") != std::string::npos &&

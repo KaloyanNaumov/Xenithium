@@ -132,8 +132,8 @@ bool Model::prefill_advance(int layers) {
 //      K.pw / K.mw / K.own.*, the head's buffers. The one scratch both used is K.qsc (qsa_rows takes it); the step now takes
 //      K.qsc_dec (Card::qsc_decode()). The EP2 prompt path runs moe_decode on K.msc and K.mw: pf_overlap_ok keeps it out.
 //   3. Tables: both only read K.tab / K.cold / K.rope. What rewrites them (lend_upload, the expert exchange, a KV resize)
-//      runs behind quiesce_for_kv / exchange_quiesce, which wait both queues, and the exchange does not run while a
-//      call is pending (exchange_tick's pf_run_slot() >= 0). kv_upload of the step's new pages rewrites a range of the
+//      runs behind quiesce_for_kv / exchange_quiesce, which wait both queues, and no stage of the exchange or of the
+//      expert cache runs while a part is in flight (Model::exchange_boundary). kv_upload of the step's new pages rewrites a range of the
 //      shared page table with the host's values, the same ones the call's slot already has there.
 //   4. Cross-card waits: every card submits the same stream sequence in the same order; the two streams' mailboxes and flag
 //      lines are disjoint (above), so a wait on one stream is released only by the same stream's kernel on the peer. A stream
