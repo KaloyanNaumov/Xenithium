@@ -771,6 +771,7 @@ class KvSpillIndex {
     uint64_t bytes = 0;         // what it costs on disk
     uint64_t tick = 0;          // last use: the index's own bound drops the least recently used first
     int chain = 0;              // requests that had continued this sequence when it was written (kv store policy; memory only, not persisted)
+    int64_t turn = -1;          // where its last request's own prompt ends (BatchEngine::SlotCache::turn; memory only, -1: not known)
     // The index's own name for the record, set by add() (and at load): unique while the index lives. A position in the
     // index is not a name: add() appends and its trim (the record bound) erases from the middle, so every record behind
     // the trimmed one moves down by one. Code that picks a record and uses it after something may have been added

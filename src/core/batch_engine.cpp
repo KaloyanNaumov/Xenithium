@@ -178,6 +178,9 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
     if (!cfg_.kv_spill_dir.empty())
       std::fprintf(stderr, "engine: KV offloading to the file-system tier on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
                    cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records, static_cast<long long>(cfg_.kv_spill_min_tokens));
+    if (cfg_.store_policy == "fast")  // nothing is ever written, so nothing can come back (unless the directory holds records of an earlier run)
+      std::fprintf(stderr, "engine: warning: KV offloading is on and the store policy is fast: no conversation is ever copied into the tier. "
+                           "--kv-store-policy ahead copies each from its second request on (kv.set store_policy while serving)\n");
     const std::string idx_path = spill_idx_path();  // "": the CPU tier alone keeps nothing across a restart
     if (!idx_path.empty()) idx_flush_.start(idx_path);  // index.bin is written on its own thread, never on the scheduler's
     const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
@@ -597,6 +600,13 @@ CtlResult BatchEngine::ctl_apply(const std::string &verb, const CtlArgs &args) {
   } catch (const std::exception &e) {
     r = CtlResult::refuse(std::string(verb) + " failed: " + e.what());
   }
+  if (r.ok) {  // a value that was taken and does nothing now: said in the answer, not only in the schema
+    std::string idle;
+    const std::string part = verb.substr(0, verb.find('.') + 1);
+    for (const auto &kv : args)
+      if (const std::string why = ctl_no_effect(part + kv.first); !why.empty()) idle += (idle.empty() ? "" : "; ") + kv.first + ": " + why;
+    if (!idle.empty()) r.extra.emplace_back("no_effect", CtlValue::text(idle));
+  }
   if (r.ok) {
     for (const auto &c : r.changes)
       std::fprintf(stderr, "engine: runtime control %s: %s %s -> %s\n", verb.c_str(), c.name.c_str(),
@@ -786,11 +796,27 @@ CtlResult BatchEngine::ctl_debug(const CtlArgs &args) {
   return r;
 }
 
+// The reading of prompts beside decoding requests, as the loop decides it: with a gap every call is a whole chunk in parts of the gap; a
+// model with long parts of its own does the same with prefill_part_ms; the token budget comes before the stall budget. (A prompt that asks
+// for its own logprobs is read in budgeted calls in every mode.)
+std::string BatchEngine::ctl_no_effect(const std::string &name) const {
+  const bool gap = cfg_.max_decode_gap_ms > 0;
+  const bool stall = name == "sched.prefill_stall_ms", tokens = name == "sched.max_num_scheduled_tokens" || name == "sched.max_num_batched_tokens";
+  if (gap && (stall || tokens || name == "sched.prefill_part_ms")) return "max_decode_gap_ms is above 0 and replaces it";
+  if ((stall || tokens) && m_.prefill_long_parts() && cfg_.prefill_part_ms > 0) return "prefill_part_ms is above 0 and this model reads whole chunks in parts of it";
+  if (stall && cfg_.max_num_batched_tokens > 0) return "max_num_scheduled_tokens is above 0 and replaces it";
+  if (name.rfind("kv.lend_", 0) == 0 && !m_.kv_lending()) return "KV lending is off in this engine";
+  return {};
+}
+
 // The settings' values now, for the schema and the state readout: this engine's, then the model's (the expert planner's, the KV grow floor).
 std::vector<CtlParam> BatchEngine::ctl_build() const {
   const int nslots = std::min(m_.slots(), m_.max_rows());
   std::vector<CtlParam> out;
-  auto add = [&](CtlParam p) { out.push_back(std::move(p)); };
+  auto add = [&](CtlParam p) {
+    if (p.live) p.no_effect = ctl_no_effect(p.name);
+    out.push_back(std::move(p));
+  };
   const char *sv = "sched.set";
   add(ctl_param("sched.max_num_active_seqs", "int", sv, "Requests running at once, at most (new ones wait; running ones finish).", ci(max_active_ > 0 ? max_active_ : nslots), "seqs", 1, nslots));
   {
@@ -802,7 +828,7 @@ std::vector<CtlParam> BatchEngine::ctl_build() const {
   }
   add(ctl_param("sched.long_prefill_token_threshold", "int", sv, "A prompt longer than this takes at most this many rows per call beside decoding. 0 = off.", ci(cfg_.long_prefill_token_threshold),
                 "tokens", 0, std::max<int64_t>(m_.capacity(), 1)));
-  add(ctl_param("sched.max_num_partial_prefills", "int", sv, "Prompts in flight at once, taking the prefill calls in turn (1: the shortest runs to its end).", ci(cfg_.max_num_partial_prefills), "prompts", 1, 64));
+  add(ctl_param("sched.max_num_partial_prefills", "int", sv, "Prompts in flight at once, taking the prefill calls in turn (1: the first in the order, small prompts as they came and then the shortest, runs to its end; a long one kept waiting by small ones gets a call every 2 s).", ci(cfg_.max_num_partial_prefills), "prompts", 1, 64));
   add(ctl_param("sched.prefill_stall_ms", "float", sv, "While any request decodes a prefill call is sized to take about this long. 0 = off.", cr(cfg_.prefill_stall_ms), "ms", 0, 60000));
   add(ctl_param("sched.prefill_part_ms", "float", sv, "A short prompt whose call is predicted longer than this runs in parts of whole layers with a decode step between. 0 = off.", cr(cfg_.prefill_part_ms), "ms", 0, 60000));
   add(ctl_param("sched.max_decode_gap_ms", "float", sv,
@@ -3061,6 +3087,8 @@ void BatchEngine::pc_evict(int slot) {
   c.ahead_rec = 0;
   c.ahead_pos = 0;
   c.head = -1;
+  c.turn = -1;
+  c.served = false;
   if (kv_shared_) m_.kv_release(slot);
 }
 
@@ -3174,6 +3202,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.kv_key = kv_key;
   e.kv_tokens = kv_key != 0 ? pos : 0;
   e.chain = c.chain;
+  e.turn = c.turn;
   const uint64_t rec = spill_idx_.add(std::move(e));
   if (ahead) {  // this sequence's copy is the newest one: the one it made before is a shorter state of the same sequence
     if (const int old = spill_idx_.find(c.ahead_rec); old >= 0 && c.ahead_rec != rec) {
@@ -3311,6 +3340,8 @@ void BatchEngine::pc_park(Req &r, Finish f) {
   c.hist.clear();
   c.pend = static_cast<int64_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prefilled);
   c.head = pc_head(r);
+  c.turn = r.params.prefix_mark > 0 ? std::min<int64_t>(r.params.prefix_mark, c.pend) : c.pend;
+  c.served = r.prefilled == r.prompt.size();
   if (r.prefilled == r.prompt.size()) {  // the prompt, then every emitted token (the last one not fed yet)
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
     c.hist.insert(c.hist.end(), r.out.begin(), r.out.end());
@@ -3335,8 +3366,14 @@ void BatchEngine::pc_park(Req &r, Finish f) {
 // whose removal leaves the smallest gap relative to its distance from the newest (so snapshots thin out geometrically
 // away from where the sequence is: an edit near its end recomputes little, one near its start up to about its distance).
 size_t BatchEngine::pc_victim(const SlotCache &c) const {
+  const size_t k = pc_spare(c);
+  return k < c.snaps.size() ? k : 0;  // every one kept: the oldest
+}
+
+// The same, or c.snaps.size() when every one is kept.
+size_t BatchEngine::pc_spare(const SlotCache &c) const {
   const size_t n = c.snaps.size();
-  if (n <= 1) return 0;
+  if (n <= 1) return n;
   std::vector<bool> keep(n, false);
   keep[n - 1] = true;
   for (size_t i = n, marks = 0; i-- > 0 && marks < 2;)
@@ -3350,7 +3387,7 @@ size_t BatchEngine::pc_victim(const SlotCache &c) const {
     const double v = (hi - lo) / (tip - lo + 1.0);
     if (v < cost) cost = v, best = i;
   }
-  return best < n ? best : 0;  // every one kept: the oldest
+  return best;
 }
 
 // A running slot: all of them. A parked one: those its last prompt's rows are behind (a drafter: a state at p continues
@@ -3362,6 +3399,23 @@ size_t BatchEngine::pc_next_snaps(int slot) const {
   const bool strict = m_.prefix_strict();
   while (n > 0 && (strict ? c.snaps[n - 1].pos >= c.pend : c.snaps[n - 1].pos > c.pend)) --n;
   return n;
+}
+
+// The next request of a conversation repeats the last prompt up to its reply header, so a parked sequence whose turn T holds whole is the
+// one T goes on from; the longest such turn, when several do. Where T's state comes from says nothing about it: the newest snapshot can
+// lie any distance before the last prompt's end (short turns leave none), and a tie takes any slot with the same head. A prompt that was
+// cancelled while it was read keeps the count for the request that repeats it, and adds nothing to it.
+int BatchEngine::pc_follows(const std::vector<int32_t> &T) const {
+  int64_t turn = 0;
+  int chain = 1;
+  for (size_t s = 0; s < pc_.size(); ++s) {
+    const SlotCache &c = pc_[s];
+    if (c.turn <= turn || c.turn > static_cast<int64_t>(std::min(T.size(), c.hist.size())) || busy(static_cast<int>(s))) continue;
+    if (!std::equal(c.hist.begin(), c.hist.begin() + static_cast<std::ptrdiff_t>(c.turn), T.begin())) continue;
+    turn = c.turn;
+    chain = std::max(1, c.chain + (c.served ? 1 : 0));
+  }
+  return chain;
 }
 
 // The prompt shares no more than the parked sequence's head (the system turns), and the sequence has a later state its own
@@ -3436,7 +3490,26 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
       return true;
     }
   }
-  if (!mark) return false;
+  if (!mark) {
+    // every one held is a mark: a plain snapshot takes the place of one that thinning would drop next (pc_spare: none of a slot's newest two
+    // marks, nor its newest), of the least recently used slot. Else a store full of old turns refuses every chunk's snapshot, and a prompt
+    // that is cancelled while it is read starts over from its last turn. The next chunk's snapshot then takes this one's place (above), so a
+    // full store keeps how far the prompt is, not every chunk of it. (b-line 43e7b70c)
+    int vs = -1;
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      const SlotCache &c = pc_[static_cast<size_t>(s)];
+      const size_t k = pc_spare(c);
+      if (k >= c.snaps.size() || pc_reserved(s, k, current)) continue;
+      if (vs < 0 || (s != current && (vs == current || c.tick < pc_[static_cast<size_t>(vs)].tick))) vs = s;
+    }
+    if (vs < 0) return false;
+    SlotCache &c = pc_[static_cast<size_t>(vs)];
+    const size_t k = pc_spare(c);
+    m_.snap_free(c.snaps[k].id);
+    c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
+    --pc_count_;
+    return true;
+  }
   // the snapshot slot s gives up (pc_victim; with prefix_slot_reserve the oldest unreserved one when that is reserved);
   // n = none it may give
   auto pick = [&](int s) {
@@ -3734,19 +3807,14 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     best = PcCand{};
     dst = pick_free(-1);
   }
-  // kv store policy: a request that continues the sequence the source's last request left (its live state, or its last prompt's snapshot)
-  // is that sequence's next request; one that only shares a prefix other sequences have (a system prompt) starts a sequence of its own.
-  // Read before the evictions below clear the source's entry.
-  int src_chain = 0;
-  bool same_seq = false;
-  if (best.src >= 0) {
-    const SlotCache &sc = pc_[static_cast<size_t>(best.src)];
-    src_chain = sc.chain;
-    same_seq = !busy(best.src) && sc.pend > 0 && (best.snap < 0 || best.R + std::max(1, m_.snap_align()) >= sc.pend);
-  } else if (best.src == -2) {
-    if (const model::KvSpillIndex::Entry *re = spill_idx_.get(spill_idx_.find(best.rec))) src_chain = std::max(1, re->chain);
-    same_seq = true;
-  }
+  // kv store policy: how many requests of its conversation this one makes (pc_follows, or the record it reloads); one that only shares a
+  // prefix other sequences have (a system prompt) starts at 1. Read before the evictions below clear the parked entries.
+  const int parked_chain = spill_on_ && use_cache ? pc_follows(T) : 1;
+  int rec_chain = 1;
+  if (best.src == -2)
+    if (const model::KvSpillIndex::Entry *re = spill_idx_.get(spill_idx_.find(best.rec));
+        re && (re->turn < 0 || lcp2(T, re->hist.data(), re->hist.size(), {}) >= re->turn))
+      rec_chain = std::max(1, re->chain) + 1;
   // 3. pages: positions [0, need) on dst, evicting other parked sequences while the pool is short (the source's too, when
   //    it is not dst); first check that it can work at all, so nothing is evicted for a request that waits anyway. A fork
   //    keeps its source's pages: when that is what the pool lacks, the request runs in place on a parked source or from
@@ -3809,6 +3877,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   dc.live = -1;
   dc.pend = -1;
   dc.head = -1;
+  dc.turn = -1;
+  dc.served = false;
   dc.tick = ++pc_tick_;
   lend_pressure(dst, need, dst, keep_src);
   // (prefix_fork_unshared: a sharing fork maps [0, R) onto the source's pages first, then reserves the rest)
@@ -3844,7 +3914,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     if (!pc_tier2_in(best, dst, T, tier, start)) best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
   place_ext_ = best.src == -2;
-  dc.chain = best.src != -1 && same_seq ? src_chain + 1 : 1;  // (a reload that failed left no source: a sequence of its own)
+  dc.chain = std::max(parked_chain, best.src == -2 ? rec_chain : 1);  // (a reload that failed left no record to count from)
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.prefix_queries += static_cast<uint64_t>(TN);
@@ -3965,6 +4035,7 @@ void BatchEngine::loop() {
           if (active_[i]->id == id) {
             inputs_drop(id);
             if (pf_group_leave(id)) {
+              active_[i]->aborted = true;  // the call moved its slot on by rows the request does not count: no live state to continue
             } else if (pf_pend_.active && pf_pend_.id == id) {  // its split prefill call ends here
               m_.prefill_abort();
               pf_pend_.active = false;
@@ -4219,13 +4290,20 @@ void BatchEngine::loop() {
     // submit's ms the call's time already holds.
     clock::time_point ovl_t0{};
     double ovl_submit_ms = 0;
-    // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
-    //    admitted); sized to the stall budget while other requests decode
+    // 3. one prefill call: the small prompts as they were admitted, then the one with the fewest tokens left
+    //    (pfplan::shorter), a long prompt that waited too long in between (pfplan::pick); sized to the stall budget while other requests decode
     {
       const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
       size_t best = active_.size();
       bool decoding = false;
       int dec_rows = 0;  // the rows the loop's decode step carries: a token and its drafts per decoding request
+      const auto waiter = [now = clock::now()](const Req &r) {
+        return pfplan::Waiter{r.prompt.size(), r.prompt.size() - r.prefilled,
+                              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(r.t_admit.time_since_epoch()).count()), r.pf_served,
+                              std::chrono::duration<double, std::milli>(now - std::max(r.t_admit, r.pf_t)).count()};
+      };
+      std::vector<pfplan::Waiter> ws;  // the prompts not read yet, and where they are in active_
+      std::vector<size_t> at;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         if (r.prefilled == r.prompt.size()) {
@@ -4233,27 +4311,13 @@ void BatchEngine::loop() {
           if (r.next >= 0) dec_rows += 1 + static_cast<int>(r.drafts.size());
           continue;
         }
-        if (best == active_.size()) best = i;
-        else {
-          const Req &b = *active_[best];
-          const size_t lr = r.prompt.size() - r.prefilled, lb = b.prompt.size() - b.prefilled;
-          if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
-        }
+        ws.push_back(waiter(r));
+        at.push_back(i);
       }
-      // --max-num-partial-prefills above 1: the prompts in flight take the calls in turn (core/prefill_plan.hpp)
+      // the order of the calls, and with --max-num-partial-prefills above 1 the prompts in flight that take them in turn (core/prefill_plan.hpp)
       const pfplan::Policy pfp{cfg_.max_num_batched_tokens, cfg_.max_num_partial_prefills, cfg_.long_prefill_token_threshold,
                                std::max(1, m_.prefill_chunk()), kPfQuantum};
-      if (best < active_.size() && pfp.max_partial > 1) {
-        std::vector<pfplan::Waiter> ws;
-        std::vector<size_t> at;
-        for (size_t i = 0; i < active_.size(); ++i) {
-          const Req &r = *active_[i];
-          if (r.prefilled == r.prompt.size()) continue;
-          ws.push_back({r.prompt.size(), r.prompt.size() - r.prefilled, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(r.t_admit.time_since_epoch()).count()), r.pf_served});
-          at.push_back(i);
-        }
-        best = at[static_cast<size_t>(pfplan::pick(pfp, ws))];
-      }
+      if (!ws.empty()) best = at[static_cast<size_t>(pfplan::pick(pfp, ws, pf_long_last_))];
       if (!decoding) recent_steps_ = 0;  // the part length follows the steps of the current decoding streams only
       // The call's tail: the prompt's position advances; the last prompt row gives the first token.
       // ms: the model's call alone (the parts' sum of a split call). The first token's sampling and the first drafts
@@ -4540,9 +4604,7 @@ void BatchEngine::loop() {
             for (size_t k = 0; k < active_.size(); ++k)
               if (k != i && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
             std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
-              const Req &x = *active_[a], &y = *active_[b];
-              const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
-              return lx != ly ? lx < ly : x.t_admit != y.t_admit ? x.t_admit < y.t_admit : a < b;
+              return pfplan::shorter(waiter(*active_[a]), a, waiter(*active_[b]), b);  // the order the calls of one take
             });
             const int pad = std::max(1, m_.prefill_merge_pad()), cap = m_.prefill_merge_rows();
             int total = n;
@@ -4571,7 +4633,12 @@ void BatchEngine::loop() {
         const size_t end = r.prefilled + static_cast<size_t>(n);
         const int32_t next = end < r.prompt.size() ? r.prompt[end] : -1;
         r.pf_served = ++pf_seq_;
-        for (const auto &g : grp) active_[g.first]->pf_served = pf_seq_;
+        r.pf_t = t0;
+        for (const auto &g : grp) {
+          active_[g.first]->pf_served = pf_seq_;
+          active_[g.first]->pf_t = t0;
+        }
+        pf_long_last_ = r.prompt.size() - r.prefilled > pfplan::kSmallRows;  // the call's first request says whose turn it was
         // with prompts taking turns the next call is likely another prompt's: no read-ahead hint for this one's
         const bool turns = pfp.max_partial > 1 && std::count_if(active_.begin(), active_.end(), [](const auto &a) { return a->prefilled < a->prompt.size(); }) > 1;
         // the next call's tokens (at most a chunk), so the model can read ahead what they need while this call runs

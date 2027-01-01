@@ -112,6 +112,7 @@ struct CtlParam {
   bool nullable = false;
   bool live = true;
   std::string restart_reason, unavailable;
+  std::string no_effect;  // settable, but another setting or the model overrules it now: which one (empty: it acts)
   CtlValue value;  // now
   CtlValue start;  // at start (null: not kept)
 

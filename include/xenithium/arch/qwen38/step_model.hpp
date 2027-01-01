@@ -229,6 +229,7 @@ class StepModelAdapter final : public core::StepModel {
   bool snap_prepin_done() const override { return m_.snap_prepin_done(); }
   bool kv_blocks_lend(int slot) const override { return m_.kv_blocks_lend(slot); }
   bool kv_reserve_lends(int slot, int64_t tokens) const override { return m_.kv_reserve_lends(slot, tokens); }
+  bool kv_lending() const override { return m_.lend_stats().on; }
   int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }
   // The prefix cache (ModelOptions::snap_gib; Model's snapshots, live resume, forks).
   int snap_capacity() const override { return m_.snap_capacity(); }

@@ -6,8 +6,9 @@
 //   1. take new submits and cancels (a cancel frees its slot at once);
 //   2. drop requests past the queue deadline, admit waiting requests into free slots (the
 //      admission policy: fifo or sjf, core/admission.hpp);
-//   3. one prefill call for the admitted request with the fewest prompt tokens left (shortest
-//      remaining first, so prompts finish one after another instead of all at the end).
+//   3. one prefill call: the admitted requests with at most 512 prompt tokens left in the order they came, then the
+//      one with the fewest left (so prompts finish one after another instead of all at the end; pfplan::shorter). A
+//      longer one that had no call for pfplan::kLongWaitMs takes the next from the short ones, never twice in a row.
 //      While other requests decode, the call is sized to the stall budget (prefill_stall_ms): the
 //      decoding streams wait at most about that long per loop. With max_num_batched_tokens the call is instead
 //      the loop's token budget less the decode rows, and with max_num_partial_prefills above 1 the prompts in flight
@@ -544,6 +545,7 @@ class StepModel {
   // experts out of VRAM); kv_reserve_lends(slot, tokens): that reservation would give lent experts back.
   virtual bool kv_blocks_lend(int slot) const { (void)slot; return false; }
   virtual bool kv_reserve_lends(int slot, int64_t tokens) const { (void)slot, (void)tokens; return false; }
+  virtual bool kv_lending() const { return false; }  // lending is on: the two above can answer true
   // snapshots only at multiples of this, and prefill calls that start and end at its multiples with at least this many
   // rows compute every row as a cold prefill does (qwen35: 64): the engine sizes a
   // continued prompt's calls so (pf_call_rows, pc_cut)
@@ -608,8 +610,8 @@ struct BatchConfig {
   // takes max_num_batched_tokens less the rows of the loop's decode step (a token and its drafts per stream), whole
   // quanta, and replaces the stall budget's time sizing. 0 = off: prefill_stall_ms sizes the call.
   int max_num_batched_tokens = 0;
-  // The prompts in flight at once: this many (the ones with the fewest tokens left) take the calls in turn, the one
-  // served longest ago first. 1 = the prompt with the fewest tokens left runs to its end.
+  // The prompts in flight at once: this many (small ones as they came, then those with the fewest tokens left) take the
+  // calls in turn, the one served longest ago first. 1 = the first of them runs to its end.
   int max_num_partial_prefills = 1;
   // A prompt longer than this takes at most this many rows per call beside decoding. 0 = off.
   int long_prefill_token_threshold = 0;
@@ -870,6 +872,7 @@ class BatchEngine final : public Engine {
     std::vector<int> tree;  // their parent rows when they are a tree (StepModel::draft_parents)
     clock::time_point t_submit, t_admit;
     uint64_t pf_served = 0;            // the loop stamp of this request's last prefill call (pf_seq_); prompts in flight rotate on it
+    clock::time_point pf_t{};          // when that call started: a long prompt waiting too long since then (or since t_admit) gets one (pfplan::pick)
     RequestFacts fx;                   // what it alone saw (core/request_facts.hpp): plain counters, the engine thread's, sent on its last event
     clock::time_point t_first{};       // XEN_REQ_LOG: its first emitted token
     size_t cached = 0;                 // prompt tokens continued from the prefix cache (first event, XEN_REQ_LOG)
@@ -1141,18 +1144,23 @@ class BatchEngine final : public Engine {
     std::chrono::steady_clock::time_point parked{};  // when it was parked (lend_park_s / lend_grace_s)
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
-    // kv store policy (BatchConfig::store_policy): requests this sequence has served, each continuing the state the one before left
-    // (1 = the first; a request that only shares a prefix with another sequence starts at 1); the record its write-ahead copy made
+    // kv store policy (BatchConfig::store_policy): requests this sequence has served, each going on from the whole prompt of the one
+    // before (pc_follows; 1 = the first; a request that only shares a prefix with another sequence starts at 1); the record its write-ahead copy made
     // (KvSpillIndex::Entry::id, 0: none) and the position that copy stands at.
     int chain = 0;
     uint64_t ahead_rec = 0;
     int64_t ahead_pos = 0;
     int64_t head = -1;  // parked: where its last prompt's shared head ends (pc_head; -1: none)
+    // parked: its last prompt up to the header of the reply (SamplingParams::prefix_mark; a prompt without one: all of it), which
+    // the next request of the same conversation repeats; served: that prompt was read to its end (-1 / false: nothing parked)
+    int64_t turn = -1;
+    bool served = false;
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
   bool is_free(int slot) const;
   int64_t pc_tip(int slot) const;   // the furthest position the slot's cache continues from (-1: nothing)
   size_t pc_next_snaps(int slot) const;  // how many of its snapshots, oldest first, its next turn can continue from
+  int pc_follows(const std::vector<int32_t> &T) const;  // the store policy's count for a request with prompt T, by the parked sequences (1: a new one)
   bool pc_other_chat(int slot, int64_t R) const;  // a prompt continuing slot's parked sequence from R is another chat's
   void pc_park(Req &r, Finish f);   // a retired request's slot keeps its sequence
   void pc_evict(int slot);          // a free slot's cache and pages dropped
@@ -1178,6 +1186,7 @@ class BatchEngine final : public Engine {
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
   bool pc_free_balanced(int current);  // the same with StepModel::prefill_min_rows
   size_t pc_victim(const SlotCache &c) const;
+  size_t pc_spare(const SlotCache &c) const;
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
   // KV lending: parked sequences above the lend keep dropped (BatchConfig::lend_park_s / lend_pressure)
   void lend_park_timeout();
@@ -1187,6 +1196,7 @@ class BatchEngine final : public Engine {
   memory::KvResizeResult kv_resize_now(const memory::KvResizeAsk &ask);  // engine thread, between steps
   CtlResult ctl_apply(const std::string &verb, const CtlArgs &args);     // engine thread, between steps
   CtlResult ctl_sched(const CtlArgs &args);
+  std::string ctl_no_effect(const std::string &name) const;  // why the setting does nothing now (CtlParam::no_effect; empty: it acts)
   CtlResult ctl_kv(const CtlArgs &args);
   CtlResult ctl_defaults(const CtlArgs &args);
   CtlResult ctl_debug(const CtlArgs &args);
@@ -1324,6 +1334,7 @@ class BatchEngine final : public Engine {
   std::deque<std::pair<int, double>> pf_samples_;  // recent prefill calls: (rows, ms)
   bool pf_skipped_ = false;  // the last call's sample was left out of the fit (record_prefill)
   uint64_t pf_seq_ = 0;      // prefill calls started (stamps Req::pf_served)
+  bool pf_long_last_ = false;  // the last one went to a prompt with more than pfplan::kSmallRows left (pfplan::pick)
   struct PfPending {  // a prefill call split into parts
     bool active = false;
     uint64_t id = 0;   // its request

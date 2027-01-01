@@ -58,7 +58,8 @@ constexpr Setting kEntries[] = {
          "`0`  whole chunks: the longest pauses, the fastest first token\n"
          "\n"
          "Gives (lower, above 0): + smoothness of the running streams.\n"
-         "Takes (lower, above 0): - time to first token of the new request."},
+         "Takes (lower, above 0): - time to first token of the new request.\n"
+         "Note: no effect while `--max-decode-gap-ms` or `--max-num-batched-tokens` is above 0, nor on qwen38 with four cards while `--prefill-part-ms` is."},
     {.key = "XEN_MAX_NUM_BATCHED_TOKENS", .flag = "--max-num-batched-tokens", .label = "Prefill tokens per loop", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kMaxNumBatchedTokensChoices}, .bind = bind<&serve::Options::max_num_batched_tokens>(), .unit = "tokens", .value_hint = "N",
      .brief = "While other streams are generating, a prompt is read in calls of this many tokens less the rows the streams' own step carries (a token "
@@ -76,10 +77,13 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_MAX_NUM_PARTIAL_PREFILLS", .flag = "--max-num-partial-prefills", .label = "Prompts in flight", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 64, .choices = kMaxNumPartialPrefillsChoices}, .bind = bind<&serve::Options::max_num_partial_prefills>(), .unit = "prompts",
      .value_hint = "N",
-     .brief = "How many waiting prompts are read at once: this many (the ones with the fewest tokens left) take the prefill calls in turn, the one "
+     .brief = "How many waiting prompts are read at once: this many take the prefill calls in turn, the one "
          "served longest ago first, so their first tokens come close together. vLLM's `max_num_partial_prefills`.\n"
          "\n"
-         "`1`  the prompt with the fewest tokens left is read to its end, then the next: first tokens one after another\n"
+         "Which ones: prompts with 512 tokens or fewer left come first, in the order they arrived; then those with the fewest tokens left. A longer "
+         "prompt that has had no call for 2 seconds takes the next one from the short ones, never two such calls in a row.\n"
+         "\n"
+         "`1`  the first of them is read to its end, then the next: first tokens one after another\n"
          "`4`  four prompts in turn\n"
          "\n"
          "Gives (more): + a short prompt is not held up by a long one; + first tokens of equal prompts arrive together.\n"
@@ -104,6 +108,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`-1`  the model's default (12-90 ms)\n"
          "`0`  no parts\n"
+         "No effect while `--max-decode-gap-ms` is above 0.\n"
          "\n"
          "The images' encoding takes at least the time of the call `--max-num-batched-tokens` gives its prompt (an image takes the share of the "
          "loop a text call takes), where that budget sizes the calls.\n"
@@ -399,8 +404,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_KV_STORE_AFTER_REQUESTS", .flag = "--kv-store-after-requests", .label = "KV offloading: requests before the copy", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 1048576, .choices = kKvStoreAfterChoices}, .bind = bind<&serve::Options::kv_store_after_requests>(), .unit = "requests", .value_hint = "N",
      .needs = {Capability::kv_offload},
-     .brief = "With `XEN_KV_STORE_POLICY` `ahead`: the request of a conversation at which its parked state is first copied. A request counts when it continues the state the one "
-         "before it left (a tool round, a follow-up message); a request that only shares a prompt prefix with another conversation starts a count of its own.\n"
+     .brief = "With `XEN_KV_STORE_POLICY` `ahead`: the request of a conversation at which its parked state is first copied. A request counts when it repeats the whole prompt of the one "
+         "before it and goes on (a tool round, a follow-up message); a request that only shares a prompt prefix with another conversation starts a count of its own.\n"
          "\n"
          "`1`  copy after every request, a one-shot prompt too\n"
          "`2`  the second request of a conversation (the default): a prompt that gets no follow-up is never copied\n"

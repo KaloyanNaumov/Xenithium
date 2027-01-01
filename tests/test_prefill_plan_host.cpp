@@ -52,13 +52,16 @@ Run simulate(pf::Policy pol, int decoders, std::vector<size_t> prompts, int rule
   std::vector<uint64_t> admit(prompts.size()), served(prompts.size(), 0);
   for (size_t i = 0; i < prompts.size(); ++i) admit[i] = i;
   uint64_t seq = 0;
+  std::vector<double> last(prompts.size(), -1);  // when a prompt's last call started
+  bool after_long = false;
   const int dec_rows = decoders * kDraftRows;
   for (;;) {
     std::vector<pf::Waiter> w;
     std::vector<size_t> at;
     for (size_t i = 0; i < r.p.size(); ++i)
       if (r.p[i].left > 0 && (arrive.empty() || arrive[i] <= r.wall_ms)) {
-        w.push_back({r.p[i].len, r.p[i].left, admit[i], served[i]});
+        const double since = last[i] >= 0 ? last[i] : arrive.empty() ? 0 : arrive[i];
+        w.push_back({r.p[i].len, r.p[i].left, admit[i], served[i], r.wall_ms - since});
         at.push_back(i);
       }
     if (w.empty()) {
@@ -68,7 +71,7 @@ Run simulate(pf::Policy pol, int decoders, std::vector<size_t> prompts, int rule
       r.wall_ms += 1;  // nothing has arrived yet
       continue;
     }
-    pf::Call c = pf::plan(pol, decoders > 0 ? dec_rows : 0, w);
+    pf::Call c = pf::plan(pol, decoders > 0 ? dec_rows : 0, w, after_long);
     if (rule == 1 && decoders > 0) {
       const int q = pol.quantum;
       const int by_time = static_cast<int>((stall_ms - kFixedMs) / kRowMs) / q * q;
@@ -77,6 +80,8 @@ Run simulate(pf::Policy pol, int decoders, std::vector<size_t> prompts, int rule
       c.rows = static_cast<int>(std::min<size_t>(w[static_cast<size_t>(c.index)].left, static_cast<size_t>(pol.chunk)));
     }
     const size_t k = at[static_cast<size_t>(c.index)];
+    last[k] = r.wall_ms;
+    after_long = r.p[k].left > pf::kSmallRows;
     const double ms = kFixedMs + kRowMs * c.rows;
     r.wall_ms += ms;
     r.prefill_ms += ms;
@@ -197,6 +202,63 @@ int main() {
     expect(pf::rows_cap(policy(2048, 1, 10), big, 20) == 64, "threshold under a quantum: never below one quantum");
     const Run capped = simulate(policy(2048, 1, 512), 2, {32000});
     expect(capped.max_rows == 512, "the simulated 32K prompt reads 512 rows per call");
+  }
+
+  // ---- small prompts that keep coming ----------------------------------------------------------------------------------
+  {
+    // a 450-token prompt and two of 100 tokens, then another of 100 each time one is read, for 60 s (they come as fast as they are read)
+    std::vector<size_t> lens{450, 100, 100};
+    std::vector<double> at{0, 0, 0};
+    for (double t = 1; t < 60000; t += kFixedMs + 100 * kRowMs + kStepMs) lens.push_back(100), at.push_back(t);
+    const Run r = simulate(policy(0), 2, lens, 0, 100, at);
+    expect(r.p[0].first_token_ms < 1000, "small prompts: one of 450 tokens is not passed by the shorter ones that come after it (first token after " +
+                                             std::to_string(static_cast<int>(r.p[0].first_token_ms)) + " ms of a 60 s stream)");
+    double worst = 0;
+    for (size_t i = 1; i < lens.size(); ++i) worst = std::max(worst, r.p[i].first_token_ms - at[i]);
+    expect(worst < 1000, "small prompts: none of the stream waits a second (" + std::to_string(static_cast<int>(worst)) + " ms at most)");
+    const pf::Waiter small_late{90, 90, 9, 0}, small_early{512, 512, 3, 0}, over{513, 513, 1, 0}, tail{20000, 300, 2, 0};
+    expect(pf::plan(policy(0), 10, {over, small_late, small_early}).index == 2, "small prompts: by admission, and before one of 513 tokens that came first");
+    expect(pf::plan(policy(0), 10, {small_late, small_early, tail}).index == 2, "small prompts: the last 300 tokens of a long prompt are one, at the long prompt's own admission");
+  }
+
+  // ---- a long prompt among small ones that do not stop ---------------------------------------------------------------------
+  {
+    // 100-token prompts for 60 s, as fast as they are read; the long prompts are there from the start
+    const double small_ms = kFixedMs + 100 * kRowMs, long_ms = kFixedMs + 4096 * kRowMs;
+    const auto stream = [&](std::vector<size_t> lens, double every, std::vector<double> &at) {
+      const size_t longs = lens.size();
+      at.assign(longs, 0);
+      for (int i = 0; i < 3; ++i) lens.push_back(100), at.push_back(0);
+      for (double t = 1; t < 60000; t += every) lens.push_back(100), at.push_back(t);
+      return simulate(policy(0), 0, lens, 0, 100, at);
+    };
+    // five calls, each after at most the wait and one small call
+    const double bound = 5 * (pf::kLongWaitMs + small_ms + long_ms);
+    std::vector<double> at;
+    const Run one = stream({20000}, small_ms, at);
+    expect(one.p[0].first_token_ms < bound, "among small prompts: a 20K one is read within " + std::to_string(static_cast<int>(bound)) + " ms (first token after " +
+                                                std::to_string(static_cast<int>(one.p[0].first_token_ms)) + " ms of a 60 s stream)");
+    const Run two = stream({24000, 20000}, small_ms, at);
+    expect(two.p[1].first_token_ms < two.p[0].first_token_ms && two.p[0].first_token_ms < 2 * bound,
+           "among small prompts: of two long ones the shorter ends first, both within twice that (" + std::to_string(static_cast<int>(two.p[1].first_token_ms)) + " and " +
+               std::to_string(static_cast<int>(two.p[0].first_token_ms)) + " ms)");
+    bool in_a_row = false;
+    for (size_t i = 1; i < 100; ++i) in_a_row |= two.order[i] < 2 && two.order[i - 1] < 2;
+    expect(!in_a_row, "among small prompts: never two long calls in a row while small ones wait");
+    // small prompts with room between them: a long one's calls are in their way, one at a time
+    const Run slow = stream({20000}, 600, at);
+    double worst = 0;
+    for (size_t i = 1; i < at.size(); ++i) worst = std::max(worst, slow.p[i].first_token_ms - at[i]);
+    expect(worst < long_ms + 3 * small_ms, "among small prompts: none waits for more than one long call (" + std::to_string(static_cast<int>(worst)) + " ms at most)");
+
+    const double due = pf::kLongWaitMs;
+    const pf::Waiter small{100, 100, 9, 0, 5000}, waited{20000, 20000, 1, 0, due}, not_yet{20000, 20000, 1, 0, due - 1}, shorter_due{9000, 9000, 2, 0, due},
+        longer_due{30000, 30000, 0, 0, 2 * due}, fresh{800, 800, 3, 0, 0};
+    expect(pf::pick(policy(0), {small, not_yet}) == 0 && pf::pick(policy(0), {small, waited}) == 1, "long wait: the long prompt takes the call once it has waited it");
+    expect(pf::pick(policy(0), {small, waited}, true) == 0, "long wait: after a long call the small one comes first");
+    expect(pf::pick(policy(0), {longer_due, small, shorter_due, fresh}) == 2, "long wait: of the overdue ones the fewest tokens left");
+    expect(pf::pick(policy(0), {fresh, waited}) == 0, "long wait: long prompts alone keep their order");
+    expect(pf::pick(policy(0, 2), {small, {100, 100, 8, 1, 0}, waited}) == 2, "long wait: with two in flight the overdue one gets a call from outside them");
   }
 
   // ---- the plan's edges -----------------------------------------------------------------------------------------------
