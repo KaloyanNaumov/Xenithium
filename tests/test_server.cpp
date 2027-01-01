@@ -4466,6 +4466,45 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     }
     expect(offered == tools, label + ": every one of " + std::to_string(tools) + " anyOf alternatives is offered (" + std::to_string(offered) + ")" + (spec ? "" : ": " + err));
   }
+  // nested lists multiply: n objects, each with a name of n constants under a common prefix, keep n x n alternatives open.
+  // All are offered, or the constraint fails with the reason; none is dropped unsaid
+  for (const int n : {20, 32, 33}) {
+    std::string outer;
+    for (int i = 0; i < n; ++i) {
+      std::string names;
+      for (int j = 0; j < n; ++j) names += std::string(j ? "," : "") + R"({"const":"tool_)" + std::to_string(i) + "_" + std::to_string(j) + "\"}";
+      outer += std::string(i ? "," : "") + R"({"type":"object","properties":{"name":{"anyOf":[)" + names + R"(]}},"required":["name"]})";
+    }
+    json::Value s;
+    json::parse("{\"anyOf\":[" + outer + "]}", s);
+    std::string err;
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    const std::string what = label + ": nested anyOf, " + std::to_string(n) + " x " + std::to_string(n);
+    expect(spec != nullptr, what + " compiles " + err);
+    if (!spec) continue;
+    if (n * n > 1024) {
+      auto c = spec->start();
+      for (const int32_t id : tok.encode(R"({"name":"tool_)")) c->accept(id);
+      const bool unconstrained = !c->allowed();
+      expect(unconstrained && c->failed() && c->failure().find("1024") != std::string::npos, what + ": too many open at once, the constraint fails naming the limit");
+      continue;
+    }
+    int offered = 0;
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j) {
+        const auto r = text::walk_constraint(*spec, tok.encode(R"({"name":"tool_)" + std::to_string(i) + "_" + std::to_string(j) + R"("})"));
+        offered += r.first_rejected < 0 && r.complete;
+      }
+    expect(offered == n * n, what + ": every name is offered (" + std::to_string(offered) + ")");
+  }
+  // a $ref that reaches itself before any value starts would be followed forever
+  for (const char *text : {R"({"$ref":"#"})", R"({"anyOf":[{"$ref":"#"},{"type":"null"}]})",
+                           R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"type":"array","items":{"$ref":"#/$defs/a"}})"}) {
+    json::Value s;
+    json::parse(text, s);
+    std::string err;
+    expect(!text::compile_json_constraint(s, false, cv, -1, err) && err.find("$ref") != std::string::npos, label + ": refused with a reason: " + text);
+  }
   {  // whitespace runs are capped (a greedy model cannot stall on spaces)
     json::Value s;
     json::parse(R"({"type":"object"})", s);
