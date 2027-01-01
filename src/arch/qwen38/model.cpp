@@ -1041,7 +1041,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.tab = static_cast<const uint8_t **>(fab.alloc(c, expert_table_bytes(cfg_, dims)));
     K.mem.push_back(K.tab);
     fab.compute(c).memcpy(K.tab, t.data(), t.size() * 8).wait();
-    if (cold_flags_on(opt, K.pf.moe.stage_cap > 0, pf_fetch_cap_ > 0)) {  // cold flags for the prefill staging, the fetch and the CPU path
+    if (cold_flags_on(cfg_, opt, nc_, K.pf.moe.stage_cap > 0, pf_fetch_cap_ > 0)) {  // cold flags for the prefill staging, the fetch and the CPU path
       std::vector<uint8_t> cf(static_cast<size_t>(L) * per, 0);
       for (int l = 0; l < L; ++l)
         for (int i = 0; i < per; ++i) {
@@ -1049,7 +1049,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           if (opt.moe_tp) experts_->blob(l, i, &hot, c);
           cf[static_cast<size_t>(l) * per + i] = hot ? 0 : 1;
         }
-      if (opt.moe_cpu.mode != "off" && opt.moe_tp) {
+      if (moe_cpu_runs(cfg_, opt, nc_)) {
         // The CPU path's fixed set (flag 2), per layer pct % of its cold experts interleaved in ranking order
         // (most routed first; no ranking: by id), so the set carries about pct % of the cold reads. A row hands its
         // set experts to the pool by its own count (MoeCpuLink::min_cold): batch-invariant, unlike a per-step pick.
@@ -2765,18 +2765,9 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   }
   auto refuse = [&](const std::string &why) { ls_.moe_cpu = "off (" + why + ")"; };
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
-  if (!opt.moe_tp) return refuse("needs the expert TP layout");
-  if (ms_.shape.rot || ms_.shape.a8) return refuse("needs the W4A16 decode experts without rotation");
-  if (ms_.shape.fp8()) return refuse("its kernels read int4 experts, not FP8");
-  // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
-  // experts then stream over PCIe as at moe_cpu off)
-  for (int c = 0; c < nc_; ++c)
-    if (k::moe_tp_piece(ms_.shape_of(c).span()) != k::kMoeSpanHalf) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");
+  if (const auto why = moe_cpu_refusal(cfg_, opt, nc_)) return refuse(*why);
   if (!experts_ || ls_.cold[0] == 0) return refuse("every expert is in VRAM");
-  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) return refuse("top-k past the pool's request size");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
-  if (isa == k::MoeCpuIsa::none)
-    return refuse(o.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   // the CPU path's wait bound: timeout_ms in GPU timestamp cycles (rt::kWaitBoundCyclesPerMs: at least that long on every card)
@@ -2853,7 +2844,7 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *r
   };
   if (!opt.exchange) return refuse("--expert-exchange off");
   if (!opt.moe_tp || !experts_) return refuse("needs the expert TP layout");
-  if (cpu_on_ || opt.moe_cpu.mode != "off") return refuse("the MoE CPU path is on");
+  if (cpu_on_) return refuse("the MoE CPU path is on");
   if (ls_.cold[0] == 0) return refuse("every expert is in VRAM");
   if (!hits_) return refuse("no reads histogram");
   if (x_spare_[0].empty()) return refuse("no spare VRAM blobs");
