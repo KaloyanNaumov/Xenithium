@@ -39,3 +39,8 @@ https://github.com/mlc-ai/xgrammar (Apache License 2.0), an optional library: no
 only a build configured with XENITHIUM_XGRAMMAR=ON links it, from a checkout the builder provides. A binary built that
 way carries xgrammar and must ship its licence and notices, and those of its dlpack and picojson submodules. The tool-call
 structural tag in src/text/chat/formats.cpp follows the form of xgrammar's own tag for Qwen XML calls.
+
+Gufo — the two-tier prefix cache with a disk tier (`XEN_PREFIX_CACHE_DISK*`).
+The disk tier's design (checkpoints written while idle, byte-budget and max-age eviction, one server per directory) follows
+the cache documentation of Gufo, https://gufo.blog/docs/0.45.0/cache. Xenithium's implementation of the store, snapshot
+export and restore is its own; no code from Gufo is distributed here.

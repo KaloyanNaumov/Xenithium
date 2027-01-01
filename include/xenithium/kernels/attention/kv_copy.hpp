@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "xenithium/kernels/attention/kv_copy_ref.hpp"
+
 #include <sycl/sycl.hpp>
 
 namespace xenithium::kernels {
@@ -31,5 +33,12 @@ struct KvPageMove {
   size_t page_bytes = 0;
 };
 sycl::event kv_move_pages(sycl::queue &q, const std::vector<KvPageMove> &moves, const int32_t *src, const int32_t *dst, int n);
+
+// Disk checkpoints: gather/scatter logical pages into/from a dense host image.
+// page_ids (device ints [n]) gives the physical pages of the logical pages in the dense image.
+sycl::event kv_pack_pages(sycl::queue &q, const std::vector<KvPackBuf> &bufs, const int32_t *page_ids, int n,
+                          uint8_t *dense, size_t page_stride);
+sycl::event kv_unpack_pages(sycl::queue &q, const std::vector<KvPackBuf> &bufs, const int32_t *page_ids, int n,
+                            const uint8_t *dense, size_t page_stride);
 
 }  // namespace xenithium::kernels

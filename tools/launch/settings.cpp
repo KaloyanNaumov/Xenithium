@@ -85,6 +85,7 @@ namespace {
 Kind launcher_kind(settings::Kind k) {
   switch (k) {
     case settings::Kind::integer: return Kind::Int;
+    case settings::Kind::duration: return Kind::Text;
     case settings::Kind::real: return Kind::Float;
     case settings::Kind::toggle: return Kind::Bool;
     case settings::Kind::choice: return Kind::Choice;

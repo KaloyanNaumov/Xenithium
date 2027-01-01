@@ -719,6 +719,11 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // Optional on-disk tier of the prefix cache: snapshot state plus the target's / drafter's KV pages.
+  std::string snap_disk_key() const;
+  size_t snap_disk_bytes(int slot, int64_t pos) const;
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes);
+  bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes);
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }

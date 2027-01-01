@@ -162,6 +162,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
   bc.prefix_mark_min = o.prefix_mark_min;
   bc.prefix_live = o.prefix_live != 0;
+  bc.prefix_disk_dir = o.prefix_cache_disk;
+  bc.prefix_disk_gib = o.prefix_cache_disk_gib;
+  bc.prefix_disk_max_age_s = o.prefix_cache_disk_max_age_s;
   bc.prefix_mark_last = o.pc_mark_last != 0;  // the snapshot store's policy (on by default; 0 / 0 = the plain LRU store)
   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
   bc.prefix_mark_head = o.pc_mark_head != 0;  // the shared head's snapshot (system message + tools)

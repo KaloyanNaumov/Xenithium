@@ -70,6 +70,7 @@ bool kind_fits_field(st::Kind k, st::FieldType t) {
   switch (k) {
     case K::integer: return t == F::int32 || t == F::int64 || t == F::text;  // text: the sampling defaults (empty = the checkpoint's)
     case K::real: return t == F::real || t == F::text;
+    case K::duration: return t == F::int64;
     case K::toggle: return t == F::boolean || t == F::int32;
     case K::choice: return t == F::text || t == F::int32;
     case K::path:
@@ -142,6 +143,18 @@ void test_parse() {
   expect(!graphs.bind.set(o, "2") && graphs.bind.set(o, "0") && !o.graphs, "strict parse: a toggle is 0 or 1");
   expect(pool.bind.set(o, "auto") && o.kv_pool_tokens == -1 && pool.bind.set(o, "4096") && o.kv_pool_tokens == 4096 && pool.bind.get(o) == "4096",
          "the KV pool's auto word round-trips");
+  const st::Setting &age = *cat.find("XEN_PREFIX_CACHE_DISK_MAX_AGE");
+  expect(age.kind == st::Kind::duration && age.bind.set(o, "24h") && o.prefix_cache_disk_max_age_s == 86400 &&
+             age.bind.set(o, "90m") && o.prefix_cache_disk_max_age_s == 5400 &&
+             age.bind.set(o, "2d") && o.prefix_cache_disk_max_age_s == 172800 &&
+             age.bind.set(o, "30s") && o.prefix_cache_disk_max_age_s == 30 &&
+             age.bind.set(o, "0") && o.prefix_cache_disk_max_age_s == 0,
+         "duration: seconds and s/m/h/d suffixes parse to seconds");
+  const auto bad_age = st::check_value(age, "1w");
+  expect(!age.bind.set(o, "1w") && !age.bind.set(o, "1.5h") && !age.bind.set(o, "-1h") && !age.bind.set(o, "h") &&
+             !age.bind.set(o, "99999999999999999999d") && bad_age && bad_age->message.find("s, m, h or d") != std::string::npos &&
+             !st::check_value(age, "24h") && !st::check_value(age, "0"),
+         "duration: fractions, signs, unknown suffixes and overflow are refused");
   serve::Options a;
   const auto bad = st::apply({{"XEN_SLOTS", "8"}, {"XEN_KV", "bf16"}, {"XEN_PORT", "x"}, {"XEN_UNKNOWN", "1"}}, a);
   expect(a.slots == 8 && a.kv == "bf16" && bad == std::vector<std::string>{"XEN_PORT"}, "apply: values through the bindings, a bad one named");
@@ -436,6 +449,24 @@ void test_tp_split() {
   const st::Rule &declared_mlp = xenithium::arch::qwen35::backend_rule(xenithium::arch::qwen35::BackendRule::tp_split);
   expect(declared_mlp.id == "tp-split.uneven-mlp" && declared_mlp.backend_checked && declared_mlp.keys.front() == "XEN_TP_SPLIT",
          "the dense runtime's uneven-split refusal is a declared rule");
+}
+
+void test_created_directory_role() {
+  const st::Setting *s = st::catalog().find("XEN_PREFIX_CACHE_DISK");
+  expect(s && s->path == st::PathRole::created_directory, "created-directory role: the disk cache directory may be absent at startup");
+  const st::Profile p = xenithium::model::arch_settings("qwen38");
+  const std::filesystem::path base = std::filesystem::temp_directory_path() / ("xen-settings-created-" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base, ec);
+  const std::string missing = (base / "nested/cache").string();
+  expect(s && !st::check_setting(*s, missing, p, ""), "created-directory role: a missing nested path is accepted");
+  std::filesystem::create_directories(base, ec);
+  const std::string file = (base / "not-a-dir").string();
+  { std::ofstream f(file); f << "x"; }
+  const auto bad = s ? st::check_setting(*s, file, p, "") : std::nullopt;
+  expect(bad && bad->rule == "model.path" && bad->message == "not a directory", "created-directory role: an existing file is refused");
+  expect(s && !st::check_setting(*s, base.string(), p, ""), "created-directory role: an existing directory is accepted");
+  std::filesystem::remove_all(base, ec);
 }
 
 void test_mtp_expert_set_rule() {
@@ -747,6 +778,7 @@ int main() {
   test_index_split();
   test_kv_host_gib();
   test_tp_split();
+  test_created_directory_role();
   test_mtp_expert_set_rule();
   test_unread_flags();
   test_flag_spelling();
