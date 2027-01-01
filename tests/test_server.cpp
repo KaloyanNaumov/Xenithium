@@ -6940,6 +6940,60 @@ void test_chat_special_markup() {
   });
 }
 
+// Muse's template states a reasoning effort in every prompt, xhigh when none is given. With thinking off the prompt states
+// the lowest, whatever switched it off and whatever effort came along, unless the request has tools; with thinking on the
+// request's effort stands.
+void test_muse_effort_thinking_off() {
+  const std::string tokdir = write_tokenizer_dir(true);
+  std::ofstream(std::filesystem::path(tokdir) / "chat_template.jinja")
+      << "{{ reasoning_effort | default('xhigh', true) }}|{% for m in messages %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}";
+  text::Tokenizer tok;
+  std::string err, note;
+  const bool loaded = tok.load(tokdir, err);
+  const auto chat = text::open_chat_format("muse_glimmer", tokdir, "jinja", &note);
+  std::filesystem::remove_all(tokdir);
+  expect(loaded && chat != nullptr, "server: Muse effort: tokenizer and template (" + err + note + ")");
+  if (!loaded || !chat) return;
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.arch = "muse_glimmer"; });
+  const struct {
+    const char *fields, *effort;
+  } cases[] = {
+      {"", "xhigh"},
+      {",\"reasoning_effort\":\"high\"", "high"},
+      {",\"enable_thinking\":false", "low"},
+      {",\"thinking\":{\"type\":\"disabled\"}", "low"},
+      {",\"chat_template_kwargs\":{\"enable_thinking\":false}", "low"},
+      {",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"none\"}", "low"},
+      {",\"reasoning_effort\":\"none\"", "low"},
+      {",\"enable_thinking\":false,\"tools\":null", "low"},
+      {",\"enable_thinking\":false,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"now\",\"parameters\":{\"type\":\"object\"}}}]", "xhigh"},
+  };
+  for (const auto &cs : cases) {
+    int status = 0;
+    post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":4" + std::string(cs.fields) + "}", &status);
+    std::string prompt;
+    {
+      std::lock_guard<std::mutex> lk(rec.mu);
+      if (!rec.got.empty())
+        for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+    }
+    expect(status == 200 && prompt.starts_with(std::string(cs.effort) + "|"),
+           "server: Muse, request {" + std::string(cs.fields) + " } states effort " + cs.effort + " (status " + std::to_string(status) + ", prompt \"" +
+               prompt.substr(0, 40) + "\")");
+  }
+}
+
 // --thinking: a chat request that chooses neither enable_thinking nor reasoning_effort (absent or null) gets the
 // launch's default; one that chooses either keeps its own choice, so on qwen4 an effort never meets a conflicting
 // default. Each case's prompt equals the prompt of a request that states the expected choice itself.
@@ -10530,6 +10584,7 @@ int main() {
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();
+  test_muse_effort_thinking_off();
   test_steering(dir);
   test_cached_usage(dir);
   test_prepare(dir);
