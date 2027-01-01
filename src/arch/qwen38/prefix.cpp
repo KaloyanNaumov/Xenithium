@@ -120,6 +120,7 @@ int Model::snap_save(int slot) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   if (pf_uses_slot(slot)) throw std::logic_error("qwen38 model: a snapshot with the slot's prefill call pending");
   const Seq &sq = seqs_[static_cast<size_t>(slot)];
+  if (sq.tainted) return -2;  // not a state to continue from
   if (!sq.pf_committed || sq.pending) throw std::logic_error("qwen38 model: a snapshot is taken right after a prefill call");
   int id = -1;
   for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
@@ -222,7 +223,7 @@ void Model::snap_fork(int dst, int src, int id) {
 bool Model::live_ok(int slot) const {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   const Seq &sq = seqs_[static_cast<size_t>(slot)];
-  if (sq.broken || sq.pending || pf_uses_slot(slot)) return false;
+  if (sq.broken || sq.tainted || sq.pending || pf_uses_slot(slot)) return false;
   // a prefill call replays up to 4 pending GDN rows (kSegAccept), as a chain (not a tree's branch)
   return sq.pf_committed || (sq.last_rows <= k::kGdnRows && (sq.last_rows == 0 || sq.path == 0));
 }

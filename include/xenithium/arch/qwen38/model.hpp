@@ -40,6 +40,7 @@
 #include "xenithium/core/graph_cache.hpp"
 #include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/core/runtime_control.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/dec_profile.hpp"
@@ -47,9 +48,13 @@
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/common/wire_bufs.hpp"
+#include "xenithium/arch/common/wire_words.hpp"
+#include "xenithium/arch/qwen38/flag_seq.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/arch/qwen38/pf_merge.hpp"
+#include "xenithium/arch/qwen38/wires.hpp"
 #include "xenithium/model/ocast.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/model/expert_planner.hpp"
@@ -1191,7 +1196,8 @@ class Model {
   // Do the two cards hold bit-identical residuals and final-mixer outputs now?
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE, the drafter's << 4), OR over the cards; 0 = none.
-  uint32_t wire_errors();
+  uint32_t wire_errors();  // not 0: a wait between the cards expired and no call has reported it yet
+  [[nodiscard]] std::span<const core::WireTimeouts> wire_timeouts() const;  // the expired waits so far, by wire
 
   // The last step's routing (card 0's records; both cards route identically): ids
   // [layer][rows][topk], global expert ids, descending weight.
@@ -1384,8 +1390,12 @@ class Model {
   void pf_gdn_owner_init();
   void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other cards (two or four cards)
   // each card's own rows of the lane to the other cards; written: per card the event of its last kernel that writes them
-  // (empty = the copies follow everything on the card's queue so far)
-  void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
+  // (empty = the copies follow everything on the card's queue so far). A wait passes on its own number only, so a card's
+  // next write to a line must come after every other card read this one: between two shares of a lane stands a module sum,
+  // for which each card sends its part after it has waited here. ple: the n-gram block's share has no sum behind it (the
+  // attention mixer shares the lane next), so it goes over the selection's lines (Pf::sel); pf_lane_wait(PfReader::ple)
+  // reads those.
+  void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0, bool ple = false);
   // What reads a lane's shared rows (the profile's split of their waits); qsa_select = the top-512 selection's rows.
   enum class PfReader { gdn, qsa, qsa_select, moe, ple, state, kCount };
   void pf_lane_wait(int lane, PfReader reader);  // each card waits for the other owners' rows of the lane's last share
@@ -1804,7 +1814,8 @@ class Model {
     bool run_tree = false;
     uint64_t path = 0;                 // the last commit's tree path word (rows.hpp kSegPath; 0 = a chain): the GDN replays it
     bool pf_committed = false;        // the last call on the slot was a prefill call (a snapshot may follow)
-    bool broken = false;              // a prefill call of the slot was aborted (no live resume)
+    bool broken = false;              // a prefill call of the slot was aborted, or a wait of its step expired (no live resume)
+    bool tainted = false;             // the drafter's rows of it may be wrong (an expired wait): no snapshot, no live resume
   };
   std::vector<Seq> seqs_;
   std::vector<uint8_t> han_slot_;  // per slot: its request gets the Han mask (empty while the mask is off)
@@ -1878,7 +1889,32 @@ class Model {
   int pf_kv_parity_ = 0;
   // A copy of `sc` with the pair's mailbox at decode region `region` (qs_.layers.size() = the MTP layer's).
   kernels::QsaScratch qsa_pair_region(const kernels::QsaScratch &sc, int region) const;
-  uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
+  // ---- the waits between the cards (wires.cpp) ----
+  void *wire_mem_ = nullptr;     // their error words, pinned host
+  WireWords wires_;
+  WireBufs dec_wire_bufs_, pf_wire_bufs_;  // what an expired wait of a decode step / a prompt call leaves behind
+  std::array<core::WireTimeouts, wires::kKinds.size()> wire_counts_ = [] {
+    std::array<core::WireTimeouts, wires::kKinds.size()> n{};
+    for (size_t i = 0; i < n.size(); ++i) n[i].wire = wires::kKinds[i];
+    return n;
+  }();
+  uint64_t wire_steps_ = 0, pf_calls_ = 0;        // the steps and prompt calls so far
+  uint64_t draft_slots_ = 0, ctx_slots_ = 0;      // the slots of the drafter's passes, and of its context passes, since the last check
+  uint64_t wire_fault_at_ = 0;                    // XEN_WIRE_FAULT: calls until the one that counts as failed (0 = off)
+  bool wire_fault_prompt_ = false;
+  void wires_init();
+  void wire_fault(bool prompt);
+  void wires_count(const std::vector<WireWords::Hit> &hits);
+  void wires_taint(uint64_t slots);
+  void wires_reset(bool step, bool prompt);
+  std::string wires_lines(const std::vector<WireWords::Hit> &hits);
+  void wires_note_draft(int slot);
+  void wires_part_begin();
+  // Called where the host has waited for the step / the prompt call's part (end: the call is done but for the drafter's
+  // context). Throws util::WireTimeoutError with the call's slots when its rows cannot be trusted.
+  void wires_check_step(const std::vector<SeqRows> &segs, std::chrono::steady_clock::time_point t0);
+  void wires_check_prompt(bool end);
+  PromptFlagSeq<kPfLanesMax, kernels::kPairSplitSeqs> pf_seq_;  // the numbers on the split sums' flag lines, per lane
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
   // queues stay as served (without event profiling)

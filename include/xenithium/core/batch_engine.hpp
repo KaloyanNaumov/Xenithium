@@ -71,6 +71,8 @@
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/kv_offload.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
+#include "xenithium/util/wire_timeout_error.hpp"
 #include "xenithium/model/kv_spill.hpp"
 
 namespace xenithium::core {
@@ -101,6 +103,9 @@ class StepModel {
   // the engine ends every running request with Finish::error and goes on with the queue. false (the default) = e leaves
   // the engine's loop (the server stops), as before.
   virtual bool recover(const std::exception &e) { (void)e; return false; }
+  // A model call whose waits between the cards expired throws util::WireTimeoutError instead, with its wires ready again:
+  // the engine computes that call's requests again. The expired waits so far, by wire (empty = not counted).
+  [[nodiscard]] virtual std::span<const WireTimeouts> wire_timeouts() const { return {}; }
   // Activation steering. steering_profiles: the bundle's profile names, none without a bundle. steer_begin: the request
   // on a slot, before its prompt's calls (replied: the tokens at the prompt's end it wrote before a preemption);
   // steer_end: it leaves the slot (keep: it comes back under the same id).
@@ -884,6 +889,7 @@ class BatchEngine final : public Engine {
     int64_t snap_armed = -1;  // the cut position its current prefill call captures a snapshot at (snap_arm)
     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
+    int wire_timeouts = 0;  // the model calls of its whose waits between the cards expired (wire_recover)
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool no_cache = false;  // its slot's state was out of step with the engine's (KvCapacityError): placed again without the prefix cache
@@ -1036,6 +1042,13 @@ class BatchEngine final : public Engine {
   // The request's counters as an event's `facts` (shared, read-only).
   static std::shared_ptr<const RequestFacts> facts_of(const Req &r) { return std::make_shared<const RequestFacts>(r.fx); }
   void fail_active(const std::string &what);  // after StepModel::recover
+  // A model call threw util::WireTimeoutError: nothing it wrote counts. Each of its requests gives its slot back with all
+  // the slot holds (no snapshot, no copy in the offload tier) and leaves as a preempted one: it reads its prompt and its
+  // tokens so far again, which were all checked before they went out. It ends with an error instead at its
+  // kWireTimeoutsMax-th time, or when its tokens were not kept. The other requests are not touched.
+  void wire_recover(const util::WireTimeoutError &x, std::vector<std::pair<size_t, Finish>> &done);
+  static constexpr int kWireTimeoutsMax = 8;  // 1 to 4 s each
+  std::vector<util::WireTimeoutError> wire_late_;  // thrown where no stage of the loop handles it (a request left a shared call)
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). A request no preemption can
   // serve ends with length (appended to done). Returns the requests that decode this step.

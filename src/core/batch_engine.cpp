@@ -2658,6 +2658,44 @@ void BatchEngine::fail_active(const std::string &what) {
   events_.clear();
 }
 
+void BatchEngine::wire_recover(const util::WireTimeoutError &x, std::vector<std::pair<size_t, Finish>> &done) {
+  if (x.prompt()) pf_pend_ = PfPending{};
+  const bool kept = kv_shared_ || pc_on_ || tiers_ > 1;  // r.out holds every token sent (finish())
+  int again = 0, failed = 0;
+  for (size_t i = 0; i < active_.size(); ++i) {
+    Req &r = *active_[i];
+    if (std::ranges::find(x.slots(), r.slot) == x.slots().end()) continue;
+    if (std::ranges::any_of(done, [i](const auto &d) { return d.first == i; })) continue;
+    if (r.preempt) continue;  // (it leaves its slot in this loop already, and starts again)
+    if (pc_on_) {
+      pc_[static_cast<size_t>(r.slot)].hist.clear();  // (nothing goes to the offload tier)
+      pc_evict(r.slot);
+    } else if (kv_shared_) {
+      m_.kv_release(r.slot);
+    }
+    if (++r.wire_timeouts < kWireTimeoutsMax && (kept || r.generated == 0)) {
+      r.preempt = true;
+      ++again;
+      continue;
+    }
+    r.aborted = r.pc_dropped = true;
+    auto at = std::find_if(events_.rbegin(), events_.rend(), [&](const Event &ev) { return ev.id == r.id; });
+    if (at == events_.rend()) {
+      events_.emplace_back().id = r.id;
+      at = events_.rbegin();
+    }
+    Event &e = *at;  // (the tokens this loop made for it still go out)
+    e.finish = Finish::error;
+    e.error = r.wire_timeouts >= kWireTimeoutsMax ? "the waits between the cards expired " + std::to_string(r.wire_timeouts) + " times while this request ran"
+                                                  : "a wait between the cards expired, and this server keeps no tokens to compute the answer again from";
+    done.push_back({i, Finish::error});
+    ++failed;
+  }
+  std::fprintf(stderr, "engine: %d request(s) computed again after an expired wait between the cards, %d ended with an error\n", again, failed);
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.wire_recomputed += static_cast<uint64_t>(again);
+}
+
 void BatchEngine::kv_stats() {
   const int64_t pool = m_.kv_pool_tokens();
   std::lock_guard<std::mutex> lk(stats_mu_);
@@ -2703,7 +2741,13 @@ bool BatchEngine::pf_group_leave(uint64_t id) {
   if (it == pf_pend_.group.end()) return false;
   if (!pf_pend_.finished) {
     const auto ta = clock::now();
-    while (!m_.prefill_advance(std::max(1, m_.prefill_layers()))) {
+    try {
+      while (!m_.prefill_advance(std::max(1, m_.prefill_layers()))) {
+      }
+    } catch (const util::WireTimeoutError &x) {  // the call is over; the members that stay are seen to in the loop
+      wire_late_.push_back(x);
+      pf_pend_ = PfPending{};
+      return true;
     }
     pf_pend_.ms += std::chrono::duration<double, std::milli>(clock::now() - ta).count();
     ++pf_pend_.parts;
@@ -4383,6 +4427,7 @@ void BatchEngine::loop() {
       if (in_pend_)
         for (const auto &a : active_)
           if (a->id == in_pend_->id) in_req = a.get();
+      try {  // (util::WireTimeoutError: this call's requests are computed again; body not re-indented)
       if (pf_hold) {
       } else if (in_pend_) {
         inputs_part(inputs_budget(in_req));  // the next part of a prompt's input work (the call starts in a later loop)
@@ -4667,11 +4712,14 @@ void BatchEngine::loop() {
           }
         }
       }
+      } catch (const util::WireTimeoutError &x) {
+        wire_recover(x, done);
+      }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;
     }
 
     // 4. one decode step over every request with a token to feed
-    {
+    try {  // (util::WireTimeoutError: the step's requests are computed again)
       // A prefill part submitted in step 3 (the decode overlap) is in flight on the model's first queues: every model call of
       // this step, its KV pages included, goes to the second ones (decode_stream_begin / _end); the part is waited below.
       struct DecodeStream {
@@ -4692,7 +4740,7 @@ void BatchEngine::loop() {
         const bool finished = std::any_of(done.begin(), done.end(), [&](const auto &d) { return d.first == i; });
         // a request whose prompt completed above joins this step: its first token went out
         // early and its first drafts were made for this step.
-        if (!finished && r.prefilled == r.prompt.size() && r.next >= 0 &&
+        if (!finished && !r.preempt && r.prefilled == r.prompt.size() && r.next >= 0 &&
             !std::any_of(events_.begin(), events_.end(), [&](const Event &e) { return e.id == r.id; }))
           dec.push_back(i);
       }
@@ -4834,6 +4882,8 @@ void BatchEngine::loop() {
         }
         publish_early(now);
       }
+    } catch (const util::WireTimeoutError &x) {
+      wire_recover(x, done);
     }
 
     // The part submitted in step 3 ends here, after the step it ran beside (both waited; no model call between them and this
@@ -4841,9 +4891,15 @@ void BatchEngine::loop() {
     // the span from the part's submission to here: the part's own time where it is the longer, the step's where it is not
     // (the span cannot tell them apart; the fit then reads a part no shorter than the step that ran beside it).
     if (m_.prefill_part_pending()) {
-      m_.prefill_part_wait();
+      try {
+        m_.prefill_part_wait();
+      } catch (const util::WireTimeoutError &x) {
+        wire_recover(x, done);
+      }
       pf_pend_.ms += std::max(0.0, dsec(clock::now() - ovl_t0).count() * 1e3 - ovl_submit_ms);
     }
+
+    for (const auto &x : std::exchange(wire_late_, {})) wire_recover(x, done);
 
     // The expert exchange's rounds in this loop's step tail: every request running through it went through them, and their host
     // time is the stall it saw (RequestFacts). Read before the retirements below, so a request that ends in this loop has them.
@@ -4916,8 +4972,10 @@ void BatchEngine::loop() {
     const ExpertExchangeInfo expert_exchange = m_.expert_exchange();
     const GraphCacheInfo graph_cache = m_.graph_cache();
     std::shared_ptr<const ExpertStoreInfo> expert_store = m_.expert_store();
+    const auto wire_timeouts = m_.wire_timeouts();
     {
       std::lock_guard<std::mutex> lk(stats_mu_);
+      stats_.wire_timeouts.assign(wire_timeouts.begin(), wire_timeouts.end());
       stats_.ple_cache = ple_cache;
       stats_.expert_exchange = expert_exchange;
       stats_.graph_cache = graph_cache;

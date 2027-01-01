@@ -51,6 +51,15 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PF_LOG", .label = "Prefill call log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one log line per prompt-processing call, part and generation step."},
+    {.key = "XEN_WIRE_FAULT", .label = "Failed wait, for tests", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Test only: one generation step or prompt call after the warm-up is treated as one whose wait between the cards expired, so its requests "
+         "are computed again.\n"
+         "\n"
+         "`step:N`  the N-th step\n"
+         "`prompt:N`  the N-th prompt call\n"
+         "\n"
+         "Applies: qwen38 on two and four cards."},
     {.key = "XEN_VISION_PROFILE", .flag = "--vision-profile", .label = "Image encode profile", .group = Group::diagnostics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::vision_profile>(), .value_hint = "0|1", .needs = {Capability::vision}, .hidden = true,
      .brief = "Diagnostic: the log line of each image encode also splits the vision encoder's time by kind of step (attention, MLP, norms, "

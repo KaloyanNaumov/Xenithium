@@ -3180,6 +3180,23 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.lend_park_drops));
     metric("xenithium:kv_lend_pressure_drops_total", "counter", "Parked sequences dropped so a reservation keeps the lent experts.",
            static_cast<double>(st.lend_pressure_drops));
+    if (!st.wire_timeouts.empty()) {
+      const char* name = "xenithium:wire_timeouts_total";
+      s += "# HELP ";
+      s += name;
+      s += " Waits between the cards that expired, by wire: the rows of that call were thrown away.\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      for (const core::WireTimeouts& w : st.wire_timeouts) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",wire=\"";
+        s += w.wire;
+        s += "\"} " + std::to_string(w.n) + "\n";
+      }
+      metric("xenithium:wire_recomputed_requests_total", "counter", "Requests computed again because a wait between the cards expired in a call of theirs.",
+             static_cast<double>(st.wire_recomputed));
+    }
     metric("xenithium:kv_state_retries_total", "counter", "Requests whose slot state was out of step (a prefill call past the slot's KV for a prompt that fits): run again from token 0.",
            static_cast<double>(st.kv_state_retries));
     metric("xenithium:kv_capacity_errors_total", "counter", "Requests a prefill call refused because their position + rows passed the slot's KV (failed alone with a 400).",
