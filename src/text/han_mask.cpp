@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <ranges>
 
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/text/unicode.hpp"
@@ -658,6 +659,32 @@ std::vector<size_t> target_ends(const Text &x, size_t q) {
   return ends;
 }
 
+// Japanese, as target_ends: an answer in it needs kanji, and those are Han characters.
+std::vector<size_t> japanese_ends(const Text &x, size_t q) {
+  std::vector<size_t> ends;
+  if (q >= x.n() || !word(x.t[q]) || (q > 0 && word(x.t[q - 1])) || negated_before(x.t, q)) return ends;
+  const auto lit_word = [&](size_t p, View s) { return x.t.compare(p, s.size(), s) == 0 && (p + s.size() >= x.n() || !word(x.t[p + s.size()])); };
+  const size_t w1e = x.word_end(q);
+  const View w1 = x.t.substr(q, w1e - q);
+  const size_t p = x.ws1(w1e);
+  if (p != std::u32string::npos) {
+    if (w1 == U"на" && lit_word(p, U"японски") &&
+        x.tail_ok(p + 7, U'-', {U"език", U"езика", U"йероглифи", U"символи", U"моля", U"ли", U"също", U"сега", U"отново", U"пак"}))
+      ends.push_back(p + 7);
+    if (w1 == U"с" || w1 == U"със")
+      for (const View s : {View(U"канджи"), View(U"японски йероглифи"), View(U"японски символи"), View(U"японски знаци")})
+        if (lit_word(p, s)) ends.push_back(p + s.size());
+    if ((w1 == U"in" || w1 == U"into" || w1 == U"to") && lit_word(p, U"japanese") &&
+        x.tail_ok(p + 8, 0, {U"please", U"language", U"script", U"characters", U"too", U"only", U"instead", U"again", U"now", U"and", U"then", U"as", U"for", U"with"}))
+      ends.push_back(p + 8);
+    if (w1 == U"in" || w1 == U"into" || w1 == U"to" || w1 == U"with" || w1 == U"using")
+      for (const View s : {View(U"kanji"), View(U"japanese characters")})
+        if (lit_word(p, s)) ends.push_back(p + s.size());
+  }
+  if (lit_word(q, U"по-японски")) ends.push_back(q + 10);
+  return ends;
+}
+
 bool is_clause_punct(char32_t c) { return c == U'.' || c == U'!' || c == U'?' || c == U';' || c == U':' || c == U','; }
 
 // the tail of the line-only form: \s*(?:,?\s*(?:моля|please))?\s*[.!?]*\s*$
@@ -692,7 +719,31 @@ bool negated_before(std::u32string_view t, size_t q) {
   return false;
 }
 
-bool asked_for_chinese(std::string_view utf8) {
+namespace {
+
+// A question for the characters themselves: "what is" / "what's" / "какъв е" / "кой е" or an opener, then one of `names`
+// ("kanji for") in the same clause. "What is ... in Chinese" alone is no ask: people also ask why an answer came in Chinese.
+bool asks_characters(const Text &x, size_t p, std::initializer_list<View> names) {
+  std::vector<size_t> ends = opener_ends(x, p);
+  if (p < x.n() && word(x.t[p])) {
+    const size_t e = x.word_end(p), q = x.ws1(e);
+    const View w = x.t.substr(p, e - p);
+    if (w == U"what" && e + 1 < x.n() && (x.t[e] == U'\'' || x.t[e] == U'’') && x.is_word(e + 1, U"s")) ends.push_back(e + 2);
+    if (q != std::u32string::npos && ((w == U"what" && (x.is_word(q, U"is") || x.is_word(q, U"are"))) || ((w == U"какъв" || w == U"кой") && x.is_word(q, U"е"))))
+      ends.push_back(x.word_end(q));
+  }
+  for (const size_t e : ends)
+    for (size_t q = e; q < x.n() && q <= e + 80 && !(x.t[q] == U'\n' || x.t[q] == U'.' || x.t[q] == U'!' || x.t[q] == U'?' || x.t[q] == U';' || x.t[q] == U':' || x.t[q] == U','); ++q)
+      if (word(x.t[q]) && !word(x.t[q - 1]))
+        for (const View s : names)
+          if (x.t.compare(q, s.size(), s) == 0 && (q + s.size() >= x.n() || !word(x.t[q + s.size()]))) return true;
+  return false;
+}
+
+// The ask of the pattern above for one language: target = its ends at a position; characters = what a question for its
+// characters names.
+template <class Target>
+bool asked(std::string_view utf8, const Target &target, std::initializer_list<View> characters) {
   std::u32string raw;
   uc::decode_utf8(utf8, raw);
   const std::u32string low = lower_of(raw);
@@ -704,10 +755,11 @@ bool asked_for_chinese(std::string_view utf8) {
   for (const size_t s : starts) {
     const size_t p = x.skip_ws(s);
     for (const size_t fp : filler_ends(x, p)) {
+      if (asks_characters(x, fp, characters)) return true;
       for (const size_t e : opener_ends(x, fp)) {
         for (size_t k = 0; k <= 80; ++k) {  // [^.!?;:,\n]{0,80}? then the target
           const size_t q = e + k;
-          if (!target_ends(x, q).empty()) return true;
+          if (!target(x, q).empty()) return true;
           if (q >= low.size() || is_clause_punct(low[q]) || low[q] == U'\n') break;
         }
       }
@@ -718,8 +770,55 @@ bool asked_for_chinese(std::string_view utf8) {
     if (s != 0 && low[s - 1] != U'\n') continue;
     const size_t p = x.skip_ws(s);
     for (const size_t fp : filler_ends(x, p))
-      for (const size_t te : target_ends(x, fp))
+      for (const size_t te : target(x, fp))
         if (only_tail(x, te)) return true;
+  }
+  return false;
+}
+
+// Two kana letters in a row: Japanese text (one alone is an emoticon's).
+bool has_kana_text(std::string_view utf8) {
+  std::u32string t;
+  uc::decode_utf8(utf8, t);
+  const auto letter = [](char32_t c) { return (c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FA) || (c >= 0xFF66 && c <= 0xFF9D); };
+  for (size_t i = 1; i < t.size(); ++i)
+    if (letter(t[i - 1]) && letter(t[i])) return true;
+  return false;
+}
+
+// Han in what a schema makes the answer hold word for word: enum and const strings, property names (not descriptions).
+bool schema_has_han(const json::Value &s, int depth) {
+  constexpr int kMaxDepth = 64;
+  if (depth > kMaxDepth) return false;
+  const auto text = [](const json::Value &v) { return v.is_string() && has_han(v.str); };
+  if (s.is_array()) return std::ranges::any_of(s.arr, [&](const json::Value &v) { return schema_has_han(v, depth + 1); });
+  for (const auto &[key, v] : s.obj) {
+    if (key == "const" && text(v)) return true;
+    if (key == "enum" && std::ranges::any_of(v.arr, text)) return true;
+    if (key == "properties" && std::ranges::any_of(v.obj, [](const auto &p) { return has_han(p.first); })) return true;
+    if (schema_has_han(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+bool asked_for_chinese(std::string_view utf8) {
+  return asked(utf8, target_ends, {U"chinese character for", U"chinese characters for", U"hanzi for", U"китайския йероглиф за", U"китайският йероглиф за"});
+}
+bool asked_for_japanese(std::string_view utf8) {
+  return asked(utf8, japanese_ends, {U"japanese character for", U"japanese characters for", U"kanji for", U"японския йероглиф за", U"японският йероглиф за"});
+}
+
+bool format_has_han(const json::Value &request) {
+  const auto choices = [](const json::Value *c) { return c && std::ranges::any_of(c->arr, [](const json::Value &v) { return v.is_string() && has_han(v.str); }); };
+  const json::Value *so = request.get_object("structured_outputs");
+  if (choices(request.get_array("guided_choice")) || choices(so ? so->get_array("choice") : nullptr)) return true;
+  for (const json::Value *schema : {request.get("guided_json"), so ? so->get("json") : nullptr, request.get("response_format")}) {
+    if (!schema) continue;
+    json::Value parsed;
+    if (schema->is_string() && json::parse(schema->str, parsed)) schema = &parsed;
+    if (schema_has_han(*schema, 0)) return true;
   }
   return false;
 }
@@ -728,6 +827,8 @@ const char *auto_rule(const json::Value &messages) {
   const std::string text = latest_user_text(messages);
   if (has_han(text)) return "auto-latest-user-han";
   if (asked_for_chinese(text)) return "auto-asked-chinese";
+  if (has_kana_text(text)) return "auto-latest-user-kana";
+  if (asked_for_japanese(text)) return "auto-asked-japanese";
   return nullptr;
 }
 

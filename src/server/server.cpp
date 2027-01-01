@@ -796,7 +796,8 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<uint64_t, uint64_t> late_by_engine;
 
   // The Han mask's decisions (Config::cjk_mask): requests masked, and unmasked by the rule that said so.
-  static constexpr const char* kCjkRules[] = {"explicit", "default-off", "auto-latest-user-han", "auto-asked-chinese", "auto-prompt-han"};
+  static constexpr const char* kCjkRules[] = {"explicit", "default-off", "auto-latest-user-han", "auto-asked-chinese", "auto-prompt-han",
+                                               "auto-latest-user-kana", "auto-asked-japanese", "auto-format-han"};
   std::atomic<uint64_t> cjk_on{0}, cjk_off[std::size(kCjkRules)] = {};
   std::mutex cjk_log_mu;  // the rate limit of the log line: 5 per 10 s window, the excess counted
   std::chrono::steady_clock::time_point cjk_window = {};
@@ -3356,7 +3357,7 @@ struct Server::Impl final : core::EventSink {
       const char* name = "xenithium:cjk_mask_off_total";
       s += "# HELP ";
       s += name;
-      s += " Requests the Han mask was off for, by the rule that said so (explicit, default-off, auto-latest-user-han, auto-asked-chinese, auto-prompt-han).\n# TYPE ";
+      s += " Requests the Han mask was off for, by the rule that said so (explicit, default-off, auto-latest-user-han, auto-asked-chinese, auto-prompt-han, auto-latest-user-kana, auto-asked-japanese, auto-format-han).\n# TYPE ";
       s += name;
       s += " counter\n";
       for (size_t k = 0; k < std::size(kCjkRules); ++k) {
@@ -3619,7 +3620,8 @@ struct Server::Impl final : core::EventSink {
     }
     if (!cfg.cjk_mask) return true;
     const text::han::Decision d =
-        chat ? text::han::decide_chat(cjk_default(), flag, r.get("messages"))
+        !flag && cjk_default() == text::han::Mode::automatic && text::han::format_has_han(r) ? text::han::Decision{false, "auto-format-han"}
+        : chat ? text::han::decide_chat(cjk_default(), flag, r.get("messages"))
              : text::han::decide_prompt(cjk_default(), flag,
                                         cfg.cjk_mask_set && cfg.cjk_mask_set->prompt_has_han(prompt.data(), prompt.size()));
     sp.cjk_mask = d.mask;

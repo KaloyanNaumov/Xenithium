@@ -230,6 +230,31 @@ void test_asks() {
     CHECK(!han::asked_for_chinese(t), "talk about Chinese, not a request: %s", t);
     CHECK(mask_on(user(t)), "the mask stays on: %s", t);
   }
+  // Japanese is written with kanji, and those are Han characters: an ask for it lifts the mask too
+  const char *japanese[] = {"Translate to Japanese: good morning, how are you?", "How do you say 'water' in Japanese?", "Write my name in kanji", "Преведи го на японски",
+                            "Отговори ми по-японски, моля", "Можеш ли да ми го напишеш на японски?", "What is the kanji for water?", "In Japanese, please."};
+  for (const char *t : japanese) {
+    CHECK(han::asked_for_japanese(t) && !han::asked_for_chinese(t), "an ask for Japanese: %s", t);
+    CHECK(!mask_on(user(t)) && std::string(rule_of(user(t))) == "auto-asked-japanese", "an ask for Japanese turns the mask off: %s", t);
+  }
+  for (const char *t : {"What is the Chinese character for water?", "What's the hanzi for tea", "Покажи ми китайския йероглиф за вода", "Какъв е китайският йероглиф за вода?"})
+    CHECK(han::asked_for_chinese(t) && !mask_on(user(t)), "a question for the character itself: %s", t);
+  CHECK(!mask_on(user("ありがとうって言って")) && std::string(rule_of(user("ありがとうって言って"))) != "", "the user writes Japanese");
+  CHECK(std::string(rule_of(user("これをもっとやさしくして"))) == "auto-latest-user-kana", "kana alone is Japanese");
+  for (const char *t : {"Why do you write in Japanese?", "Don't answer in Japanese.", "What is the reason you answered in Chinese?", "Write a story set in Japanese mountains",
+                        "Why is there a Chinese character for no reason in your answer?", "Разкажи ми за японски автомобили", "ok ¯\\_(ツ)_/¯", "Преведи от японски на български: konnichiwa"})
+    CHECK(mask_on(user(t)), "no ask for Japanese or for a character: %s", t);
+  const auto request = [](const char *s) {
+    json::Value v;
+    CHECK(json::parse(s, v), "a request parses: %s", s);
+    return v;
+  };
+  for (const char *t : {R"({"guided_choice":["正面","负面"]})", R"({"structured_outputs":{"choice":["a","负面"]}})", R"({"guided_json":"{\"enum\":[\"正面\"]}"})",
+                        R"({"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"名字":{"type":"string"}}}}}})",
+                        R"({"response_format":{"type":"json_schema","json_schema":{"schema":{"properties":{"k":{"anyOf":[{"const":"正面"}]}}}}}})"})
+    CHECK(han::format_has_han(request(t)), "the answer has to hold Han: %s", t);
+  for (const char *t : {R"({"guided_choice":["yes","no"]})", R"({"guided_json":{"type":"string","description":"正面"}})", R"({"messages":[{"role":"system","content":"正面"}]})", "{}"})
+    CHECK(!han::format_has_han(request(t)), "the format asks for no Han: %s", t);
   // more Bulgarian / English turns the mask must leave on (no Han, no ask)
   const char *plain[] = {"Здравей, как си?", "Как да го закрепя?", "Ако да, как се монтира?", "Hello, how are you?", "Write a poem about the sea.",
                          "Translate this into Bulgarian.", "Преведи това на английски.", "Говори ми за Китай.", "Give me a summary of the Chinese Room argument."};

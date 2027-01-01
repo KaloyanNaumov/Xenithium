@@ -286,9 +286,10 @@ end running requests: whoever drains it stops it (the console's launcher when id
   `param: cjk_mask`) and it wins over `XEN_CJK_MASK_DEFAULT`. With `true` the target's picks of that request never take a
   token that holds a Han character; the device still picks (no host copy of the logits). With `auto`, a chat request is
   masked unless the user's latest message, in the user's own words (blocks an agent client injects into the turn are cut
-  first), carries Han or asks in words for Chinese; earlier turns, system and developer turns and tool rows never count. A
+  first), carries Han or kana or asks in words for Chinese or Japanese (kanji are Han characters), or the request's own output
+  format (enum and const values, choices, property names) holds Han; earlier turns, system and developer turns and tool rows never count. A
   `/v1/completions` request in `auto` is masked unless its prompt tokens may carry Han. `/metrics` adds
-  `xenithium:cjk_mask_requests_total`, `xenithium:cjk_mask_off_total{rule="explicit|default-off|auto-latest-user-han|auto-asked-chinese|auto-prompt-han"}`
+  `xenithium:cjk_mask_requests_total`, `xenithium:cjk_mask_off_total{rule="explicit|default-off|auto-latest-user-han|auto-asked-chinese|auto-prompt-han|auto-latest-user-kana|auto-asked-japanese|auto-format-han"}`
   and the gauge `xenithium:cjk_mask_denied_ids`; the log names the rule of an unmasked request (never its text), at most five lines per ten seconds.
   With the mask off at the launch the field is checked and ignored.
 
