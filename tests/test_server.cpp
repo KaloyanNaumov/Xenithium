@@ -7958,6 +7958,12 @@ void test_cjk_mask(const std::string &tokdir) {
                count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"auto-prompt-han\"}") == 1 &&
                count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"default-off\"}") == 0,
            "cjk mask: /metrics counts the unmasked ones by rule");
+    expect(ask(s, "/v1/chat/completions", chat_body("Translate to Japanese: good morning"), st) == 0 && ask(s, "/v1/chat/completions", chat_body("これをもっとやさしくして"), st) == 0 &&
+               ask(s, "/v1/chat/completions", chat_body("What is the Chinese character for water?"), st) == 0,
+           "cjk mask: auto, an ask for Japanese, a turn in kana and a question for a character are not masked");
+    const std::string labels = "\"guided_choice\":[\"正面\",\"负面\"]";
+    expect(ask(s, "/v1/chat/completions", chat_body("Classify: good", labels), st) == 0 && ask(s, "/v1/chat/completions", chat_body("Classify: good", labels + ",\"cjk_mask\":true"), st) == 1,
+           "cjk mask: auto, a format that holds Han is not masked; the request's own flag still wins");
     expect(count_of("xenithium:cjk_mask_denied_ids{model_name=\"test-model\"}") == 6, "cjk mask: /metrics reports the denied ids");
   }
   {  // the launch default on / off

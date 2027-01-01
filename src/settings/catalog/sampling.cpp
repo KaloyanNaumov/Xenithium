@@ -191,8 +191,9 @@ constexpr Setting kEntries[] = {
      .needs = {Capability::han_mask}, .unsupported = Unsupported::refused, .output = Output::numerics, .stub_reads = true,
      .brief = "Whether a request that sends no `cjk_mask` gets the Han mask (needs `XEN_CJK_MASK` 1).\n"
          "\n"
-         "`auto`  yes, unless the user's latest message carries Han or asks in words for Chinese (Bulgarian and English; earlier turns, system "
-         "and developer turns, tool rows and blocks an agent client injects into the turn do not count)\n"
+         "`auto`  yes, unless the user's latest message carries Han or kana or asks in words for Chinese or Japanese (Bulgarian and "
+         "English; earlier turns, system and developer turns, tool rows and blocks an agent client injects into the turn do not count), or the request's "
+         "own output format (enum values, choices, property names) holds Han\n"
          "`on`  always\n"
          "`off`  never\n"
          "\n"
