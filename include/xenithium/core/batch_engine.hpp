@@ -6,8 +6,8 @@
 //   1. take new submits and cancels (a cancel frees its slot at once);
 //   2. drop requests past the queue deadline, admit waiting requests into free slots (the
 //      admission policy: fifo or sjf, core/admission.hpp);
-//   3. one prefill call for the admitted request with the fewest prompt tokens left (shortest
-//      remaining first, so prompts finish one after another instead of all at the end).
+//   3. one prefill call: the admitted requests with at most 512 prompt tokens left in the order they came, then the
+//      one with the fewest left (so prompts finish one after another instead of all at the end; pfplan::shorter).
 //      While other requests decode, the call is sized to the stall budget (prefill_stall_ms): the
 //      decoding streams wait at most about that long per loop. With max_num_batched_tokens the call is instead
 //      the loop's token budget less the decode rows, and with max_num_partial_prefills above 1 the prompts in flight
@@ -604,8 +604,8 @@ struct BatchConfig {
   // takes max_num_batched_tokens less the rows of the loop's decode step (a token and its drafts per stream), whole
   // quanta, and replaces the stall budget's time sizing. 0 = off: prefill_stall_ms sizes the call.
   int max_num_batched_tokens = 0;
-  // The prompts in flight at once: this many (the ones with the fewest tokens left) take the calls in turn, the one
-  // served longest ago first. 1 = the prompt with the fewest tokens left runs to its end.
+  // The prompts in flight at once: this many (small ones as they came, then those with the fewest tokens left) take the
+  // calls in turn, the one served longest ago first. 1 = the first of them runs to its end.
   int max_num_partial_prefills = 1;
   // A prompt longer than this takes at most this many rows per call beside decoding. 0 = off.
   int long_prefill_token_threshold = 0;

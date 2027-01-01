@@ -71,6 +71,7 @@ class SharedModel final : public core::StepModel {
   void prefill(int s, const int32_t *t, int n, int32_t) override {
     work(prefill_layers());
     at(s).insert(at(s).end(), t, t + n);
+    reads_.push_back(n);
     result_ = s;
   }
   void prefill_begin(int s, const int32_t *t, int n, int32_t) override { begin_call({core::StepModel::PrefillSeg{s, t, n}}); }
@@ -87,6 +88,7 @@ class SharedModel final : public core::StepModel {
     if (left_ > 0) return false;
     for (const auto &[s, rows] : call_) {
       at(s).insert(at(s).end(), rows.begin(), rows.end());
+      reads_.push_back(static_cast<int>(rows.size()));
       result_ = s;
     }
     call_.clear();
@@ -150,6 +152,7 @@ class SharedModel final : public core::StepModel {
   }
 
   std::function<void()> on_part;  // called once, on the engine thread, after the first part of a shared call that has more to come
+  const std::vector<int> &reads() const { return reads_; }  // the rows of every prompt read, in order (after the engine stopped)
   int shared_calls() const { return shared_calls_; }
   int shared_members() const { return shared_members_; }
 
@@ -167,6 +170,7 @@ class SharedModel final : public core::StepModel {
   std::vector<std::pair<int, std::vector<int32_t>>> call_;
   int left_ = 0, result_ = 0, shared_calls_ = 0, shared_members_ = 0;
   std::vector<int32_t> picks_;
+  std::vector<int> reads_;
   std::map<int, std::vector<int32_t>> snaps_;
   int next_snap_ = 0;
   std::mutex mu_;
@@ -274,10 +278,39 @@ void test_cancel(int pad, int leaver, bool retry) {
   e.stop();
 }
 
+// Small prompts that wait together are read as they came, one call each: the longest of them first when it came first.
+void test_small_prompts_by_arrival() {
+  SharedModel m(1);
+  core::BatchConfig bc;
+  bc.eos_ids = {kEos};
+  bc.log_interval_s = 0;
+  bc.adaptive_depth = false;
+  core::BatchEngine e(m, bc);
+  Collect sink;
+  e.start(&sink);
+  e.submit(1, text(70, 2), greedy(2000));
+  m.hold();
+  const std::vector<int> lens{900, 450, 130, 100, 110};
+  for (size_t i = 0; i < lens.size(); ++i) {
+    auto p = text(lens[i], 60 + static_cast<uint32_t>(i));
+    p[0] = static_cast<int32_t>(1 + i);
+    e.submit(10 + i, p, greedy(4));
+  }
+  m.release();
+  for (size_t i = 0; i < lens.size(); ++i) sink.wait(10 + i);
+  e.cancel(1);
+  sink.wait(1);
+  e.stop();
+  std::string got;
+  for (const int n : m.reads()) got += " " + std::to_string(n);
+  expect(m.reads() == std::vector<int>({70, 450, 130, 100, 110, 900}), "small prompts: read in the order they came, the 900-token one after them (" + got + " )");
+}
+
 }  // namespace
 
 int main() {
   try {
+    test_small_prompts_by_arrival();
     for (const int pad : {1, 64})
       for (const int leaver : {0, 1})
         for (const bool retry : {true, false}) test_cancel(pad, leaver, retry);

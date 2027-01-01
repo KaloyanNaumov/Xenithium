@@ -199,6 +199,23 @@ int main() {
     expect(capped.max_rows == 512, "the simulated 32K prompt reads 512 rows per call");
   }
 
+  // ---- small prompts that keep coming ----------------------------------------------------------------------------------
+  {
+    // a 450-token prompt and two of 100 tokens, then another of 100 each time one is read, for 60 s (they come as fast as they are read)
+    std::vector<size_t> lens{450, 100, 100};
+    std::vector<double> at{0, 0, 0};
+    for (double t = 1; t < 60000; t += kFixedMs + 100 * kRowMs + kStepMs) lens.push_back(100), at.push_back(t);
+    const Run r = simulate(policy(0), 2, lens, 0, 100, at);
+    expect(r.p[0].first_token_ms < 1000, "small prompts: one of 450 tokens is not passed by the shorter ones that come after it (first token after " +
+                                             std::to_string(static_cast<int>(r.p[0].first_token_ms)) + " ms of a 60 s stream)");
+    double worst = 0;
+    for (size_t i = 1; i < lens.size(); ++i) worst = std::max(worst, r.p[i].first_token_ms - at[i]);
+    expect(worst < 1000, "small prompts: none of the stream waits a second (" + std::to_string(static_cast<int>(worst)) + " ms at most)");
+    const pf::Waiter small_late{90, 90, 9, 0}, small_early{512, 512, 3, 0}, over{513, 513, 1, 0}, tail{20000, 300, 2, 0};
+    expect(pf::plan(policy(0), 10, {over, small_late, small_early}).index == 2, "small prompts: by admission, and before one of 513 tokens that came first");
+    expect(pf::plan(policy(0), 10, {small_late, small_early, tail}).index == 2, "small prompts: the last 300 tokens of a long prompt are one, at the long prompt's own admission");
+  }
+
   // ---- the plan's edges -----------------------------------------------------------------------------------------------
   {
     expect(pf::plan(policy(1024), 10, {}).index == -1, "plan: no waiting prompt, no call");

@@ -77,10 +77,13 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_MAX_NUM_PARTIAL_PREFILLS", .flag = "--max-num-partial-prefills", .label = "Prompts in flight", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 64, .choices = kMaxNumPartialPrefillsChoices}, .bind = bind<&serve::Options::max_num_partial_prefills>(), .unit = "prompts",
      .value_hint = "N",
-     .brief = "How many waiting prompts are read at once: this many (the ones with the fewest tokens left) take the prefill calls in turn, the one "
+     .brief = "How many waiting prompts are read at once: this many take the prefill calls in turn, the one "
          "served longest ago first, so their first tokens come close together. vLLM's `max_num_partial_prefills`.\n"
          "\n"
-         "`1`  the prompt with the fewest tokens left is read to its end, then the next: first tokens one after another\n"
+         "Which ones: prompts with 512 tokens or fewer left come first, in the order they arrived; then those with the fewest tokens left. A long prompt "
+         "waits as long as small ones arrive as fast as they are read.\n"
+         "\n"
+         "`1`  the first of them is read to its end, then the next: first tokens one after another\n"
          "`4`  four prompts in turn\n"
          "\n"
          "Gives (more): + a short prompt is not held up by a long one; + first tokens of equal prompts arrive together.\n"

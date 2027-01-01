@@ -828,7 +828,7 @@ std::vector<CtlParam> BatchEngine::ctl_build() const {
   }
   add(ctl_param("sched.long_prefill_token_threshold", "int", sv, "A prompt longer than this takes at most this many rows per call beside decoding. 0 = off.", ci(cfg_.long_prefill_token_threshold),
                 "tokens", 0, std::max<int64_t>(m_.capacity(), 1)));
-  add(ctl_param("sched.max_num_partial_prefills", "int", sv, "Prompts in flight at once, taking the prefill calls in turn (1: the shortest runs to its end).", ci(cfg_.max_num_partial_prefills), "prompts", 1, 64));
+  add(ctl_param("sched.max_num_partial_prefills", "int", sv, "Prompts in flight at once, taking the prefill calls in turn (1: the first in the order, small prompts as they came and then the shortest, runs to its end).", ci(cfg_.max_num_partial_prefills), "prompts", 1, 64));
   add(ctl_param("sched.prefill_stall_ms", "float", sv, "While any request decodes a prefill call is sized to take about this long. 0 = off.", cr(cfg_.prefill_stall_ms), "ms", 0, 60000));
   add(ctl_param("sched.prefill_part_ms", "float", sv, "A short prompt whose call is predicted longer than this runs in parts of whole layers with a decode step between. 0 = off.", cr(cfg_.prefill_part_ms), "ms", 0, 60000));
   add(ctl_param("sched.max_decode_gap_ms", "float", sv,
@@ -4246,13 +4246,19 @@ void BatchEngine::loop() {
     // submit's ms the call's time already holds.
     clock::time_point ovl_t0{};
     double ovl_submit_ms = 0;
-    // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
-    //    admitted); sized to the stall budget while other requests decode
+    // 3. one prefill call: the small prompts as they were admitted, then the one with the
+    //    fewest tokens left (pfplan::shorter); sized to the stall budget while other requests decode
     {
       const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
       size_t best = active_.size();
       bool decoding = false;
       int dec_rows = 0;  // the rows the loop's decode step carries: a token and its drafts per decoding request
+      const auto waiter = [](const Req &r) {
+        return pfplan::Waiter{r.prompt.size(), r.prompt.size() - r.prefilled,
+                              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(r.t_admit.time_since_epoch()).count()), r.pf_served};
+      };
+      std::vector<pfplan::Waiter> ws;  // the prompts not read yet, and where they are in active_
+      std::vector<size_t> at;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         if (r.prefilled == r.prompt.size()) {
@@ -4260,27 +4266,13 @@ void BatchEngine::loop() {
           if (r.next >= 0) dec_rows += 1 + static_cast<int>(r.drafts.size());
           continue;
         }
-        if (best == active_.size()) best = i;
-        else {
-          const Req &b = *active_[best];
-          const size_t lr = r.prompt.size() - r.prefilled, lb = b.prompt.size() - b.prefilled;
-          if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
-        }
+        ws.push_back(waiter(r));
+        at.push_back(i);
       }
-      // --max-num-partial-prefills above 1: the prompts in flight take the calls in turn (core/prefill_plan.hpp)
+      // the order of the calls, and with --max-num-partial-prefills above 1 the prompts in flight that take them in turn (core/prefill_plan.hpp)
       const pfplan::Policy pfp{cfg_.max_num_batched_tokens, cfg_.max_num_partial_prefills, cfg_.long_prefill_token_threshold,
                                std::max(1, m_.prefill_chunk()), kPfQuantum};
-      if (best < active_.size() && pfp.max_partial > 1) {
-        std::vector<pfplan::Waiter> ws;
-        std::vector<size_t> at;
-        for (size_t i = 0; i < active_.size(); ++i) {
-          const Req &r = *active_[i];
-          if (r.prefilled == r.prompt.size()) continue;
-          ws.push_back({r.prompt.size(), r.prompt.size() - r.prefilled, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(r.t_admit.time_since_epoch()).count()), r.pf_served});
-          at.push_back(i);
-        }
-        best = at[static_cast<size_t>(pfplan::pick(pfp, ws))];
-      }
+      if (!ws.empty()) best = at[static_cast<size_t>(pfplan::pick(pfp, ws))];
       if (!decoding) recent_steps_ = 0;  // the part length follows the steps of the current decoding streams only
       // The call's tail: the prompt's position advances; the last prompt row gives the first token.
       // ms: the model's call alone (the parts' sum of a split call). The first token's sampling and the first drafts
@@ -4566,9 +4558,7 @@ void BatchEngine::loop() {
             for (size_t k = 0; k < active_.size(); ++k)
               if (k != i && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
             std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
-              const Req &x = *active_[a], &y = *active_[b];
-              const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
-              return lx != ly ? lx < ly : x.t_admit != y.t_admit ? x.t_admit < y.t_admit : a < b;
+              return pfplan::shorter(waiter(*active_[a]), a, waiter(*active_[b]), b);  // the order the calls of one take
             });
             const int pad = std::max(1, m_.prefill_merge_pad()), cap = m_.prefill_merge_rows();
             int total = n;
