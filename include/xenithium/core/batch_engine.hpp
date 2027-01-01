@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -355,6 +356,10 @@ class StepModel {
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
+  // The live expert exchange: why none runs (empty: one does), and holding it. Paused, no new round starts (one that
+  // started is finished); the reads made meanwhile are not counted when it goes on. Called between steps.
+  virtual std::string expert_exchange_missing() const { return "this model has no expert exchange"; }
+  virtual void pause_expert_exchange(bool paused) { (void)paused; }
   // KV lending (qwen38). kv_blocks_lend(slot): the slot holds KV pages above the lend keep (they keep lent
   // experts out of VRAM); kv_reserve_lends(slot, tokens): that reservation would give lent experts back.
   virtual bool kv_blocks_lend(int slot) const { (void)slot; return false; }
@@ -549,6 +554,8 @@ class BatchEngine final : public Engine {
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
+  std::optional<Controls> controls() const override;
+  uint64_t control(const ControlValues &next) override;
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
   // loop one after another (a wave's requests submitted together, the next wave once all finished),
@@ -858,10 +865,11 @@ class BatchEngine final : public Engine {
   EventSink *sink_ = nullptr;
   std::thread thread_;
 
-  std::mutex mu_;  // the inbox and stop_
+  mutable std::mutex mu_;  // the inbox, the controls and stop_
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  Controls ctl_;
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;
@@ -947,6 +955,14 @@ class BatchEngine final : public Engine {
   void inputs_drop(uint64_t id);       // id leaves (cancel, preemption): the work pending for it is dropped
   void pf_group_read();
   bool pf_group_leave(uint64_t id);
+  // Runtime controls. take_control: the step thread, between two steps.
+  [[nodiscard]] bool control_waits() const { return ctl_.applied_revision != ctl_.revision; }  // under mu_
+  void take_control(const ControlValues &v);
+  // The model's depths under draft_cap_.
+  static constexpr int kNoDraftCap = std::numeric_limits<int>::max();
+  int draft_cap_ = kNoDraftCap;  // the most drafts a request verifies per step (ControlValues)
+  [[nodiscard]] int draft_depth(int sequences) const { return std::min(m_.draft_depth(sequences), draft_cap_); }
+  [[nodiscard]] int wide_depth() const { return m_.wide_depth() <= draft_cap_ ? m_.wide_depth() : 0; }
   // sampling workers
   struct Pool;
   std::unique_ptr<Pool> pool_;

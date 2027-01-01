@@ -313,6 +313,26 @@ struct ModelInfo {
   std::optional<std::vector<std::string>> steering;
 };
 
+// What an operator may change while the engine serves (POST /xenithium/v1/control).
+struct ControlValues {
+  double prefill_stall_ms = 0;  // BatchConfig's
+  double prefill_part_ms = 0;
+  bool drafting = true;       // false: no drafts of any source; the drafter stays loaded and follows the requests
+  int max_draft_tokens = 0;   // the most drafts a request verifies per step while drafting (0 without a drafter)
+  bool exchange_paused = false;  // no new round of the expert exchange
+  bool operator==(const ControlValues &) const = default;
+};
+
+// The controls of an engine that has them: the limits are fixed from start() on, so a caller can judge a change before
+// asking for it.
+struct Controls {
+  ControlValues start;  // as start() found them
+  ControlValues asked;  // after the last change asked for
+  uint64_t revision = 0, applied_revision = 0;  // that change, and the last one the step thread took
+  int draft_tokens_limit = 0;    // 0: no drafter
+  std::string exchange_missing;  // why no expert exchange runs; empty: one does
+};
+
 class Engine {
  public:
   virtual ~Engine() = default;
@@ -326,6 +346,10 @@ class Engine {
   // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
   // caller never waits on a step). An engine that does not report slots returns none.
   virtual std::vector<SlotInfo> slots() const { return {}; }
+  // Runtime controls; nullopt: this engine has none. control() asks for `next` as a whole (within the limits above) and
+  // returns its revision; the step thread takes it between two steps, at once when it is idle. The caller never waits.
+  virtual std::optional<Controls> controls() const { return std::nullopt; }
+  virtual uint64_t control(const ControlValues& next) { (void)next; return 0; }
 };
 
 }  // namespace xenithium::core

@@ -205,6 +205,8 @@ class StepModelAdapter final : public core::StepModel {
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
   bool kv_reserve(int slot, int64_t tokens) override { return m_.kv_reserve(slot, tokens); }
   void kv_release(int slot) override { m_.kv_release(slot); }
+  std::string expert_exchange_missing() const override { return m_.exchange_stats().on ? std::string() : m_.load_stats().exchange; }
+  void pause_expert_exchange(bool paused) override { m_.pause_exchange(paused); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(budget);

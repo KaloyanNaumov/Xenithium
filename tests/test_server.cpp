@@ -1439,6 +1439,11 @@ class FakeModel final : public core::StepModel {
   int verify_us = 0, verify_us_row = 0, one_row_verifies = 0, verifies = 0;
   double spec_cost(int n, int rows) const override { return verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * n * rows : 0; }
   int accepts = 0;
+  // The expert exchange as the engine sees it: why it has none (empty: it has), and the last pause asked for.
+  std::string exchange_missing = "off in the test";
+  std::atomic<int> exchange_paused{-1};
+  std::string expert_exchange_missing() const override { return exchange_missing; }
+  void pause_expert_exchange(bool paused) override { exchange_paused = paused; }
   // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call)
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
@@ -9620,6 +9625,221 @@ void test_loopback_admin(const std::string &tokdir) {
   }
 }
 
+// Runtime controls in the engine: a change is taken between two steps, also by an idle engine; drafting off, short and on
+// again beside running requests, with every token as without a drafter.
+void test_controls_engine() {
+  const auto until = [](const std::function<bool()> &ok) {
+    for (int i = 0; i < 5000 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return ok();
+  };
+  const auto taken = [&](const core::BatchEngine &e) { return until([&] { const auto c = e.controls(); return c->applied_revision == c->revision; }); };
+  constexpr int kRequests = 3, kTokens = 1200;
+  const auto requests = [&](core::BatchEngine &e) {
+    for (int i = 0; i < kRequests; ++i) {
+      core::SamplingParams p;
+      p.temperature = i == 1 ? 0.8f : 0.0f;
+      p.has_seed = true, p.seed = 5 + i;
+      p.ignore_eos = true;
+      p.max_tokens = kTokens;
+      e.submit(static_cast<uint64_t>(1 + i), prompt_of(60 + i, 20 + 7 * i), p);
+    }
+  };
+  std::map<uint64_t, std::vector<int32_t>> plain;
+  {
+    FakeModel fm(4, 4096, 64, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    expect(e.controls()->draft_tokens_limit == 0, "controls: an engine without a drafter says so");
+    requests(e);
+    c.wait(kRequests, 60);
+    e.stop();
+    plain = c.toks;
+  }
+  for (const bool tree : {false, true}) {
+    const std::string who = tree ? "controls (draft trees): " : "controls: ";
+    FakeModel fm(4, 4096, 64, kVocab);
+    fm.depth = 7;
+    fm.rows_max = 32;
+    fm.tree = tree;
+    fm.copy_period = 0;
+    fm.verify_us = 200;
+    fm.exchange_missing.clear();
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.lookup = 4;
+    bc.prefill_stall_ms = 100;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::ControlValues v = e.controls()->start;
+    expect(e.controls()->draft_tokens_limit == 7 && v.max_draft_tokens == 7 && v.drafting && v.prefill_stall_ms == 100 && e.controls()->revision == 0,
+           who + "the start's values are the configuration's");
+    v.exchange_paused = true;
+    const uint64_t first = e.control(v);
+    expect(first == 1 && taken(e) && fm.exchange_paused == 1, who + "an idle engine takes a change at once");
+    requests(e);
+    const auto drafted = [&] { return e.stats().spec_draft_tokens; };
+    const auto made = [&] { return e.stats().generation_tokens; };
+    const bool before = until([&] { return drafted() > 50; });
+    v.drafting = false;
+    e.control(v);
+    const bool off = taken(e);
+    const uint64_t d0 = drafted(), g0 = made();
+    until([&] { return made() > g0 + 60; });
+    const uint64_t d1 = drafted(), g1 = made();
+    v.drafting = true, v.max_draft_tokens = 2, v.exchange_paused = false;
+    e.control(v);
+    const bool shorter = taken(e);
+    const core::Stats s0 = e.stats();
+    until([&] { return drafted() > s0.spec_draft_tokens + 40; });
+    const core::Stats s1 = e.stats();
+    const double per_step = static_cast<double>(s1.spec_draft_tokens - s0.spec_draft_tokens) / static_cast<double>(std::max<uint64_t>(1, s1.spec_drafts - s0.spec_drafts));
+    v.max_draft_tokens = 7;
+    e.control(v);
+    const bool full = taken(e);
+    c.wait(kRequests, 60);
+    const uint64_t d2 = drafted();
+    e.stop();
+    expect(before && off && d1 == d0 && g1 > g0 + 60, who + "off, no step verifies a draft while tokens go on (" + std::to_string(g1 - g0) + " tokens, " + std::to_string(d1 - d0) + " drafts)");
+    expect(shorter && s1.spec_drafts > s0.spec_drafts && per_step <= 2, who + "at most 2 drafts a request and step (" + std::to_string(per_step) + ")");
+    expect(full && d2 > s1.spec_draft_tokens && fm.exchange_paused == 0, who + "on again, the drafter drafts");
+    expect(c.toks == plain, who + "every reply == the same request without a drafter");
+    expect(fm.errors == 0, who + "no slot misuse");
+  }
+  {  // the prompt's share: a longer stall budget gives longer calls from the next call on
+    FakeModel fm(2, 8192, 256, kVocab);
+    fm.pf_us_fixed = 2000, fm.pf_us_row = 50;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = 6;  // 64 rows
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.ignore_eos = true, p.temperature = 0, p.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), p);
+    until([&] { return e.stats().generation_tokens > 0; });
+    p.max_tokens = 1;
+    e.submit(2, prompt_of(9, 1000), p);
+    c.wait(1, 30);
+    core::ControlValues v = e.controls()->start;
+    v.prefill_stall_ms = 0;  // whole chunks
+    e.control(v);
+    const bool ok = taken(e);
+    e.submit(3, prompt_of(10, 1000), p);
+    c.wait(2, 30);
+    e.cancel(1);
+    c.wait(3, 30);
+    e.stop();
+    int most_before = 0, most_after = 0, rows = 0;
+    for (const auto &call : fm.pf_log) {
+      if (call.slot == 0) continue;
+      (rows < 1000 ? most_before : most_after) = std::max(rows < 1000 ? most_before : most_after, call.n);
+      rows += call.n;
+    }
+    expect(ok && most_before < 256 && most_after == 256, "controls: prefill_stall_ms takes effect at the next prompt call (" + std::to_string(most_before) + " rows a call, then " + std::to_string(most_after) + ")");
+  }
+}
+
+// GET and POST /xenithium/v1/control: admins only, unknown while the setting is off; a change is whole or refused with the key
+// and the reason.
+void test_controls_route(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string path = "/xenithium/v1/control";
+  const auto with = [](bool on) { return [on](xenithium::server::Config &cfg) { cfg.runtime_control = on; }; };
+  {
+    FakeModel fm(2, 1024, 64, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Running r;
+    start_server(r, e, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(false));
+    const RawReply got = raw_call(r.srv->port(), "GET", path), unknown = raw_call(r.srv->port(), "GET", "/xenithium/v1/nothing");
+    expect(got.status == 404 && got.body == unknown.body && raw_call(r.srv->port(), "POST", path, {}, "{}").status == 404, "control: an unknown path while the setting is off");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
+    expect(raw_call(r.srv->port(), "GET", path).status == 409, "control: an engine without controls says so");
+  }
+  FakeModel fm(2, 1024, 64, kVocab);
+  fm.depth = 3;
+  core::BatchConfig bc;
+  bc.log_interval_s = 0;
+  bc.prefill_stall_ms = 100;
+  bc.prefill_part_ms = 12;
+  core::BatchEngine e(fm, bc);
+  Running r;
+  start_server(r, e, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
+  const int port = r.srv->port();
+  const auto state = [&] {
+    json::Value v;
+    json::parse(raw_call(port, "GET", path).body, v);
+    return v;
+  };
+  const auto number = [](const json::Value &v, const char *section, const char *key) {
+    const json::Value *k = v.get(section) && v.get(section)->get(key) ? v.get(section)->get(key) : nullptr;
+    return !k ? -1.0 : k->is_object() && k->get("value") ? k->get("value")->num : k->is_bool() ? (k->b ? 1.0 : 0.0) : k->num;
+  };
+  const json::Value first = state();
+  expect(number(first, "schedule", "prefill_stall_ms") == 100 && number(first, "schedule", "prefill_part_ms") == 12 && number(first, "speculation", "enabled") == 1 &&
+             number(first, "speculation", "limit") == 3 && first.get("expert_exchange")->is_null() && first.get("kv_pool")->is_null() &&
+             first.get("unavailable")->get("expert_exchange")->str == "off in the test" && first.get("unavailable")->get("vision_tower"),
+         "control: the state has the values, the limits and why a section is null");
+  const RawReply set = raw_call(port, "POST", path, {}, R"({"schedule": {"prefill_stall_ms": 40}, "speculation": {"enabled": false, "max_draft_tokens": 2}})");
+  json::Value now = state();
+  for (int i = 0; i < 1000 && now.get("applied_revision")->num < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1)), now = state();
+  expect(set.status == 202 && now.get("applied_revision")->num == 1 && number(now, "schedule", "prefill_stall_ms") == 40 && number(now, "schedule", "prefill_part_ms") == 12 &&
+             number(now, "speculation", "enabled") == 0 && number(now, "speculation", "max_draft_tokens") == 2,
+         "control: a change is 202, taken by the engine, and leaves what it does not name");
+  struct Bad {
+    const char *body, *param;
+    int status;
+  };
+  const Bad refused[] = {{"", "", 400},
+                         {"[]", "", 400},
+                         {"{}", "", 400},
+                         {R"({"speed": {"x": 1}})", "speed", 400},
+                         {R"({"schedule": {}})", "schedule", 400},
+                         {R"({"schedule": {"prefill_rows": 1}})", "schedule.prefill_rows", 400},
+                         {R"({"schedule": {"prefill_stall_ms": -1}})", "schedule.prefill_stall_ms", 400},
+                         {R"({"schedule": {"prefill_part_ms": "12"}})", "schedule.prefill_part_ms", 400},
+                         {R"({"speculation": {"enabled": 1}})", "speculation.enabled", 400},
+                         {R"({"speculation": {"max_draft_tokens": 4}})", "speculation.max_draft_tokens", 400},
+                         {R"({"speculation": {"max_draft_tokens": 0}})", "speculation.max_draft_tokens", 400},
+                         {R"({"speculation": {"max_draft_tokens": 1.5}})", "speculation.max_draft_tokens", 400},
+                         {R"({"expert_exchange": {"paused": true}})", "expert_exchange", 409},
+                         {R"({"kv_pool": {"tokens": 1}})", "kv_pool", 409},
+                         {R"({"schedule": {"prefill_stall_ms": 7}, "expert_exchange": {"paused": true}})", "expert_exchange", 409}};
+  std::string wrong;
+  for (const Bad &b : refused) {
+    const RawReply got = raw_call(port, "POST", path, {}, b.body);
+    json::Value v;
+    const bool parsed = json::parse(got.body, v) && v.get("error");
+    const json::Value *param = parsed ? v.get("error")->get("param") : nullptr;
+    if (got.status != b.status || !parsed || (b.param[0] && (!param || param->str != b.param))) wrong += std::string(b.body) + " -> " + std::to_string(got.status) + " " + got.body + "; ";
+  }
+  const json::Value after = state();
+  expect(wrong.empty(), "control: what is wrong gets 400, what this server lacks 409, both with the key " + wrong);
+  expect(after.get("revision")->num == 1 && number(after, "schedule", "prefill_stall_ms") == 40, "control: a refused body changes nothing, the good half neither");
+  raw_call(port, "POST", path, {}, R"({"schedule": {"prefill_stall_ms": null}, "speculation": {"enabled": true, "max_draft_tokens": null}})");
+  const json::Value back = state();
+  expect(number(back, "schedule", "prefill_stall_ms") == 100 && number(back, "speculation", "enabled") == 1 && number(back, "speculation", "max_draft_tokens") == 3,
+         "control: null goes back to the start's values");
+  expect(raw_call(port, "GET", path, "X-Forwarded-For: 192.168.0.7\r\n").status == 401 &&
+             raw_call(port, "POST", path, "Origin: https://example.com\r\n", R"({"speculation": {"enabled": false}})").status == 401 && raw_call(port, "PUT", path, {}, "{}").status == 405 &&
+             number(state(), "speculation", "enabled") == 1,
+         "control: neither a relayed client nor a web page reads or changes it; another method is 405");
+}
+
 // Wrong bearer tokens: past five from one address, its next tries get 429 with Retry-After and are not judged (the
 // right admin token or key included), so neither can be guessed at line rate; the wait ends with time and a right token
 // starts the address over. A wrong token that costs nothing (a program of this machine, an admin anyway) is not
@@ -10252,6 +10472,7 @@ int main() {
   test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();
+  test_controls_engine();
   test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);
@@ -10287,6 +10508,7 @@ int main() {
   test_events_stream(dir);
   test_drain(dir);
   test_loopback_admin(dir);
+  test_controls_route(dir);
   test_bearer_backoff(dir);
   test_queue_auto(dir);
   test_media_client_left(dir);

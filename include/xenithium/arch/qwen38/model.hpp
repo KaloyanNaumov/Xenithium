@@ -648,6 +648,8 @@ class Model {
     double host_ms = 0;
   };
   ExchangeStats exchange_stats() const { return x_st_; }
+  // Between steps. Paused: no new round (one that started goes through its stages). Going on counts the reads from now.
+  void pause_exchange(bool paused);
   // The decode expert cache (ModelOptions::expert_cache): sized from the free VRAM of the tighter card once the warm-up
   // and the graphs recorded ahead hold theirs (the server calls it then), filled with the cold experts read most so far;
   // returns its state line ("off (why)" or its size).
@@ -1309,6 +1311,7 @@ class Model {
   [[nodiscard]] std::vector<uint8_t> lent_mask() const;  // [layer][blob]: lent now; empty while nothing is
   void mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold);  // blob e's entry in card c's host mirrors
   std::unique_ptr<model::Placement> xpl_;
+  bool x_paused_ = false;
   std::vector<XSwap> xr_;
   int xr_stage_ = 0;
   int64_t x_step_ = 0;
