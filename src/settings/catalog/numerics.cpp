@@ -563,7 +563,7 @@ constexpr Setting kEntries[] = {
          "Takes: - VRAM: a second QSA scratch per card (a few MiB). The two streams' cross-card waits run at the same time: a stream that cannot start its "
          "peer's kernel ends in the wait's own bound (1 s a step, 4 s a prompt part) and stops the model, as any wait does.\n"
          "Note: only the expert-TP prompt path and parts that do not end their call overlap (the last part, with the head and the drafter, runs alone); "
-         "the expert exchange runs between calls as before. Not measured on a card yet.\n"
+         "the expert exchange runs between parts, never beside one. Not measured on a card yet.\n"
          "Output: identical (the same kernels on the same inputs; the step reads its own scratch)."},
     {.key = "XEN_PLE_READ_AHEAD", .flag = "--ple-read-ahead", .label = "N-gram table rows read ahead", .group = Group::numerics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::ple_read_ahead>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},

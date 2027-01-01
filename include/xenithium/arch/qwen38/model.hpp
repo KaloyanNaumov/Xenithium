@@ -743,8 +743,8 @@ class Model {
   bool kv_blocks_lend(int slot) const;
   bool kv_reserve_lends(int slot, int64_t tokens) const;
   LendStats lend_stats() const;
-  // The live expert exchange (ModelOptions::exchange): rounds that moved experts, experts moved, rounds put off (a split
-  // prompt call in flight or the copies not done at a step boundary), host time in the step tail.
+  // The live expert exchange (ModelOptions::exchange): rounds that moved experts, experts moved, rounds put off (a prompt
+  // part in flight or the copies not done at a step boundary), host time in the step tail.
   struct ExchangeStats {
     bool on = false;
     int64_t rounds = 0, swaps = 0, deferred = 0;
@@ -1580,7 +1580,9 @@ class Model {
   // host slot (or lent slot) and their VRAM slots to the spares. lend_pos_ = lend_cand_'s index of a blob, -1 none.
   // A prompt call split in parts is a boundary too (so are the decode expert cache's stages): between its parts it holds
   // no blob table entry (pf_layers reads the tables and lists its fetches at each part's start, and a part that does
-  // not end the call waits for the cards), so its later parts read the tables as they then stand, like a step.
+  // not end the call waits for the cards), so its later parts read the tables as they then stand, like a step. A part
+  // still in flight beside a decode step (the decode overlap) is none: it reads tables and blobs on the main queue, which
+  // a stage's waits, on the decode queue, do not cover. Every stage waits for exchange_boundary().
   struct XSwap {
     int layer, hot, cold;  // `layer` is the cold expert's; hlayer the hot one's (the same unless the planner's scope is global)
     int hlayer;
@@ -1618,12 +1620,14 @@ class Model {
   std::unique_ptr<model::ExpertLoad> load_dec_, load_pf_;
   uint32_t *pf_hits_ = nullptr;  // card 0's prompt-call picks per (layer, expert): the second half of the hits block
   double dec_reads_total_ = 0, pf_reads_total_ = 0;
-  uint64_t x_deferred_pf_ = 0;  // rounds put off for a prompt call in flight
+  uint64_t x_deferred_pf_ = 0;  // rounds put off for a prompt part in flight
   size_t hits_words() const { return hits_seen_.size(); }  // the block the cards count into (decode, then prompt)
   std::shared_ptr<const core::ExpertPlanInfo> plan_info_;
   uint64_t xp_round_moves_ = 0, xp_round_bytes_ = 0;
   // Shared by the exchange, the cache and the read counters:
   [[nodiscard]] bool copy_queues_idle();  // every card's copy queue done (the exchange and the cache take turns on it)
+  // A stage of the exchange or the cache may run: no prompt part in flight, the copies done.
+  [[nodiscard]] bool exchange_boundary() { return !pf_part_pending_ && copy_queues_idle(); }
   [[nodiscard]] std::vector<uint8_t> lent_mask() const;  // [layer][blob]: lent now; empty while nothing is
   void mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold);  // blob e's entry in card c's host mirrors
   std::vector<XSwap> xr_;

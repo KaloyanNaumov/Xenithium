@@ -164,11 +164,11 @@ void Model::cache_tick() {
 
 // Stage 1: the leaving experts' entries back to their host copies (an update launch before the next step; a cached
 // expert is never lent, cache_release), the entering blobs to their slots on the copy queue (the slots' old entries are
-// gone from every later step; no earlier one runs). Put off while the copy queue is busy (a prompt call split in parts
-// does not hold it off: see the exchange's boundaries in model.hpp).
+// gone from every later step; no earlier one runs). Put off while the copy queue is busy or a prompt part is in flight
+// (a prompt call between its parts does not hold it off: see the exchange's boundaries in model.hpp).
 void Model::cache_round_begin() {
   if (xc_step_ % std::max(1, opt_.expert_cache_period) != 0) return;
-  if (!copy_queues_idle()) {
+  if (!exchange_boundary()) {
     ++xc_st_.deferred;
     return;
   }
@@ -201,7 +201,7 @@ void Model::cache_round_begin() {
 
 // Stage 2, once the copies are done: the entering experts' entries to their slots.
 void Model::cache_round_finish() {
-  if (!copy_queues_idle()) {
+  if (!exchange_boundary()) {
     ++xc_st_.deferred;
     return;
   }

@@ -3604,7 +3604,7 @@ std::shared_ptr<const core::ExpertPlanInfo> Model::plan_info() const {
 
 // ---- the live expert exchange (ModelOptions::exchange) ------------------------------------------------------------
 // Every stage runs at a step boundary: the step before is done on both cards and none runs, so no kernel reads a blob
-// or a table entry while it changes (a split prompt call in flight would: the stage waits for its end). The copies go
+// or a table entry while it changes (a prompt part in flight beside the step would: the stage waits for its end). The copies go
 // on the copy queues and are not waited for: a stage that finds them running tries again at the next boundary.
 
 void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *) {
@@ -3789,9 +3789,9 @@ void Model::exchange_tick() {
     if (x_paused_) return;  // eplb.pause: the load keeps being measured, no round starts
     if (x_step_ % std::max(1, opt_.exchange_period) != 0 && !x_rearrange_) return;
     xpn_->set_paused(x_paused_);
-    if (pf_run_slot() >= 0 || (xc_ && !copy_queues_idle())) {  // (the copy queue takes one batch at a time: the cache's may run)
+    if (pf_part_pending_ || (xc_ && !copy_queues_idle())) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
-      ++x_deferred_pf_;
+      x_deferred_pf_ += pf_part_pending_ ? 1 : 0;
       return;
     }
     // the reads since the last round are in the load already (load_tick, this step)
@@ -3828,13 +3828,13 @@ void Model::exchange_tick() {
       xr_stage_ = 1;
     }
   } else if (xr_stage_ == 1) {
-    if (!copy_queues_idle()) {
+    if (!exchange_boundary()) {
       ++x_st_.deferred;
       return;
     }
     exchange_step_stage1();
   } else {
-    if (!copy_queues_idle()) {
+    if (!exchange_boundary()) {
       ++x_st_.deferred;
       return;
     }
