@@ -2,6 +2,7 @@
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
+#include "xenithium/arch/common/pad_groups.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 
@@ -4576,22 +4577,14 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<DSeg> &
       else plain.push_back(i);
     }
     dflash_->save_step_features(total);
-    std::function<void(const std::vector<int> &, int)> run = [&](const std::vector<int> &grp, int d) {
-      if (grp.empty()) return;
+    std::vector<int64_t> room;  // the positions from a segment's first row to the capacity
+    for (const DSeg &g : segs) room.push_back(cap_ - g.p0);
+    auto run = [&](const std::vector<int> &grp, int d) {
       int R = 0, block = d > 0 ? std::min(d, dflash_->max_depth()) + 1 : 0;
       for (int i : grp) {
         const DSeg &g = segs[static_cast<size_t>(i)];
         R = std::max(R, rows[static_cast<size_t>(i)]);
         if (block > 0) block = static_cast<int>(std::min<int64_t>(block, cap_ - (g.p0 + g.keep)));
-      }
-      if (grp.size() > 1) {  // a segment whose padded rows would pass the capacity passes alone
-        std::vector<int> fit, tight;
-        for (int i : grp) (cap_ - segs[static_cast<size_t>(i)].p0 >= R ? fit : tight).push_back(i);
-        if (!tight.empty()) {
-          run(fit, d);
-          for (int i : tight) run({i}, d);
-          return;
-        }
       }
       if (block < 2) block = 0;
       const int g = std::max(1, std::min(block > 0 ? pass_rows() / block : ns, pass_rows() / R));
@@ -4617,8 +4610,9 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<DSeg> &
         }
       }
     };
-    run(drafting, dmax);
-    run(plain, 0);
+    // a segment near the capacity has no room for the padding to the widest one's rows: it passes alone
+    for (const auto &grp : arch::pad_groups(drafting, rows, room)) run(grp, dmax);
+    for (const auto &grp : arch::pad_groups(plain, rows, room)) run(grp, 0);
     return out;
   }
   for (int a = 0; a < ns;) {

@@ -26,6 +26,7 @@
 #include "xenithium/memory/card_fit.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/arch/common/pad_groups.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/model/config.hpp"
@@ -3184,8 +3185,9 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
   draft_ms_ = 0;
   for (const auto &g : segs) note_tree(g.slot, 0, 0);  // a chain unless a tree pass below
   dflash_->save_step_features(total);
+  std::vector<int64_t> room;  // the positions from a segment's first row to the capacity
+  for (const auto &g : segs) room.push_back(cap_ - g.ctx_p0);
   auto run = [&](const std::vector<int> &grp, int d) {
-    if (grp.empty()) return;
     int R = 0, block = d > 0 ? std::min(d, dflash_->max_depth()) + 1 : 0;
     for (int i : grp) {
       R = std::max(R, rows[static_cast<size_t>(i)]);
@@ -3212,8 +3214,9 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
       }
     }
   };
-  run(drafting, dmax);
-  run(plain, 0);
+  // a segment near the capacity has no room for the padding to the widest one's rows: it passes alone
+  for (const auto &grp : arch::pad_groups(drafting, rows, room)) run(grp, dmax);
+  for (const auto &grp : arch::pad_groups(plain, rows, room)) run(grp, 0);
   return out;
 }
 
