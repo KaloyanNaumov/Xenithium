@@ -1648,7 +1648,8 @@ void test_cands() {
     float presence = 0;
   };
   const std::vector<Cfg> cfgs = {{0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.95f, 0.0f, 32}, {1.3f, 0.9f, 0.05f, 5}, {0.5f, 1.0f, 0.0f, 1},
-                                 {1.0f, 0.8f, 0.0f, 0},  {0.8f, 1.0f, 0.0f, 20, 3}, {0.9f, 1.0f, 0.0f, 20, -1, 0.5f}};
+                                 {1.0f, 0.8f, 0.0f, 0},  {0.8f, 1.0f, 0.0f, 20, 3}, {0.9f, 1.0f, 0.0f, 20, -1, 0.5f},
+                                 {1.0f, 1.0f, 0.0f, 33}, {1.0f, 0.95f, 0.0f, 64}};
   for (int depth : {0, 3}) {
     std::vector<std::map<uint64_t, std::vector<int32_t>>> out(2);
     std::vector<int> calls(2), full(2);
@@ -1656,7 +1657,7 @@ void test_cands() {
       FakeModel fm(1, 4096, 16, V);
       fm.rich = true;
       fm.depth = depth;
-      fm.cand_T = v ? 32 : 0;
+      fm.cand_T = v ? 64 : 0;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
@@ -1686,8 +1687,8 @@ void test_cands() {
       full[static_cast<size_t>(v)] = fm.logits_calls;
       expect(fm.errors == 0, "cands: no model misuse (depth " + std::to_string(depth) + (v ? ", candidates)" : ", full rows)"));
     }
-    expect(out[0].size() == 21 && out[0] == out[1],
-           "cands: 21 seeded sampled requests (top_k 1-32, top_p, min_p, nothing-finite rows) == the full-row path, depth " + std::to_string(depth));
+    expect(out[0].size() == 27 && out[0] == out[1],
+           "cands: 27 seeded sampled requests (top_k 1-64, top_p, min_p, nothing-finite rows) == the full-row path, depth " + std::to_string(depth));
     expect(calls[0] == 0 && calls[1] > 0 && full[1] < full[0],
            "cands: the candidate path served the eligible steps (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
                std::to_string(full[1]) + "), depth " + std::to_string(depth));
@@ -1802,8 +1803,8 @@ int cands_of(const std::vector<float> &row, int V, int T, std::vector<int32_t> &
 // engine with a constraint on candidate rows == on full rows (greedy and sampled, plain and speculative steps, a
 // constraint that waits for a token first), and serves those steps from the candidates.
 void test_masked_cands() {
-  const int V = 4096, T = 32;
-  {
+  const int V = 4096;
+  for (const int T : {32, 64}) {
     std::mt19937_64 rng(42);
     int exact = 0, total = 0, wrong = 0, exact_sel = 0;
     std::string first;
@@ -1831,7 +1832,7 @@ void test_masked_cands() {
       core::SamplingParams p;
       const int sk = (it / 24) % 5;
       p.temperature = sk == 0 ? 0.0f : sk == 1 ? 0.7f : 1.1f;
-      p.top_k = sk == 0 ? 0 : sk == 2 ? 1 : sk == 3 ? 32 : 20;
+      p.top_k = sk == 0 ? 0 : sk == 2 ? 1 : sk == 3 ? T : 20;
       p.top_p = sk == 4 ? 0.8f : 1.0f;
       p.min_p = sk == 1 ? 0.05f : 0.0f;
       p.has_seed = true;
@@ -1869,14 +1870,14 @@ void test_masked_cands() {
       }
     }
     expect(wrong == 0 && exact > total / 5 && exact_sel > exact,
-           "masked cands: every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
+           "masked cands (T " + std::to_string(T) + "): every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
                " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
   }
   struct Cfg {
     float t, top_p, min_p;
     int top_k;
   };
-  const std::vector<Cfg> cfgs = {{0.0f, 1.0f, 0.0f, 0}, {0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.9f, 0.0f, 32}, {0.6f, 1.0f, 0.05f, 1}};
+  const std::vector<Cfg> cfgs = {{0.0f, 1.0f, 0.0f, 0}, {0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.9f, 0.0f, 32}, {0.6f, 1.0f, 0.05f, 1}, {1.0f, 0.95f, 0.0f, 64}};
   const std::vector<int> densities = {500, 30, 0};
   for (int depth : {0, 3}) {
     // the token the waiting constraints wait for: the 8th of an unconstrained run of the first request
@@ -1906,7 +1907,7 @@ void test_masked_cands() {
       FakeModel fm(1, 4096, 16, V);
       fm.rich = true;
       fm.depth = depth;
-      fm.cand_T = v ? T : 0;
+      fm.cand_T = v ? 64 : 0;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;

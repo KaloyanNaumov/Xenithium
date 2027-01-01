@@ -619,12 +619,13 @@ int BatchEngine::cands_for(const std::vector<const Req *> &reqs) const {
     const bool lp_ok = r->params.logprobs < 0 || (m_.device_logprobs() && r->params.logprobs <= kDevLpTop);
     if (!r->sampler || !lp_ok) return 0;
     if (r->constraint) {
-      // a token mask reads the row's allowed candidates (masked_cands): every tile there is, for the most exact rows
+      // a token mask reads the row's allowed candidates (masked_cands): kMaskedTiles even for a small top_k, for the rows
+      // whose tiles are selected without their mask
       if (m_.cand_cards() <= 0 || !r->sampler->cands_ok_masked(tmax)) return 0;
       // a request whose rows its candidates often cannot decide (a sampled one whose top_k reaches past the allowed
       // candidates) reads full rows: a step that falls back fetches both, a walk that stops early loses its drafts
       if (r->cand_miss > kCandMiss && ++r->cand_probe % kCandProbe != 0) return 0;
-      T = std::max(T, tmax);
+      T = std::max({T, std::min(tmax, kMaskedTiles), r->sampler->greedy_pick() ? 1 : r->params.top_k});
       continue;
     }
     if (!r->sampler->cands_ok(tmax)) return 0;
