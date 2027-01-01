@@ -280,7 +280,8 @@ bool PrefixDiskCache::write_stream(int64_t pos, const std::vector<int32_t> &toke
       std::filesystem::remove(tmp, ec);
     }
   };
-  if (::ftruncate(fd, static_cast<off_t>(total)) != 0) {
+  // Blocks reserved now: a store through the mapping of a sparse file on a full filesystem is a SIGBUS, not an error.
+  if (::posix_fallocate(fd, 0, static_cast<off_t>(total)) != 0) {
     ok = false;
     cleanup();
     return false;
@@ -349,6 +350,12 @@ bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, con
 void PrefixDiskCache::touch(const Entry &e) const {
   std::error_code ec;
   std::filesystem::last_write_time(e.path, std::filesystem::file_time_type::clock::now(), ec);
+}
+
+void PrefixDiskCache::remove(const Entry &e) {
+  std::error_code ec;
+  std::filesystem::remove(e.path, ec);
+  entries_.erase(entries_.begin() + (&e - entries_.data()));
 }
 
 double PrefixDiskCache::next_expiry_s() const {

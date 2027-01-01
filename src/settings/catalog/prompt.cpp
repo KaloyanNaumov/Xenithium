@@ -146,12 +146,16 @@ constexpr Setting kEntries[] = {
          "Takes: - disk space, capped by `XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so "
          "protect it from other users.\n"
          "Note: one server owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the "
-         "engine is idle and expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, a finished response's frontier is written too.",
+         "engine is idle and expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, nemochonk writes the end of a finished reply too. "
+         "A prompt with an image or a video is not kept on disk. Checkpoints belong to the model's folder name: empty the directory after "
+         "replacing the files in that folder.",
      .docs = "Directory for the prefix cache's second tier on disk (nemochonk, qwen38): checkpoints survive a server restart (the directory is created, private, when missing). Empty = off.<br><br>Gives: a "
         "repeated prompt or conversation can resume after a restart without reading its prefix again.<br>Takes: - disk space, capped by "
         "`XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so protect it from other users.<br>Note: one server "
         "owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the engine is idle and "
-        "expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, a finished response's frontier is written too."},
+        "expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, nemochonk writes the end of a finished reply too. "
+        "A prompt with an image or a video is not kept on disk. Checkpoints belong to the model's folder name: empty the directory after "
+        "replacing the files in that folder."},
     {.key = "XEN_PREFIX_CACHE_DISK_GIB", .flag = "--prefix-cache-disk-gib", .label = "Prefix cache disk size", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0}, .bind = bind<&serve::Options::prefix_cache_disk_gib>(), .unit = "GiB", .value_hint = "F",
      .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,

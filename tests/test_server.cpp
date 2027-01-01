@@ -700,6 +700,7 @@ class FakeModel final : public core::StepModel {
     return id;
   }
   int snap_save(int s) override {
+    if (!snap_savable(s)) ++snap_errors, ++errors;
     if (hist_.at(static_cast<size_t>(s)).size() % static_cast<size_t>(align) != 0) ++snap_errors, ++errors;
     int used = 0, id = -1;
     for (size_t i = 0; i < fsnaps.size(); ++i) {
@@ -711,6 +712,42 @@ class FakeModel final : public core::StepModel {
     fsnaps[static_cast<size_t>(id)] = {s, hist_.at(static_cast<size_t>(s)), true, tier_of(s)};
     ++saves;
     return id;
+  }
+  // prefill_saves_only: a state decode steps wrote cannot be saved (StepModel::snap_savable)
+  bool prefill_saves_only = false;
+  std::map<int, size_t> prefill_end_;  // the slot's positions behind its last prefill call, restore or import
+  bool snap_savable(int s) const override {
+    const auto end = prefill_end_.find(s);
+    return !prefill_saves_only || (end != prefill_end_.end() && end->second == hist_.at(static_cast<size_t>(s)).size());
+  }
+  // Disk checkpoints (StepModel::snap_disk_*): the snapshot's tokens, then the drafter's rows behind them.
+  bool disk_snaps = false, disk_import_fails = false;
+  std::string snap_disk_key() const override { return disk_snaps ? "fake" : ""; }
+  size_t snap_disk_bytes(int, int64_t pos) const override { return static_cast<size_t>(pos) * 2 * sizeof(int32_t); }
+  bool snap_disk_export(int s, int id, int64_t pos, uint8_t *dst, size_t bytes) override {
+    const FSnap &f = fsnaps.at(static_cast<size_t>(id));
+    if (!f.used || f.slot != s || static_cast<int64_t>(f.hist.size()) != pos || bytes != snap_disk_bytes(s, pos) || !rows_match(s, f.hist)) ++errors, ++snap_errors;
+    std::vector<int32_t> drows = in_host(s) ? host_[static_cast<size_t>(s)].drows : drows_of(s);
+    drows.resize(f.hist.size(), -1);
+    std::memcpy(dst, f.hist.data(), bytes / 2);
+    std::memcpy(dst + bytes / 2, drows.data(), bytes / 2);
+    return true;
+  }
+  bool snap_disk_import(int s, int64_t pos, const uint8_t *src, size_t bytes) override {
+    if (disk_import_fails) return false;
+    if (bytes != snap_disk_bytes(s, pos) || (pool_pages > 0 && kv_held_tokens(s) < pos)) ++errors, ++snap_errors;
+    std::vector<int32_t> &h = hist_.at(static_cast<size_t>(s)), &d = drows_of(s);
+    h.resize(static_cast<size_t>(pos));
+    d.resize(static_cast<size_t>(pos));
+    std::memcpy(h.data(), src, bytes / 2);
+    std::memcpy(d.data(), src + bytes / 2, bytes / 2);
+    rows_of(s) = h;
+    begun_[static_cast<size_t>(s)] = true;
+    clean(s);
+    chk_.resize(hist_.size(), -1);
+    chk_[static_cast<size_t>(s)] = pos;
+    prefill_end_[s] = h.size();
+    return true;
   }
   void snap_free(int id) override {
     if (id < 0 || id >= static_cast<int>(fsnaps.size()) || !fsnaps[static_cast<size_t>(id)].used) ++errors;
@@ -775,6 +812,7 @@ class FakeModel final : public core::StepModel {
     begun_[static_cast<size_t>(s)] = true;
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(s)] = static_cast<int64_t>(f.hist.size());
+    prefill_end_[s] = f.hist.size();
     clean(s);
     ++restores;
   }
@@ -800,6 +838,7 @@ class FakeModel final : public core::StepModel {
     clean(dst);
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(dst)] = static_cast<int64_t>(f.hist.size());
+    prefill_end_[dst] = f.hist.size();
     ++forks;
   }
   bool snap_live(int s) const override { return live_ok && !dirty(s); }
@@ -927,6 +966,7 @@ class FakeModel final : public core::StepModel {
       write_drow(s, h.size() + static_cast<size_t>(j), j + 1 < n ? t[j + 1] : next);
     }
     h.insert(h.end(), t, t + n);
+    prefill_end_[s] = h.size();
     if (inside) capture_inside(s, p0);
     if (static_cast<int64_t>(h.size()) > cap_) ++errors;
     kv_check(s, h.size());
@@ -8184,6 +8224,100 @@ void test_kv_host_pool() {
     }
 }
 
+// Disk checkpoints (BatchConfig::prefix_disk_dir) across a restart: a second engine over a fresh model continues what the
+// first one wrote, and every reply is the one of a run without a cache.
+void test_prefix_disk_tier() {
+  namespace fs = std::filesystem;
+  constexpr int kPrompt = 100;  // tokens
+  const fs::path base = fs::temp_directory_path() / ("xen-test-prefix-disk-tier-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  using Prompts = std::vector<std::vector<int32_t>>;
+  struct Run {
+    Prompts replies;
+    core::Stats st;
+    bool ok = true;
+  };
+  // the prompts one after the other on a fresh engine; its checkpoints are on disk when this returns
+  auto run = [&](FakeModel &fm, const std::string &dir, const Prompts &prompts, bool live) {
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_cache = !dir.empty();
+    bc.prefix_live = live;
+    bc.prefix_disk_dir = dir;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 12;
+    Run r;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      e.submit(i + 1, prompts[i], p);
+      r.ok &= c.wait(i + 1, 30);
+      std::lock_guard<std::mutex> lk(c.mu);
+      r.replies.push_back(c.toks[i + 1]);
+    }
+    r.st = e.stats();
+    e.stop();
+    return r;
+  };
+  auto model = [](bool disk) {
+    auto fm = std::make_unique<FakeModel>(1, 2048, 16, kVocab);
+    fm->snap_cap = 16, fm->disk_snaps = disk;
+    return fm;
+  };
+  auto cold = [&](const Prompts &prompts) { return run(*model(false), "", prompts, false).replies; };
+  auto then = [](std::vector<int32_t> a, const std::vector<int32_t> &b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+  };
+  auto files = [](const fs::path &dir) { return std::ranges::count_if(fs::directory_iterator(dir), [](const auto &f) { return f.path().extension() == ".bin"; }); };
+  const std::vector<int32_t> first = prompt_of(0, kPrompt), more = prompt_of(5, 30);
+
+  {
+    const std::string dir = (base / "restart").string();
+    const auto before = model(true), after = model(true);
+    const Run wrote = run(*before, dir, {first}, false);
+    const Prompts next = {then(then(first, wrote.replies[0]), more)};
+    const Run read = run(*after, dir, next, false);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 1 && read.st.prefix_hits == kPrompt && read.replies == cold(next),
+           "prefix disk tier: after a restart the next turn continues from disk (" + std::to_string(read.st.prefix_hits) + " tokens), the same reply");
+  }
+  {  // image ids are numbered anew by every server: the same ids name another image after a restart
+    const std::string dir = (base / "images").string();
+    std::vector<int32_t> with_image = first;
+    for (int i = 20; i < 30; ++i) with_image[static_cast<size_t>(i)] = kVocab + i;
+    const auto before = model(true), after = model(true);
+    const Run wrote = run(*before, dir, {with_image}, false), read = run(*after, dir, {then(with_image, more)}, false);
+    expect(wrote.ok && read.ok && files(dir) == 0 && read.st.prefix_disk_restores == 0, "prefix disk tier: a prompt with an image is not kept on disk");
+  }
+  for (const bool prefill_only : {false, true}) {  // the finished reply's state, where the model can save it
+    const std::string dir = (base / ("live-" + std::to_string(prefill_only))).string(), name = std::string("prefix disk tier, live resumes, ") +
+                            (prefill_only ? "saves only behind a prefill: " : "saves after any step: ");
+    const auto before = model(true), after = model(true);
+    before->prefill_saves_only = after->prefill_saves_only = prefill_only;
+    const Run wrote = run(*before, dir, {first}, true);
+    const Run read = run(*after, dir, {then(then(first, wrote.replies[0]), more)}, true);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 1 && (read.st.prefix_hits > kPrompt) == !prefill_only,
+           name + std::to_string(read.st.prefix_hits) + " tokens from disk, no model misuse");
+  }
+  {  // the only slot holds a shorter prefix in RAM; restoring the longer one from disk fails after the slot was cleared
+    const std::string dir = (base / "unreadable").string();
+    const auto before = model(true), after = model(true);
+    after->disk_import_fails = true;
+    std::vector<int32_t> shorter(first.begin(), first.begin() + 60);
+    shorter.push_back(first[60] + 1);
+    const Prompts next = {shorter, then(first, more)};
+    const Run wrote = run(*before, dir, {first}, false), read = run(*after, dir, next, false);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 0 && read.replies == cold(next),
+           "prefix disk tier: a checkpoint that does not restore leaves the request to the other slots or a full read");
+  }
+  fs::remove_all(base);
+}
+
 // Preempted requests in host memory: a pool too small for the running requests moves the youngest one's KV out, and it
 // continues on its slot where it stopped. Every output == the request alone, and with room for all of them no prompt or
 // output token is computed twice; a small host pool pauses some and recomputes the others.
@@ -10550,6 +10684,7 @@ int main() {
   test_kv_pool();
   test_kv_lend_park();
   test_kv_host_pool();
+  test_prefix_disk_tier();
   test_kv_preempt_to_host();
   test_kv_preempt_to_host_cancel();
   test_yarn_tiers();

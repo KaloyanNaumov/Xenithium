@@ -74,6 +74,11 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
   }
 }
 
+bool Model::snap_savable(int slot) const {
+  const Seq &sq = seqs_.at(static_cast<size_t>(slot));
+  return sq.pf_committed && !sq.pending && pf_run_slot() != slot;
+}
+
 int Model::snap_save(int slot) {
   if (snap_cap_ <= 0) return -1;
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");

@@ -150,7 +150,6 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
     if (!key.empty()) {
       disk_ = std::make_unique<PrefixDiskCache>();
       disk_->open(cfg_.prefix_disk_dir, static_cast<uint64_t>(cfg_.prefix_disk_gib * 1073741824.0), cfg_.prefix_disk_max_age_s, key);
-      disk_on_ = true;
       std::fprintf(stderr, "engine: prefix disk cache %s: %zu checkpoints, %.2f GiB, max age %lld s\n", disk_->dir().c_str(),
                    disk_->entries().size(), static_cast<double>(disk_->total_bytes()) / 1073741824.0, static_cast<long long>(cfg_.prefix_disk_max_age_s));
     } else {
@@ -181,7 +180,7 @@ void BatchEngine::check_frame_model() const {
 
 BatchEngine::~BatchEngine() {
   stop();
-  while (disk_on_ && disk_idle_work()) {}  // finish checkpoints already captured before the slots go away
+  while (disk_idle_work()) {}  // finish checkpoints already captured before the slots go away
   if (draft_log_) std::fclose(draft_log_);
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
@@ -2257,42 +2256,12 @@ void BatchEngine::pc_park(Req &r, Finish f) {
   const bool exact = r.pos <= static_cast<int64_t>(r.prompt.size()) && r.pos % std::max(1, m_.snap_align()) == 0;
   const bool decode_rows_continue = cfg_.prefix_live && !r.params.steer.on;
   c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (exact || decode_rows_continue) && m_.snap_live(r.slot) ? r.pos : -1;
-  // The response frontier itself can survive a restart when live resumes are allowed: capture it as a marked
-  // snapshot (the prompt and the generated tokens behind c.live) and queue its disk write. When prefix_live is off,
-  // c.live is -1 for decode rows, so only the cold-prefill snapshots are persisted.
-  if (disk_on_ && c.live > 0 && static_cast<size_t>(c.live) <= c.hist.size() &&
-      (c.snaps.empty() || c.snaps.back().pos < c.live)) {
+  // With live resumes the finished reply's state can survive a restart too, where the model can still save it: a marked
+  // snapshot of it, queued for the disk.
+  if (disk_ && c.live > 0 && static_cast<size_t>(c.live) <= c.hist.size() && (c.snaps.empty() || c.snaps.back().pos < c.live) && m_.snap_savable(r.slot)) {
     int id = m_.snap_save(r.slot);
-    while (id < 0) {
-      if (!pc_free_one(r.slot, true)) break;
-      id = m_.snap_save(r.slot);
-    }
-    if (id >= 0) {
-      const uint64_t tag = ++snap_tag_;
-      c.snaps.push_back({c.live, id, true, tag});
-      ++pc_count_;
-      const bool strict = m_.prefix_strict();
-      if (!strict || static_cast<size_t>(c.live) < c.hist.size()) {
-        DiskJob j;
-        j.slot = r.slot;
-        j.snap = id;
-        j.pos = c.live;
-        j.tag = tag;
-        j.tier = r.tier;
-        j.tokens.assign(c.hist.begin(), c.hist.begin() + static_cast<std::ptrdiff_t>(c.live));
-        if (strict) {
-          j.has_guard = true;
-          j.guard = c.hist[static_cast<size_t>(c.live)];
-        }
-        disk_jobs_.push_back(std::move(j));
-      }
-      while (c.snaps.size() > 8) {
-        const size_t k = pc_victim(c);
-        m_.snap_free(c.snaps[k].id);
-        c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
-        --pc_count_;
-      }
-    }
+    while (id < 0 && pc_free_one(r.slot, true)) id = m_.snap_save(r.slot);
+    if (id >= 0) pc_add_snap(r.slot, {.pos = c.live, .id = id, .mark = true}, c.hist, r.tier);
   }
   if (c.live < 0 && c.snaps.empty()) pc_evict(r.slot);  // nothing to continue from: the pages go back
 }
@@ -2427,7 +2396,6 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
 }
 
 void BatchEngine::pc_snapshot(const Req &r, int64_t pos, bool mark, bool inside) {
-  constexpr size_t kSlotSnaps = 8;  // per slot: what pc_victim thins down to
   const int slot = r.slot;
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   if (!c.snaps.empty() && c.snaps.back().pos >= pos) pc_drop(slot, pos - 1);  // the same position again: the newer state
@@ -2438,30 +2406,16 @@ void BatchEngine::pc_snapshot(const Req &r, int64_t pos, bool mark, bool inside)
     if (!pc_free_one(slot, mark)) return;  // nothing it may displace
     id = save();
   }
-  const uint64_t tag = ++snap_tag_;
-  c.snaps.push_back({pos, id, mark, tag});
+  pc_add_snap(slot, {.pos = pos, .id = id, .mark = mark}, r.prompt, r.tier);
+}
+
+void BatchEngine::pc_add_snap(int slot, Snap snap, const std::vector<int32_t> &sequence, int tier) {
+  constexpr size_t kSlotSnaps = 8;  // per slot: what pc_victim thins down to
+  SlotCache &c = pc_[static_cast<size_t>(slot)];
+  snap.tag = ++snap_tag_;
+  c.snaps.push_back(snap);
   ++pc_count_;
-  if (disk_on_ && mark && pos > 0 && pos <= static_cast<int64_t>(r.prompt.size())) {
-    // A strict model's drafter state at pos depends on the token at pos. At a cut inside the prompt that token is
-    // known; at the prompt's end it would be the first generated token, which no snapshot captured.
-    const bool strict = m_.prefix_strict();
-    const bool guard_ok = !strict || pos < static_cast<int64_t>(r.prompt.size());
-    if (guard_ok) {
-      DiskJob j;
-      j.slot = slot;
-      j.snap = id;
-      j.pos = pos;
-      j.tag = tag;
-      j.tier = r.tier;
-      j.tokens.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(pos));
-      if (strict) {
-        j.has_guard = true;
-        j.guard = r.prompt[static_cast<size_t>(pos)];
-      }
-      if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: queued %lld tokens from slot %d\n", static_cast<long long>(pos), slot);
-      disk_jobs_.push_back(std::move(j));
-    }
-  }
+  if (disk_ && snap.mark) disk_queue(slot, snap, sequence, tier);
   while (c.snaps.size() > kSlotSnaps) {
     const size_t k = pc_victim(c);
     m_.snap_free(c.snaps[k].id);
@@ -2470,8 +2424,30 @@ void BatchEngine::pc_snapshot(const Req &r, int64_t pos, bool mark, bool inside)
   }
 }
 
+// ---- the prefix cache's disk tier (BatchConfig::prefix_disk_dir) ----
+
+bool BatchEngine::names_media(const std::vector<int32_t> &tokens, int64_t n) const {
+  return std::any_of(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(n), [V = m_.vocab()](int32_t t) { return t >= V; });
+}
+
+void BatchEngine::disk_queue(int slot, const Snap &snap, const std::vector<int32_t> &sequence, int tier) {
+  // A strict model's drafter state at pos depends on the token at pos, which the snapshot at a prompt's end has not seen.
+  const bool strict = m_.prefix_strict();
+  const int64_t known = snap.pos + (strict ? 1 : 0);
+  if (snap.pos <= 0 || known > static_cast<int64_t>(sequence.size()) || names_media(sequence, known)) return;
+  disk_jobs_.push_back({.slot = slot,
+                        .snap = snap.id,
+                        .pos = snap.pos,
+                        .tag = snap.tag,
+                        .tokens = {sequence.begin(), sequence.begin() + static_cast<std::ptrdiff_t>(snap.pos)},
+                        .has_guard = strict,
+                        .guard = strict ? sequence[static_cast<size_t>(snap.pos)] : 0,
+                        .tier = tier});
+  if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: queued %lld tokens from slot %d\n", static_cast<long long>(snap.pos), slot);
+}
+
 bool BatchEngine::disk_idle_work() {
-  if (!disk_on_) return false;
+  if (!disk_) return false;
   if (disk_jobs_.empty()) {
     disk_->maintain();
     return false;
@@ -2494,9 +2470,9 @@ bool BatchEngine::disk_idle_work() {
   const bool wrote = disk_->write_stream(job.pos, job.tokens, bytes, [&](uint8_t *dst, size_t n) {
     return m_.snap_disk_export(job.slot, job.snap, job.pos, dst, n);
   }, job.has_guard, job.guard, job.tier);
-  if (!wrote && util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: export or write failed for %lld tokens\n", static_cast<long long>(job.pos));
-  if (util::env_flag("XEN_PF_LOG"))
-    std::fprintf(stderr, "engine: prefix disk cache: %s %lld tokens (%zu bytes)\n", wrote ? "wrote" : "could not write", static_cast<long long>(job.pos), bytes);
+  if (!wrote || util::env_flag("XEN_PF_LOG"))
+    std::fprintf(stderr, "engine: prefix disk cache: %s %lld tokens (%zu bytes) in %s\n", wrote ? "wrote" : "could not write",
+                 static_cast<long long>(job.pos), bytes, disk_->dir().c_str());
   return true;
 }
 
@@ -2668,6 +2644,85 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
   return lead;
 }
 
+int BatchEngine::pc_pick_free(int not_this) const {
+  int pick = -1;
+  for (int s : free_slots_) {
+    if (s == not_this) continue;
+    const SlotCache &c = pc_[static_cast<size_t>(s)];
+    const bool empty = c.hist.empty() && c.snaps.empty() && c.live < 0;
+    if (pick < 0) {
+      pick = s;
+      continue;
+    }
+    const SlotCache &p = pc_[static_cast<size_t>(pick)];
+    const bool pempty = p.hist.empty() && p.snaps.empty() && p.live < 0;
+    if (empty != pempty) {
+      if (empty) pick = s;
+    } else if (!empty && c.tick < p.tick) {
+      pick = s;
+    }
+  }
+  return pick;
+}
+
+// A checkpoint longer than the best prefix in RAM (ram_tokens), read into a free slot. -1: none fits, or it did not
+// restore (the file is then gone, and the slot it was read into is free and empty).
+int BatchEngine::place_from_disk(const std::vector<int32_t> &T, int64_t need, int64_t ram_tokens, int tier, int64_t &start) {
+  disk_->maintain();
+  const PrefixDiskCache::Entry *e = disk_->find(T, m_.prefix_strict(), tier);
+  if (!e || e->pos <= ram_tokens || e->pos < cfg_.prefix_min_tokens || e->pos % std::max(1, m_.snap_align()) != 0) return -1;
+  const int64_t pos = e->pos, TN = static_cast<int64_t>(T.size()), chunk = std::max(1, m_.prefill_chunk());
+  const bool last_chunk = m_.prefill_min_rows() <= 0 && pos == (TN - 1) / chunk * chunk;
+  if ((TN - pos < pc_tail_rows() && !last_chunk) || names_media(T, pos)) return -1;
+  if (kv_shared_) {  // nothing is evicted for a request that has to wait anyway
+    const int64_t page = std::max(1, m_.kv_page_tokens());
+    int64_t room = m_.kv_free_tokens();
+    for (int s : free_slots_) room += m_.kv_held_tokens(s);
+    if (room < (need + page - 1) / page * page) return -1;
+  }
+  const int slot = pc_pick_free(-1);
+  free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), slot));
+  pc_evict(slot);
+  m_.begin(slot);
+  if (tiers_ > 1) m_.set_rope_tier(slot, tier);
+  bool reserved = true;
+  if (kv_shared_) {
+    lend_pressure(slot, need, slot, -1);
+    while (!(reserved = m_.kv_reserve(slot, need)) && pc_evict_lru(slot, -1)) {}
+  }
+  bool restored = false;
+  if (reserved) {
+    const PhaseScope restoring(*this, LoopClock::Phase::restore);
+    restored = disk_->read_stream(*e, [&](const uint8_t *payload, size_t bytes) { return m_.snap_disk_import(slot, pos, payload, bytes); });
+  }
+  if (!restored) {
+    if (reserved) {
+      std::fprintf(stderr, "engine: prefix disk cache: %s does not restore; removed\n", e->path.c_str());
+      disk_->remove(*e);
+    }
+    pc_evict(slot);
+    m_.begin(slot);
+    free_slots_.push_back(slot);
+    return -1;
+  }
+  SlotCache &c = pc_[static_cast<size_t>(slot)];
+  c.tier = tier;
+  c.tick = ++pc_tick_;
+  disk_->touch(*e);
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.prefix_queries += static_cast<uint64_t>(TN);
+    stats_.prefix_hits += static_cast<uint64_t>(pos);
+    stats_.prefix_disk_restores++;
+  }
+  m_.note_prompt(slot, TN, pos);
+  if (util::env_flag("XEN_PF_LOG"))
+    std::fprintf(stderr, "prefix: %lld of %lld prompt tokens from disk %s into slot %d\n", static_cast<long long>(pos), static_cast<long long>(TN),
+                 e->path.c_str(), slot);
+  start = pos;
+  return slot;
+}
+
 int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cache, int64_t &start, int tier) {
   start = 0;
   if (free_slots_.empty()) return -1;
@@ -2704,84 +2759,10 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   // 2. where it runs: in place on a parked source when that keeps at least half of what the slot could continue and is
   //    not another chat's sequence (pc_other_chat), or when no other slot is free; else a copy into another slot (an empty
   //    one first, else the least recently used parked one)
-  auto pick_free = [&](int not_this) {
-    int pick = -1;
-    for (int s : free_slots_) {
-      if (s == not_this) continue;
-      const SlotCache &c = pc_[static_cast<size_t>(s)];
-      const bool empty = c.hist.empty() && c.snaps.empty() && c.live < 0;
-      if (pick < 0) {
-        pick = s;
-        continue;
-      }
-      const SlotCache &p = pc_[static_cast<size_t>(pick)];
-      const bool pempty = p.hist.empty() && p.snaps.empty() && p.live < 0;
-      if (empty != pempty) {
-        if (empty) pick = s;
-      } else if (!empty && c.tick < p.tick) {
-        pick = s;
-      }
-    }
-    return pick;
-  };
-  // Optional disk tier: a matching disk checkpoint competes with the RAM candidates by prefix length. Models with a
-  // shared KV pool (qwen38) restore their pages through the same reservation/eviction path below.
-  const PrefixDiskCache::Entry *disk_e = nullptr;
-  if (use_cache && disk_on_ && pc_on_) {
-    disk_->maintain();
-    if (const PrefixDiskCache::Entry *e = disk_->find(T, m_.prefix_strict(), tier)) {
-      const int64_t al = pc_tail_rows(), chunk = std::max(1, m_.prefill_chunk());
-      const bool ok = e->pos >= cfg_.prefix_min_tokens && e->pos < TN && e->pos % std::max(1, m_.snap_align()) == 0 &&
-                      (TN - e->pos >= al || (m_.prefill_min_rows() <= 0 && e->pos == (TN - 1) / chunk * chunk));
-      if (ok && e->pos > best.R) disk_e = e;
-    }
-  }
-  if (disk_e) {
-    const int d = pick_free(-1);
-    if (d >= 0) {
-      free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), d));
-      SlotCache &dc = pc_[static_cast<size_t>(d)];
-      pc_evict(d);
-      m_.begin(d);
-      if (tiers_ > 1) m_.set_rope_tier(d, tier);
-      bool pages_ok = true;
-      if (kv_shared_) {
-        lend_pressure(d, need, d, -1);
-        while (!m_.kv_reserve(d, need)) {
-          if (!pc_evict_lru(d, -1)) { pages_ok = false; break; }
-        }
-      }
-      const bool imported = pages_ok && disk_->read_stream(*disk_e, [&](const uint8_t *p, size_t n) {
-        return m_.snap_disk_import(d, disk_e->pos, p, n);
-      });
-      if (!pages_ok || !imported) {
-        if (pages_ok) std::fprintf(stderr, "engine: prefix disk cache: unreadable checkpoint %s\n", disk_e->path.c_str());
-      }
-      if (imported) {
-        dc.tier = tier;
-        dc.tick = ++pc_tick_;
-        dc.hist.clear();
-        dc.live = -1;
-        dc.pend = -1;
-        dc.head = -1;
-        start = disk_e->pos;
-        disk_->touch(*disk_e);
-        {
-          std::lock_guard<std::mutex> lk(stats_mu_);
-          stats_.prefix_queries += static_cast<uint64_t>(TN);
-          stats_.prefix_hits += static_cast<uint64_t>(start);
-          stats_.prefix_disk_restores++;
-        }
-        m_.note_prompt(d, TN, start);
-        if (util::env_flag("XEN_PF_LOG"))
-          std::fprintf(stderr, "prefix: %lld of %lld prompt tokens from disk %s into slot %d\n", static_cast<long long>(start),
-                       static_cast<long long>(TN), disk_e->path.c_str(), d);
-        return d;
-      }
-      m_.begin(d);
-      free_slots_.push_back(d);
-      disk_e = nullptr;
-    }
+  auto pick_free = [&](int not_this) { return pc_pick_free(not_this); };
+  if (use_cache && disk_) {
+    if (const int slot = place_from_disk(T, need, best.R, tier, start); slot >= 0) return slot;
+    best = pc_find(T, tier);  // a restore that failed may have cleared the slot `best` named
   }
   bool in_place = false, fork = false;
   int dst = -1;
@@ -2916,7 +2897,7 @@ void BatchEngine::loop() {
             if (n <= 0 && !dw) break;
           } while (true);
           double w = lend_park_wait_s();
-          if (disk_on_ && disk_) {
+          if (disk_) {
             const double de = disk_->next_expiry_s();
             if (de >= 0.0 && (w < 0.0 || de < w)) w = de;
           }

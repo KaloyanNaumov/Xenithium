@@ -231,6 +231,7 @@ class StepModelAdapter final : public core::StepModel {
   bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes) override {
     return m_.snap_disk_import(slot, pos, src, bytes);
   }
+  bool snap_savable(int slot) const override { return m_.snap_savable(slot); }
   bool snap_live(int slot) const override { return m_.live_ok(slot); }
   void resume(int slot) override { m_.use_slot(slot); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }

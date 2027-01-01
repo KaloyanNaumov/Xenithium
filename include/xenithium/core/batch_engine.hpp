@@ -374,6 +374,9 @@ class StepModel {
     (void)slot, (void)pos, (void)src, (void)bytes;
     return false;
   }
+  // Whether snap_save can take the slot's state now; false after decode steps on a model that saves only behind a prefill
+  // call.
+  virtual bool snap_savable(int slot) const { (void)slot; return true; }
   virtual bool snap_live(int slot) const { (void)slot; return false; }
   virtual void resume(int slot) { (void)slot; }
   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
@@ -896,6 +899,9 @@ class BatchEngine final : public Engine {
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
   void pc_free_snaps(int slot);     // every snapshot of the slot
   void pc_snapshot(const Req &r, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
+  // A saved snapshot into the slot's list, thinned out, a marked one queued for the disk. sequence: the slot's tokens.
+  void pc_add_snap(int slot, Snap snap, const std::vector<int32_t> &sequence, int tier);
+  int pc_pick_free(int not_this) const;  // the free slot a new sequence takes: an empty one, else the least recently used
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int64_t pc_tail_rows() const;        // the prompt rows a continuation needs after it (prefill_min_rows, else snap_align)
   int pf_call_rows(const Req &r) const;  // the next prefill call's rows when nothing decodes
@@ -964,7 +970,6 @@ class BatchEngine final : public Engine {
   std::vector<int> free_slots_;
   bool pc_on_ = false;                       // the prefix cache
   std::unique_ptr<PrefixDiskCache> disk_;    // optional disk tier (null = off)
-  bool disk_on_ = false;
   struct DiskJob {
     int slot = -1;
     int snap = -1;
@@ -978,6 +983,12 @@ class BatchEngine final : public Engine {
   uint64_t snap_tag_ = 0;
   std::deque<DiskJob> disk_jobs_;            // marks waiting for an idle write
   bool disk_idle_work();                     // one unit of disk work while idle (true = more)
+  void disk_queue(int slot, const Snap &snap, const std::vector<int32_t> &sequence, int tier);  // its idle write
+  int place_from_disk(const std::vector<int32_t> &T, int64_t need, int64_t ram_tokens, int tier, int64_t &start);
+  // Whether the first n tokens name an image or a video. Those ids (past the vocabulary) are numbered anew by every
+  // server process, so after a restart the same ids are another picture: such a prefix neither goes to disk nor comes
+  // from it.
+  [[nodiscard]] bool names_media(const std::vector<int32_t> &tokens, int64_t n) const;
   int tiers_ = 1;  // the model's YaRN tiers
   std::vector<SlotCache> pc_;                // per slot
   uint64_t pc_tick_ = 0;

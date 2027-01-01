@@ -712,6 +712,7 @@ class Model {
   // prefill call (after a prefill, or after decode steps whose last accept count the next call replays).
   size_t snap_bytes(int c) const;
   int snap_capacity() const { return snap_cap_; }
+  bool snap_savable(int slot) const;  // a prefill call was the last on the slot (decode steps leave rows pending)
   int snap_save(int slot);  // an id, -1 = every snapshot in use (or no store)
   // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine's idle work after the
   // load); returns the ids pinned (0: all are)

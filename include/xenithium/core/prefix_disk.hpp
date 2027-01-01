@@ -52,6 +52,7 @@ class PrefixDiskCache {
                     const std::function<bool(uint8_t *, size_t)> &fill,
                     bool has_guard = false, int32_t guard = 0, int tier = 0);
   void touch(const Entry &e) const;
+  void remove(const Entry &e);  // an entry of entries(): the file and the entry (e is gone after it)
   // Removes entries past the age limit and then the least recently used until the byte cap holds.
   void maintain();
   // Seconds until the earliest live entry expires, or -1 when nothing expires.
