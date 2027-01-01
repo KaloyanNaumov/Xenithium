@@ -8263,6 +8263,25 @@ void test_kv_host_pool() {
     }
 }
 
+// What `body` writes to stderr (the engine's log).
+template <class Body>
+std::string stderr_of(Body &&body) {
+  std::FILE *file = std::tmpfile();
+  if (!file) return {};
+  std::fflush(stderr);
+  const int saved = ::dup(STDERR_FILENO);
+  ::dup2(::fileno(file), STDERR_FILENO);
+  body();
+  std::fflush(stderr);
+  ::dup2(saved, STDERR_FILENO);
+  ::close(saved);
+  std::rewind(file);
+  std::string text;
+  for (int ch = 0; (ch = std::fgetc(file)) != EOF;) text.push_back(static_cast<char>(ch));
+  std::fclose(file);
+  return text;
+}
+
 // Disk checkpoints (BatchConfig::prefix_disk_dir) across a restart: a second engine over a fresh model continues what the
 // first one wrote, and every reply is the one of a run without a cache.
 void test_prefix_disk_tier() {
@@ -8277,11 +8296,12 @@ void test_prefix_disk_tier() {
     bool ok = true;
   };
   // the prompts one after the other on a fresh engine; its checkpoints are on disk when this returns
-  auto run = [&](FakeModel &fm, const std::string &dir, const Prompts &prompts, bool live) {
+  auto run = [&](FakeModel &fm, const std::string &dir, const Prompts &prompts, bool live, std::optional<double> cap_gib = std::nullopt) {
     core::BatchConfig bc;
     bc.eos_ids = {0};
     bc.log_interval_s = 0;
     bc.prefix_min_tokens = 16;
+    bc.prefix_disk_gib = cap_gib;
     bc.prefix_cache = !dir.empty();
     bc.prefix_live = live;
     bc.prefix_disk_dir = dir;
@@ -8324,6 +8344,15 @@ void test_prefix_disk_tier() {
     const Run read = run(*after, dir, next, false);
     expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 1 && read.st.prefix_hits == kPrompt && read.replies == cold(next),
            "prefix disk tier: after a restart the next turn continues from disk (" + std::to_string(read.st.prefix_hits) + " tokens), the same reply");
+  }
+  {  // a checkpoint over the cap is not written, and the log says so without a debug switch
+    const std::string dir = (base / "small-cap").string();
+    constexpr double kCapGib = 200.0 / (1ull << 30);  // 200 bytes: under the 800 of the prompt's state
+    const auto fm = model(true);
+    Run r;
+    const std::string log = stderr_of([&] { r = run(*fm, dir, {first}, false, kCapGib); });
+    expect(r.ok && files(dir) == 0 && log.find("a prompt of 100 tokens is not kept") != std::string::npos && log.find("XEN_PREFIX_CACHE_DISK_GIB") != std::string::npos,
+           "prefix disk tier: a checkpoint over the cap is refused, and the log names the prompt and the setting");
   }
   {  // image ids are numbered anew by every server: the same ids name another image after a restart
     const std::string dir = (base / "images").string();

@@ -185,7 +185,7 @@ struct Options {
   int prefix_cache = 1;
   double prefix_cache_gib = 8;
   std::string prefix_cache_disk;            // optional disk tier directory (empty = off)
-  double prefix_cache_disk_gib = 8;         // disk tier cap (0 = off)
+  double prefix_cache_disk_gib = -1;        // disk tier cap (-1 = auto, 0 = off)
   int64_t prefix_cache_disk_max_age_s = 0;  // remove disk checkpoints unused for this long (0 = never)
   double kv_host_gib = 0;  // qwen38: pinned host RAM for finished conversations the KV pool has no room for (0 = drop them)
   int prefix_mark_min = 1024;

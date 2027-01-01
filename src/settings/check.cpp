@@ -120,7 +120,7 @@ std::string value_problem(const Setting &s, std::string_view v) {
     }
     case Kind::real: {
       double x = 0;
-      if (!parse_value(v, x)) return "a number";
+      if (!parse_value(v, x)) return b.words.empty() ? "a number" : "a number or " + std::string(b.words.front());
       return in_range(b, x) ? "" : range_text(b);
     }
     case Kind::choice:

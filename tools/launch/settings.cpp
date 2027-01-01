@@ -121,7 +121,7 @@ Spec spec_of(const settings::Setting &e) {
   if (std::isfinite(e.bounds.hi)) s.hi = e.bounds.hi;
   s.multiple = e.bounds.multiple_of;
   s.allow_empty = e.bounds.empty_ok;
-  s.allow_auto = e.kind == settings::Kind::integer && has_word(e, "auto");
+  s.allow_auto = (e.kind == settings::Kind::integer || e.kind == settings::Kind::real) && has_word(e, "auto");
   s.path_file = e.path == settings::PathRole::file || e.path == settings::PathRole::ranking;
   s.path_auto = e.kind == settings::Kind::path && has_word(e, "auto");
   s.diag = e.delivery == settings::Delivery::environment;

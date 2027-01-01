@@ -500,7 +500,7 @@ struct BatchConfig {
   // Optional second prefix-cache tier: checkpoints persisted in a directory across server restarts. Empty dir / 0 GiB
   // = off. The model must support disk checkpoints (StepModel::snap_disk_key).
   std::string prefix_disk_dir;
-  double prefix_disk_gib = 8.0;
+  std::optional<double> prefix_disk_gib;  // the directory's size cap; nullopt = auto (BatchEngine::disk_open)
   int64_t prefix_disk_max_age_s = 0;
   // Snapshot policy switches (all off = the policy above, bit for bit). The server turns prefix_mark_last and
   // prefix_slot_reserve on unless told otherwise (serve::Options::pc_mark_last / pc_slot_reserve) and takes
@@ -982,6 +982,7 @@ class BatchEngine final : public Engine {
   };
   uint64_t snap_tag_ = 0;
   std::deque<DiskJob> disk_jobs_;            // marks waiting for an idle write
+  void disk_open();                          // the tier of cfg_.prefix_disk_dir, when the model has disk checkpoints
   bool disk_idle_work();                     // one unit of disk work while idle (true = more)
   void disk_queue(int slot, const Snap &snap, const std::vector<int32_t> &sequence, int tier);  // its idle write
   int place_from_disk(const std::vector<int32_t> &T, int64_t need, int64_t ram_tokens, int tier, int64_t &start);

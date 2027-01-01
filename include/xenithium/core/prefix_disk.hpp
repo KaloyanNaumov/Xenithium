@@ -34,6 +34,15 @@ class PrefixDiskCache {
   [[nodiscard]] const std::string &key() const { return key_; }
   [[nodiscard]] const std::vector<Entry> &entries() const { return entries_; }
   [[nodiscard]] uint64_t total_bytes() const;
+  [[nodiscard]] uint64_t cap_bytes() const { return cap_bytes_; }
+  // The size of a checkpoint's file under a model key of key_bytes characters.
+  [[nodiscard]] static uint64_t file_bytes(size_t key_bytes, uint64_t payload_bytes, uint64_t token_count);
+  // The cap of a directory whose user named none. A checkpoint over the cap is never written, so the longest prompt's
+  // fits, whatever the model and its context.
+  [[nodiscard]] static constexpr uint64_t auto_cap_bytes(uint64_t longest_checkpoint_bytes) {
+    constexpr uint64_t kFloor = 8ull << 30;
+    return longest_checkpoint_bytes > kFloor ? longest_checkpoint_bytes : kFloor;
+  }
   [[nodiscard]] bool fits(uint64_t payload_bytes, uint64_t token_count) const;
 
   // Longest checkpoint whose token history is a complete prefix of PROMPT (PROMPT must have a token after it).

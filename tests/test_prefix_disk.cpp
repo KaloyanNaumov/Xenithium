@@ -109,6 +109,20 @@ int main() {
     expect(!cache.read_stream(*cache.find({1, 2, 3}), [&](const uint8_t *, size_t) { called = true; return false; }) && called,
            "stream: a false callback fails the read");
   }
+  {  // a cap of exactly one checkpoint keeps it, a byte less refuses it; auto never refuses the longest prompt's
+    constexpr uint64_t kPayload = 4096, kTokens = 2;
+    const std::string key = "k";
+    const uint64_t one = PrefixDiskCache::file_bytes(key.size(), kPayload, kTokens);
+    const std::vector<uint8_t> p(kPayload, 3);
+    PrefixDiskCache exact, tight;
+    exact.open((dir / "cap-exact").string(), one, 0, key);
+    tight.open((dir / "cap-tight").string(), one - 1, 0, key);
+    expect(exact.fits(kPayload, kTokens) && exact.write(kTokens, {1, 2}, p.data(), p.size()) && exact.total_bytes() == one, "cap: a checkpoint of exactly the cap is kept");
+    expect(!tight.fits(kPayload, kTokens) && !tight.write(kTokens, {1, 2}, p.data(), p.size()) && tight.entries().empty(), "cap: one byte less refuses it");
+    constexpr uint64_t kGib = 1ull << 30;
+    expect(PrefixDiskCache::auto_cap_bytes(kGib) == 8 * kGib && PrefixDiskCache::auto_cap_bytes(23 * kGib) == 23 * kGib,
+           "cap: auto is 8 GiB, or the longest prompt's checkpoint when that is larger");
+  }
   {
     const fs::path age_dir = dir / "age";
     PrefixDiskCache cache;

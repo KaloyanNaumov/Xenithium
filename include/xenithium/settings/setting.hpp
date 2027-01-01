@@ -227,9 +227,9 @@ constexpr Binding bind() {
           .type = detail::field_type<T>()};
 }
 
-// An integer member whose sentinel `Sentinel` is spelled "auto" (XEN_KV_POOL_TOKENS: -1 = auto).
+// A number member whose sentinel `Sentinel` is spelled "auto" (XEN_KV_POOL_TOKENS: -1 = auto).
 template <auto Member, auto Sentinel>
-  requires std::is_member_object_pointer_v<decltype(Member)> && std::is_integral_v<typename detail::member_of<decltype(Member)>::type>
+  requires std::is_member_object_pointer_v<decltype(Member)> && std::is_arithmetic_v<typename detail::member_of<decltype(Member)>::type>
 constexpr Binding bind_auto() {
   using T = typename detail::member_of<decltype(Member)>::type;
   return {.get = [](const serve::Options &o) { return o.*Member == Sentinel ? std::string("auto") : format_value(o.*Member); },

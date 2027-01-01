@@ -143,6 +143,12 @@ void test_parse() {
   expect(!graphs.bind.set(o, "2") && graphs.bind.set(o, "0") && !o.graphs, "strict parse: a toggle is 0 or 1");
   expect(pool.bind.set(o, "auto") && o.kv_pool_tokens == -1 && pool.bind.set(o, "4096") && o.kv_pool_tokens == 4096 && pool.bind.get(o) == "4096",
          "the KV pool's auto word round-trips");
+  const st::Setting &disk = *cat.find("XEN_PREFIX_CACHE_DISK_GIB");
+  const auto bad_disk = st::check_value(disk, "many"), negative_disk = st::check_value(disk, "-1");
+  expect(cat.default_of(disk) == "auto" && disk.bind.set(o, "2.5") && o.prefix_cache_disk_gib == 2.5 && disk.bind.get(o) == "2.5" && disk.bind.set(o, "auto") &&
+             o.prefix_cache_disk_gib == -1 && disk.bind.get(o) == "auto" && !st::check_value(disk, "auto") && !st::check_value(disk, "0") &&
+             negative_disk && bad_disk && bad_disk->message.find("a number or auto") != std::string::npos,
+         "a real setting's auto word round-trips, and the message for a bad value names it");
   const st::Setting &age = *cat.find("XEN_PREFIX_CACHE_DISK_MAX_AGE");
   expect(age.kind == st::Kind::duration && age.bind.set(o, "24h") && o.prefix_cache_disk_max_age_s == 86400 &&
              age.bind.set(o, "90m") && o.prefix_cache_disk_max_age_s == 5400 &&

@@ -181,10 +181,12 @@ uint64_t PrefixDiskCache::total_bytes() const {
   return n;
 }
 
+uint64_t PrefixDiskCache::file_bytes(size_t key_bytes, uint64_t payload_bytes, uint64_t token_count) {
+  return sizeof(Header) + key_bytes + token_count * sizeof(int32_t) + payload_bytes;
+}
+
 bool PrefixDiskCache::fits(uint64_t payload_bytes, uint64_t token_count) const {
-  if (!enabled()) return false;
-  const uint64_t overhead = sizeof(Header) + static_cast<uint64_t>(key_.size()) + token_count * sizeof(int32_t);
-  return payload_bytes <= cap_bytes_ && overhead <= cap_bytes_ - payload_bytes;
+  return enabled() && file_bytes(key_.size(), payload_bytes, token_count) <= cap_bytes_;
 }
 
 const PrefixDiskCache::Entry *PrefixDiskCache::find(const std::vector<int32_t> &prompt, bool require_guard, int tier) const {
@@ -263,7 +265,7 @@ bool PrefixDiskCache::write_stream(int64_t pos, const std::vector<int32_t> &toke
                                    bool has_guard, int32_t guard, int tier) {
   if (!enabled() || pos <= 0 || tokens.size() != static_cast<size_t>(pos)) return false;
   if (!fits(bytes, tokens.size())) return false;
-  const uint64_t total = sizeof(Header) + key_.size() + tokens.size() * sizeof(int32_t) + bytes;
+  const uint64_t total = file_bytes(key_.size(), bytes, tokens.size());
   if (total > std::numeric_limits<size_t>::max()) return false;
   const std::filesystem::path final = dir_ / checkpoint_name(key_, pos, tokens);
   const std::filesystem::path tmp = final.string() + ".tmp";

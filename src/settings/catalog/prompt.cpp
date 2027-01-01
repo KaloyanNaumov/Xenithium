@@ -15,6 +15,7 @@ constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"6
 constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
 constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
+constexpr std::string_view kPrefixCacheDiskGibWords[] = {"auto"};
 constexpr Choice kKvHostGibChoices[] = {{"0", "off"}, {"8"}, {"16"}, {"32"}};
 constexpr Choice kResumeAlignChoices[] = {{"0", "the prefill chunk"}, {"64"}, {"256"}, {"1024"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
@@ -157,12 +158,16 @@ constexpr Setting kEntries[] = {
         "A prompt with an image or a video is not kept on disk. Checkpoints belong to the model's folder name: empty the directory after "
         "replacing the files in that folder."},
     {.key = "XEN_PREFIX_CACHE_DISK_GIB", .flag = "--prefix-cache-disk-gib", .label = "Prefix cache disk size", .group = Group::prompt, .kind = Kind::real,
-     .bounds = {.lo = 0}, .bind = bind<&serve::Options::prefix_cache_disk_gib>(), .unit = "GiB", .value_hint = "F",
+     .bounds = {.lo = 0, .words = kPrefixCacheDiskGibWords}, .bind = bind_auto<&serve::Options::prefix_cache_disk_gib, -1>(), .unit = "GiB", .value_hint = "auto|F",
      .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,
-     .brief = "Disk space cap for the prefix cache's disk tier. `0` disables the disk tier even when a directory is set.\n"
+     .brief = "Disk space cap for the prefix cache's disk tier. A conversation whose checkpoint is larger than the cap is not kept, and the server's log says so.\n"
+         "\n"
+         "`auto`  8 GiB, or one checkpoint of the longest prompt the context allows when that is larger (at 1M tokens about 15 GiB on qwen38, 23 on nemochonk)\n"
+         "`0`  no disk tier even when a directory is set\n"
          "\n"
          "Gives (more): + checkpoints kept across restarts.\n"
-         "Takes (more): - disk space. When full, least recently used checkpoints are removed first."},
+         "Takes (more): - disk space. When full, least recently used checkpoints are removed first, after the new one is written: the "
+         "directory needs room for one checkpoint over the cap."},
     {.key = "XEN_PREFIX_CACHE_DISK_MAX_AGE", .flag = "--prefix-cache-disk-max-age", .label = "Prefix cache disk max age", .group = Group::prompt,
      .kind = Kind::duration, .bounds = {.lo = 0}, .bind = bind_duration<&serve::Options::prefix_cache_disk_max_age_s>(), .unit = "seconds", .value_hint = "S",
      .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,

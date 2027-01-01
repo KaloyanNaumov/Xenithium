@@ -19,6 +19,9 @@ namespace xenithium::core {
 
 namespace {
 using dsec = std::chrono::duration<double>;
+constexpr double kBytesPerGib = 1024.0 * 1024.0 * 1024.0;
+double gib_of(uint64_t bytes) { return static_cast<double>(bytes) / kBytesPerGib; }
+
 constexpr int kTreePathMax = 64;  // a tree row's path tokens (a segment holds <= max_rows rows)
 
 // The leading rows of a draft tree that are a chain: row r's parent is row r - 1 (parents[0] = -1 is the fed token's
@@ -145,17 +148,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   pc_.assign(static_cast<size_t>(m_.slots()), SlotCache{});
   pc_on_ = cfg_.prefix_cache && m_.snap_capacity() > 0;  // 
   if (pc_on_) snap_host_bytes_ = m_.snap_host_bytes();
-  if (pc_on_ && !cfg_.prefix_disk_dir.empty() && cfg_.prefix_disk_gib > 0.0) {
-    const std::string key = m_.snap_disk_key();
-    if (!key.empty()) {
-      disk_ = std::make_unique<PrefixDiskCache>();
-      disk_->open(cfg_.prefix_disk_dir, static_cast<uint64_t>(cfg_.prefix_disk_gib * 1073741824.0), cfg_.prefix_disk_max_age_s, key);
-      std::fprintf(stderr, "engine: prefix disk cache %s: %zu checkpoints, %.2f GiB, max age %lld s\n", disk_->dir().c_str(),
-                   disk_->entries().size(), static_cast<double>(disk_->total_bytes()) / 1073741824.0, static_cast<long long>(cfg_.prefix_disk_max_age_s));
-    } else {
-      std::fprintf(stderr, "engine: prefix disk cache off (model has no disk snapshots)\n");
-    }
-  }
+  if (pc_on_ && !cfg_.prefix_disk_dir.empty() && cfg_.prefix_disk_gib.value_or(1.0) > 0.0) disk_open();
   pc_stats();
   // the snapshot policy switches (BatchConfig::prefix_mark_last ...)
   if (pc_on_ && (cfg_.prefix_mark_last || cfg_.prefix_slot_reserve || cfg_.prefix_fork_unshared) && util::env_flag("XEN_PF_LOG"))
@@ -2430,6 +2423,22 @@ bool BatchEngine::names_media(const std::vector<int32_t> &tokens, int64_t n) con
   return std::any_of(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(n), [V = m_.vocab()](int32_t t) { return t >= V; });
 }
 
+void BatchEngine::disk_open() {
+  const std::string key = m_.snap_disk_key();
+  if (key.empty()) {
+    std::fprintf(stderr, "engine: prefix disk cache off (model has no disk snapshots)\n");
+    return;
+  }
+  const int64_t longest = m_.capacity();
+  const uint64_t longest_bytes = PrefixDiskCache::file_bytes(key.size(), m_.snap_disk_bytes(0, longest), static_cast<uint64_t>(longest));
+  const uint64_t cap = cfg_.prefix_disk_gib ? static_cast<uint64_t>(*cfg_.prefix_disk_gib * kBytesPerGib) : PrefixDiskCache::auto_cap_bytes(longest_bytes);
+  disk_ = std::make_unique<PrefixDiskCache>();
+  disk_->open(cfg_.prefix_disk_dir, cap, cfg_.prefix_disk_max_age_s, key);
+  std::fprintf(stderr, "engine: prefix disk cache %s: %zu checkpoints, %.2f of %.2f GiB (a prompt of %lld tokens takes %.2f GiB), max age %lld s\n",
+               disk_->dir().c_str(), disk_->entries().size(), gib_of(disk_->total_bytes()), gib_of(cap), static_cast<long long>(longest),
+               gib_of(longest_bytes), static_cast<long long>(cfg_.prefix_disk_max_age_s));
+}
+
 void BatchEngine::disk_queue(int slot, const Snap &snap, const std::vector<int32_t> &sequence, int tier) {
   // A strict model's drafter state at pos depends on the token at pos, which the snapshot at a prompt's end has not seen.
   const bool strict = m_.prefix_strict();
@@ -2464,7 +2473,8 @@ bool BatchEngine::disk_idle_work() {
   const size_t bytes = m_.snap_disk_bytes(job.slot, job.pos);
   if (bytes == 0) return true;
   if (!disk_->fits(bytes, job.tokens.size())) {
-    if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: %lld tokens do not fit the disk cap\n", static_cast<long long>(job.pos));
+    std::fprintf(stderr, "engine: prefix disk cache: a prompt of %lld tokens is not kept: it takes %.2f GiB, the cap is %.2f GiB (XEN_PREFIX_CACHE_DISK_GIB)\n",
+                 static_cast<long long>(job.pos), gib_of(PrefixDiskCache::file_bytes(disk_->key().size(), bytes, job.tokens.size())), gib_of(disk_->cap_bytes()));
     return true;
   }
   const bool wrote = disk_->write_stream(job.pos, job.tokens, bytes, [&](uint8_t *dst, size_t n) {

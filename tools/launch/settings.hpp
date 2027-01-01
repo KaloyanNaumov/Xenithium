@@ -38,7 +38,7 @@ struct Spec {
   double lo = -1e300, hi = 1e300;
   int64_t multiple = 0;  // Int: the value must be a multiple of this (0 = any)
   bool allow_empty = false;
-  bool allow_auto = false;  // Int: the word "auto" is also valid
+  bool allow_auto = false;  // Int, Float: the word "auto" is also valid
   bool path_file = false;  // Path: a file (else a directory)
   bool path_auto = false;  // Path: the word "auto" is also valid (the model's own file, resolved by the script)
   bool diag = false;  // read by the server from its environment (a two-column table of docs/server-env.md)
