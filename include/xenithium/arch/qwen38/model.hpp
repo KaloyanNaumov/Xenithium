@@ -1149,8 +1149,12 @@ class Model {
   void pf_gdn_owner_init();
   void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other cards (two or four cards)
   // each card's own rows of the lane to the other cards; written: per card the event of its last kernel that writes them
-  // (empty = the copies follow everything on the card's queue so far)
-  void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
+  // (empty = the copies follow everything on the card's queue so far). A wait passes on its own number only, so a card's
+  // next write to a line must come after every other card read this one: between two shares of a lane stands a module sum,
+  // for which each card sends its part after it has waited here. ple: the n-gram block's share has no sum behind it (the
+  // attention mixer shares the lane next), so it goes over the selection's lines (Pf::sel); pf_lane_wait(PfReader::ple)
+  // reads those.
+  void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0, bool ple = false);
   // What reads a lane's shared rows (the profile's split of their waits); qsa_select = the top-512 selection's rows.
   enum class PfReader { gdn, qsa, qsa_select, moe, ple, state, kCount };
   void pf_lane_wait(int lane, PfReader reader);  // each card waits for the other owners' rows of the lane's last share

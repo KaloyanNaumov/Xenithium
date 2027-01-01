@@ -580,7 +580,7 @@ Model::PfShared Model::pf_shared(BufOf buf_of, size_t row_bytes) {
   return set;
 }
 
-void Model::pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written, int tail) {
+void Model::pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written, int tail, bool ple) {
   PfRun::Lane &ln = pf_run_->lanes[static_cast<size_t>(lane)];
   std::vector<PfShared> at_lane(sets.begin(), sets.end());  // the lane's rows of each buffer
   std::vector<k::SplitShare> shares;
@@ -592,7 +592,7 @@ void Model::pf_lane_share(int lane, std::span<const PfShared> sets, std::span<co
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     const sycl::event *after = written.empty() ? nullptr : &written[static_cast<size_t>(c)];
-    k::pair_split_share(fab_.compute(c), &*K.pf.side, c, ln.m, shares, K.pf.lane[lane], ln.share_seq, after, tail);
+    k::pair_split_share(fab_.compute(c), &*K.pf.side, c, ln.m, shares, ple ? K.pf.sel[lane] : K.pf.lane[lane], ln.share_seq, after, tail);
   }
 }
 
@@ -605,7 +605,8 @@ void Model::pf_lane_wait(int lane, PfReader reader) {
   span.reader = reader;
   span.lane = lane;
   for (int c = 0; c < nc_; ++c) {
-    k::PairSplit sp = cards_[static_cast<size_t>(c)]->pf.lane[lane];
+    const Card &K = *cards_[static_cast<size_t>(c)];
+    k::PairSplit sp = reader == PfReader::ple ? K.pf.sel[lane] : K.pf.lane[lane];
     if (spans) {
       span.at[c] = R.stamp_n[c];
       sp.wait_span = pf_stamps_[c] + R.stamp_n[c];
@@ -952,7 +953,7 @@ void Model::pf_owner_ple(int layer) {
       gated[c] = k::ple_rows_gate(q, ps_.shape, own.lo, own.hi, emb, ps_.w[c], K.pf.ple, st.residual()).gate;
     }
     const PfShared x = pf_shared([](Card &K) { return K.pf.ple.x; }, static_cast<size_t>(C) * sizeof(bf16));
-    pf_lane_share(j, std::span<const PfShared>(&x, 1), std::span<const sycl::event>(gated, static_cast<size_t>(nc_)), k::kPleRing);
+    pf_lane_share(j, std::span<const PfShared>(&x, 1), std::span<const sycl::event>(gated, static_cast<size_t>(nc_)), k::kPleRing, true);
   }
   if (layer > 0)
     for (int c = 0; c < nc_; ++c) R.cs[static_cast<size_t>(c)].cur ^= 1;
@@ -1851,7 +1852,7 @@ void Model::pf_members_ple(int layer) {
   }
   // every row's conv inputs: a member's last rows, which its slot's ring takes, may sit anywhere in the call
   const PfShared x = pf_shared([](Card &K) { return K.pf.ple.x; }, static_cast<size_t>(C) * sizeof(bf16));
-  pf_lane_share(0, std::span<const PfShared>(&x, 1), std::span<const sycl::event>(gated, static_cast<size_t>(nc_)));
+  pf_lane_share(0, std::span<const PfShared>(&x, 1), std::span<const sycl::event>(gated, static_cast<size_t>(nc_)), 0, true);
   pf_lane_wait(0, PfReader::ple);
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
