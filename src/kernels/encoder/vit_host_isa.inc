@@ -1,6 +1,7 @@
 // Xenithium · the inner loops of vit_host.cpp for one instruction set. Included once per set, with XEN_VIT_NS (the
-// namespace), XEN_VIT_TARGET (the functions' target attribute), kLanes16 registers of V for 16 floats, and the helpers
-// load / store / set1 / fmadd / add / mul / sub / div / max / exp2i on V defined in that namespace.
+// namespace) and XEN_VIT_TARGET (the functions' target attribute) set. That namespace defines V, its kLanes floats, the
+// kLanes16 registers of V for 16 of them, and the helpers on V: load / load_bf16 / store / set1 / fmadd / add / sub / mul /
+// div / max_of / round_of / scale2 / zero_below.
 
 namespace XEN_VIT_NS {
 

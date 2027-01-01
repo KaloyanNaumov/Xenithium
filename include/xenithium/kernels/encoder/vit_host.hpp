@@ -1,11 +1,11 @@
-// Xenithium · the vision tower's arithmetic on the host CPU, for a tower that takes no VRAM (arch/common/vision_host.hpp).
+// Xenithium · the vision tower's arithmetic on the host CPU, for a tower that takes no VRAM (arch/common/host_vit.hpp).
 //
 // The ops of kernels/encoder/vit.hpp in fp32: the same formulas with no rounding to bf16 between them, so a row differs
 // from a card's by the card's rounding. Weights stay bf16 as stored, packed for the product (half of fp32's RAM and reads).
 //
 // Every op is one fixed sequence of IEEE operations per element, the same in the scalar, AVX2 and AVX-512 code and
 // whatever range of rows or columns a call takes: bits depend neither on the CPU nor on how the work is split over
-// threads (tests/test_vit_host.cpp).
+// threads (tests/test_host_vit.cpp).
 #pragma once
 
 #include <cstddef>
