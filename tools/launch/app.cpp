@@ -313,7 +313,7 @@ struct Snapshot {
 
 class Monitor {
  public:
-  explicit Monitor(bool live) : live_(live) {
+  Monitor(bool live, std::string root) : live_(live), root_(std::move(root)) {
     if (live_) th_ = std::thread([this] { run(); });
   }
   ~Monitor() {
@@ -401,7 +401,7 @@ class Monitor {
       bool dok = true;
       const bool do_docker = now >= docker_due_.load();
       if (do_docker) {
-        cont = docker_containers(dok);
+        cont = docker_containers(root_, dok);
         docker_due_ = now + std::chrono::seconds(5);
       }
       // Readiness and metrics of the server on the watched port.
@@ -493,6 +493,7 @@ class Monitor {
   }
 
   bool live_;
+  std::string root_;  // the repo, for the container check
   std::atomic<bool> stop_{false};
   std::atomic<Clock::time_point> docker_due_{Clock::time_point{}};
   std::thread th_;
@@ -719,7 +720,7 @@ struct App::Impl {
   std::vector<std::pair<Rect, int>> tab_at;
   int list_rows_visible = 10, log_rows_visible = 10;
 
-  explicit Impl(AppConfig c) : cfg(std::move(c)), mon(cfg.live) {
+  explicit Impl(AppConfig c) : cfg(std::move(c)), mon(cfg.live, cfg.root) {
     models_dir_cli = !cfg.models_dir.empty();  // a --models DIR was passed (read from cfg: c is already moved)
     if (cfg.env_path.empty()) cfg.env_path = join_path(cfg.root, "server.env");
     if (cfg.state_dir.empty()) cfg.state_dir = join_path(cfg.root, "build/launch");
@@ -2119,7 +2120,7 @@ struct App::Impl {
     }
     const int port = std::atoi(val("XEN_PORT").c_str());
     const bool busy = cfg.live && port_in_use(port);
-    check(busy ? 0 : 1, "port " + std::to_string(port), busy ? "in use" : "free");
+    check(busy ? 0 : 1, "port " + std::to_string(port), busy ? "in use: set another XEN_PORT" : "free");
     if (stub) check(3, "cards", "not needed (stub engine)");
     else if (!s.docker_known) check(2, "cards", "docker not checked yet");
     else if (!s.docker_ok) check(2, "cards", "docker not reachable");
@@ -2127,7 +2128,7 @@ struct App::Impl {
       std::string names;
       for (const auto &c : s.containers) names += (names.empty() ? "" : " ") + c;
       check(0, "cards held by containers", names);
-    } else check(1, "cards free", "no containers running");
+    } else check(1, "cards free", "no other container can reach a GPU");
     if (!stub && !model.arch.empty()) {  // what the server will print for the cards it opens, under these settings
       const CardsSummary cs = setup_cards();
       check(cs.ok ? 1 : 2, "cards and launch profile", cs.ok ? "as the server will print them at start" : "not resolved here");

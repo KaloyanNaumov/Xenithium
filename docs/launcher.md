@@ -232,7 +232,7 @@ the engine serves, every setting is valid (the max context at most 1,048,576 on 
 checkpoint's `max_position_embeddings` a warning names the YaRN factor the load will pick, which does not block), the **KV context** the
 launch will have (the memory plan's pool and what it holds: `KV context ~1,112,000 tokens - 2 x the 524,288 max context, or 16 x 69,440`; a
 plan that fails, e.g. a max context whose KV does not fit, shows its reason as a warning, with the largest slots and max
-context that fit on these cards), the port is free, no Docker container holds the cards
+context that fit on these cards), the port is free, no other Docker container can reach a GPU
 (skipped for the stub engine), the cards the launch opens and the launch profile they get, and whether unsaved values are being launched (they are launched
 as shown; the file is not changed). It refuses while any `xenithium-server` runs.
 

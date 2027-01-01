@@ -42,6 +42,7 @@
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/grammar_checker.hpp"
+#include "xenithium/server/lane_workers.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/server/spec_cache.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -2737,6 +2738,89 @@ void test_spec_cache() {
          "spec cache: while a client's grammar compiles, another is told to retry; schemas and cached grammars are served");
   expect(cache.get("other", Lane::single, good).spec == spec && cache.get("slow", Lane::single, good).spec == spec,
          "spec cache: once it is done the others compile, and it is cached");
+
+  // Wait::defer (a prepare thread): a client grammar not cached comes back for its lane's worker, nothing compiled; a
+  // cached one, a kept failure and Lane::open are answered as before. Wait::expired (a worker's queue ran out): busy.
+  const int before = compiles;
+  const auto deferred = cache.get("new", Lane::single, good, SpecCache::Wait::defer);
+  const auto deferred_limits = cache.get("new limits", Lane::limits, good, SpecCache::Wait::defer);
+  const bool defer_served = cache.get("a", Lane::single, good, SpecCache::Wait::defer).spec == spec &&
+                            cache.get("b", Lane::single, bad, SpecCache::Wait::defer).err == "no" &&
+                            cache.get("open new", Lane::open, good, SpecCache::Wait::defer).spec == spec;
+  expect(deferred.deferred == Lane::single && !deferred.spec && !deferred.busy && deferred_limits.deferred == Lane::limits && defer_served &&
+             compiles == before + 1,
+         "spec cache: Wait::defer leaves a client grammar not cached to its lane, serves the cache and compiles Lane::open");
+  const auto expired = cache.get("new", Lane::single, good, SpecCache::Wait::expired);
+  expect(expired.busy && !expired.spec && !expired.deferred && expired.err.find("retry later") != std::string::npos &&
+             cache.get("a", Lane::single, good, SpecCache::Wait::expired).spec == spec && compiles == before + 1,
+         "spec cache: Wait::expired answers a client grammar not cached as busy and serves the cache");
+}
+
+// One worker per lane, first in first out; a job queued past the wait is run as expired at its deadline, not after the
+// job in front of it; stop() returns the jobs no thread took.
+void test_lane_workers() {
+  using namespace std::chrono_literals;
+  using xenithium::server::LaneWorkers;
+  constexpr auto kWait = 300ms;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<std::string> ran;  // "<job>" or "<job>!" (expired), in the order they ran
+  std::promise<void> held_started, release_held;
+  std::shared_future<void> release = release_held.get_future().share();
+  LaneWorkers<std::string> w(2, kWait, [&](std::string job, bool expired) {
+    if (job == "held") {
+      held_started.set_value();
+      release.wait();
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    ran.push_back(job + (expired ? "!" : ""));
+    cv.notify_all();
+  });
+  const auto ran_has = [&](size_t n, std::chrono::milliseconds within) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, within, [&] { return ran.size() >= n; });
+  };
+  w.post(0, "held");
+  held_started.get_future().wait();
+  w.post(0, "behind");
+  w.post(1, "beside");
+  const bool beside_first = ran_has(1, 2000ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool behind_expired = ran_has(2, 2000ms);
+  const double behind_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  release_held.set_value();
+  ran_has(3, 2000ms);
+  w.post(1, "after");
+  ran_has(4, 2000ms);
+  std::vector<std::string> seen;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    seen = ran;
+  }
+  std::string order;
+  for (const std::string &s : seen) order += s + " ";
+  expect(beside_first && behind_expired && order == "beside behind! held after ",
+         "lane workers: a lane runs beside a held one; a job behind it expires at its deadline, before the held job ends (" + order +
+             std::to_string(static_cast<int>(behind_ms)) + " ms)");
+
+  std::promise<void> started2, release2;
+  std::shared_future<void> rel2 = release2.get_future().share();
+  LaneWorkers<std::string> s(1, 10s, [&](std::string job, bool) {
+    if (job == "held") {
+      started2.set_value();
+      rel2.wait();
+    }
+  });
+  s.post(0, "held");
+  started2.get_future().wait();
+  s.post(0, "queued");
+  std::thread releaser([&] {
+    std::this_thread::sleep_for(50ms);
+    release2.set_value();
+  });
+  const std::vector<std::string> left = s.stop();
+  releaser.join();
+  expect(left.size() == 1 && left[0] == "queued", "lane workers: stop() lets the running job end and returns the queued one");
 }
 
 // The grammar checker's child, played by a shell: answers, the time limit, the memory limit, the mask time limit, a child that
@@ -6446,6 +6530,86 @@ void test_media_lane(const std::string &tokdir) {
          "server: media keys written with JSON escapes are refused (" + std::to_string(escaped) + ")");
 }
 
+// A client grammar not compiled yet leaves its prepare thread for its lane's worker, so slow grammars never hold every
+// prepare thread: with two threads, a regex (one lane) and a schema with number limits (the other lane) both stuck in
+// the grammar check, a plain chat is still answered. A third grammar queued behind the held regex is told to retry when
+// the lanes' wait (SpecCache::max_wait) is over, not when the regex ends; the held ones finish once released. With no
+// prepare threads the loop thread defers it the same way.
+void test_grammar_lanes(const std::string &tokdir) {
+  if (!text::xgrammar_available()) {
+    std::printf("server: built without xgrammar, the grammar lanes' cases skipped\n");
+    return;
+  }
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 8192;
+  sc.script = tok.encode("Fine.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-grammar-lanes-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  std::filesystem::remove(dir / "release");
+  // The grammar checker's child, played by a shell: a source naming "hold" (the regexes) or "minimum" (the schema)
+  // marks itself held (a file per kind) and passes once the test makes the release file; any other source passes.
+  const std::string d = dir.string();
+  const std::string child = "echo ready; while read kind n; do s=$(head -c $n); case $s in *hold*|*minimum*) touch " + d +
+                            "/held-$kind; while [ ! -e " + d + "/release ]; do sleep 0.01; done;; esac; echo '{\"ok\":true}'; done";
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, kVocab, nullptr,
+               [&](xenithium::server::Config &cfg) { cfg.grammar_check = {"/bin/sh", "-c", child}; });
+  const auto completion_status = [&](const std::string &guided) {
+    try {
+      return xenithium::http::request("POST", r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4," + guided + "}", 30).status;
+    } catch (const std::exception &) {
+      return 0;
+    }
+  };
+  int regex_status = 0, schema_status = 0;
+  std::thread regex([&] { regex_status = completion_status("\"guided_regex\":\"holdA\""); });
+  std::thread schema([&] { schema_status = completion_status(R"("guided_json":{"type":"integer","minimum":1,"maximum":10})"); });
+  const auto held = [&](const char *kind) { return std::filesystem::exists(dir / (std::string("held-") + kind)); };
+  for (int i = 0; i < 500 && !(held("regex") && held("json_schema")); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const bool both_held = held("regex") && held("json_schema");
+  xenithium::http::Response behind;
+  std::thread queued([&] {
+    try {
+      behind = xenithium::http::request("POST", r.base + "/v1/completions", R"({"prompt":"x","max_tokens":4,"guided_regex":"holdC"})", 6);
+    } catch (const std::exception &) {  // no answer within 6 s: status 0
+    }
+  });
+  int text_status = 0;  // 0: no answer within 3 s (every prepare thread held)
+  try {
+    text_status = xenithium::http::request("POST", r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", 3).status;
+  } catch (const std::exception &) {
+  }
+  queued.join();  // answered at the lanes' wait while the regex in front of it is still held
+  const bool still_held = !std::filesystem::exists(dir / "release");
+  std::ofstream(dir / "release").put('\n');
+  regex.join();
+  schema.join();
+  expect(both_held && text_status == 200, "server: a chat is answered while a regex and a schema with number limits hold their grammar check (" +
+                                              std::to_string(text_status) + ")");
+  expect(still_held && behind.status == 503 && behind.body.find("retry later") != std::string::npos,
+         "server: a grammar queued behind a held one is told to retry at the lanes' wait (" + std::to_string(behind.status) + ")");
+  expect(regex_status == 200 && schema_status == 200,
+         "server: the held grammars finish once released (" + std::to_string(regex_status) + ", " + std::to_string(schema_status) + ")");
+
+  core::StubEngine inline_stub(sc);
+  Running inline_server;
+  start_server(inline_server, inline_stub, tok, chat.get(), 0, {}, 0, nullptr, kVocab, nullptr,
+               [&](xenithium::server::Config &cfg) { cfg.grammar_check = {"/bin/sh", "-c", child}; });
+  int inline_status = 0;
+  post(inline_server.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":4,\"guided_regex\":\"b+\"}", &inline_status);
+  expect(inline_status == 200, "server: with no prepare threads a client grammar is compiled on its lane's worker (" + std::to_string(inline_status) + ")");
+  std::filesystem::remove_all(dir);
+}
+
 
 // POST /v1/responses (stateless, over the chat path). The input -> messages translation is checked on the
 // rendered prompt (RecEngine), the output items and the streamed events on the stub's scripted reply.
@@ -6564,9 +6728,9 @@ void test_responses(const std::string &tokdir) {
     json::Value req, chat_req;
     std::string e, param;
     std::vector<std::string> left_out;
-    const bool parsed = json::parse("{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"namespace\"}]}", req, &e);
+    const bool parsed = json::parse("{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"image_generation\"}]}", req, &e);
     const bool ok = parsed && xenithium::server::responses::to_chat(req, chat_req, e, param, &left_out);
-    expect(ok && left_out == std::vector<std::string>{"web_search", "namespace"}, "responses: to_chat names the tool types it left out");
+    expect(ok && left_out == std::vector<std::string>{"web_search", "image_generation"}, "responses: to_chat names the tool types it left out");
   }
   {  // a malformed tool is refused, not left out; so is a forced call when no function tool is left
     const std::string fn = "{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
@@ -6579,6 +6743,7 @@ void test_responses(const std::string &tokdir) {
         {"a tool without a type", "\"tools\":[" + fn + ",{\"name\":\"lost\"}]", 400},
         {"a tool with an empty type", "\"tools\":[{\"type\":\"\",\"name\":\"lost\"}]", 400},
         {"a tool that is a string", "\"tools\":[\"get_weather\"]", 400},
+        {"a namespace without its tools", "\"tools\":[{\"type\":\"namespace\",\"name\":\"goals\"}]", 400},
         {"only web_search, a call required", search + ",\"tool_choice\":\"required\"", 400},
         {"only web_search, a function named", search + ",\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"}", 400},
         {"only web_search, tool_choice auto", search + ",\"tool_choice\":\"auto\"", 200},
@@ -6590,7 +6755,7 @@ void test_responses(const std::string &tokdir) {
       expect(st == c.status, "server: /v1/responses: " + std::string(c.what) + " -> " + std::to_string(c.status) + " (" + std::to_string(st) + ")");
     }
   }
-  {  // hosted and grouped tools are left out of the prompt, the function tool beside them is kept
+  {  // hosted tools are left out of the prompt; a namespace's members are offered under "namespace.name"
     int st = 0;
     post(r.base + "/v1/responses",
          "{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},"
@@ -6599,10 +6764,11 @@ void test_responses(const std::string &tokdir) {
          &st);
     const std::string prompt = last_prompt();
     const bool kept = prompt.find("\"name\": \"get_weather\"") != std::string::npos;
-    const bool left_out = prompt.find("create_goal") == std::string::npos && prompt.find("web_search") == std::string::npos;
-    expect(st == 200 && kept && left_out,
-           "server: /v1/responses leaves web_search and namespace tools out of the prompt and keeps the function tool (" + std::to_string(st) +
-               std::string(kept ? "" : " no-function-tool") + (left_out ? "" : " not-left-out") + ")");
+    const bool grouped = prompt.find("\"name\": \"goals.create_goal\"") != std::string::npos;
+    const bool left_out = prompt.find("web_search") == std::string::npos;
+    expect(st == 200 && kept && grouped && left_out,
+           "server: /v1/responses leaves web_search out of the prompt and offers function and namespace tools (" + std::to_string(st) +
+               std::string(kept ? "" : " no-function-tool") + (grouped ? "" : " no-namespace-tool") + (left_out ? "" : " not-left-out") + ")");
   }
   {  // streaming: the event sequence
     const auto res = xenithium::http::request("POST", r.base + "/v1/responses",
@@ -6680,6 +6846,107 @@ void test_responses_tools(const std::string &tokdir) {
   expect(res.status == 200 && added_name == "get_weather" && streamed == "{\"city\": \"Paris\"}" && done_args == streamed && !ev.empty() &&
              ev.back().first == "response.completed",
          "server: /v1/responses stream: function_call item added, argument deltas, arguments done, completed");
+}
+
+// The tools as Codex sends them: declared in an additional_tools input item, grouped in namespaces ("functions" is the
+// default one), one of them "custom" (raw text in place of JSON arguments).
+const std::string kCodexTools =
+    "{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":["
+    "{\"type\":\"namespace\",\"name\":\"functions\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"description\":\"Run code.\","
+    "\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"start: SOURCE\"}}]},"
+    "{\"type\":\"namespace\",\"name\":\"clock\",\"tools\":[{\"type\":\"function\",\"name\":\"sleep\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{\"ms\":{\"type\":\"integer\"}}}}]}]}";
+
+// The input items and the tools of a Codex conversation, as the chat request they mean.
+void test_responses_codex_translation() {
+  const std::string input =
+      "{\"input\":[" + kCodexTools +
+      ",{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"},"
+      "{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"text(1)\\n\"},"
+      "{\"type\":\"function_call\",\"call_id\":\"c2\",\"namespace\":\"clock\",\"name\":\"sleep\",\"arguments\":\"{}\"},"
+      "{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"output\":[{\"type\":\"input_text\",\"text\":\"one\"}]},"
+      "{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"slept\"}]}";
+  json::Value req, chat;
+  std::string err, param;
+  xenithium::server::responses::ToolNames names;
+  const bool ok = json::parse(input, req, &err) && xenithium::server::responses::to_chat(req, chat, err, param, nullptr, &names);
+  const std::string got = json::dump(chat);
+  auto has = [&](const std::string &part) { return got.find(part) != std::string::npos; };
+  expect(ok && has("\"name\":\"exec\"") && has("\"name\":\"clock.sleep\"") && has("start: SOURCE"),
+         "responses: additional_tools become chat tools, namespaced ones by \"namespace.name\" (" + err + ")");
+  const json::Value *messages = ok ? chat.get_array("messages") : nullptr;
+  const json::Value *calls = messages && messages->arr.size() == 4 ? messages->arr[1].get_array("tool_calls") : nullptr;
+  expect(calls && calls->arr.size() == 2 && has("\"arguments\":\"{\\\"input\\\": \\\"text(1)\\\\n\\\"}\"") &&
+             has("\"content\":[{\"type\":\"text\",\"text\":\"one\"}]"),
+         "responses: past custom and namespaced calls share one assistant turn, outputs become tool messages (" + got.substr(0, 400) + ")");
+  json::Value mail, mailed;
+  const std::string agent =
+      "{\"input\":[{\"type\":\"agent_message\",\"author\":\"/root/a\",\"recipient\":\"/root\",\"content\":["
+      "{\"type\":\"input_text\",\"text\":\"Payload: \"},{\"type\":\"encrypted_content\",\"encrypted_content\":\"done\"}]}]}";
+  const bool read = json::parse(agent, mail, &err) && xenithium::server::responses::to_chat(mail, mailed, err, param);
+  expect(read && json::dump(mailed).find("{\"role\":\"user\",\"content\":\"Payload: done\"}") != std::string::npos,
+         "responses: an agent_message is input text of the turn (" + err + ")");
+  const auto exec = xenithium::server::responses::resolve_tool(names, "exec");
+  const auto sleep = xenithium::server::responses::resolve_tool(names, "clock.sleep");
+  expect(exec.custom && exec.name == "exec" && exec.ns.empty() && !sleep.custom && sleep.name == "sleep" && sleep.ns == "clock",
+         "responses: a prompt name resolves to its tool, its namespace and kind");
+  expect(xenithium::server::responses::custom_input("{\"input\": \"a\\nb\"}") == "a\nb" &&
+             xenithium::server::responses::custom_input("raw text") == "raw text",
+         "responses: a custom call's input is read from its arguments, else they are the input");
+}
+
+// The same tools served: the model's calls come back as the items Codex dispatches, whole and streamed.
+void test_responses_codex_calls(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string script =
+      "ok</think><tool_call>\n<function=exec>\n<parameter=input>\ntext(1)\n</parameter>\n</function>\n</tool_call>\n"
+      "<tool_call>\n<function=clock.sleep>\n<parameter=ms>\n5\n</parameter>\n</function>\n</tool_call>";
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode(script);
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.tokens_per_step = 3;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const std::string input = "\"input\":[" + kCodexTools + ",{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"}]";
+  // the two calls, as their items say them
+  auto calls_of = [](const std::vector<const json::Value *> &items) {
+    std::string s;
+    for (const json::Value *it : items) {
+      auto field = [&](const char *k) { return it->get_string(k) ? *it->get_string(k) : std::string("-"); };
+      s += field("type") + " " + field("namespace") + " " + field("name") + " " + field("input") + " " + field("arguments") + ";";
+    }
+    return s;
+  };
+  const std::string want = "custom_tool_call - exec text(1) -;function_call clock sleep - {\"ms\": 5};";
+  int st = 0;
+  const auto v = post(r.base + "/v1/responses", "{" + input + "}", &st);
+  std::vector<const json::Value *> items;
+  if (const json::Value *out = v.get_array("output"))
+    for (const auto &it : out->arr)
+      if (it.get_string("type") && it.get_string("type")->ends_with("_call")) items.push_back(&it);
+  expect(st == 200 && calls_of(items) == want, "server: /v1/responses: custom and namespaced calls (" + calls_of(items) + ")");
+  const auto res = xenithium::http::request("POST", r.base + "/v1/responses", "{\"stream\":true," + input + "}", 30);
+  const auto ev = sse_events(res.body);
+  std::vector<const json::Value *> done;
+  std::string custom_delta, function_delta;
+  for (const auto &[type, e] : ev) {
+    if (type == "response.custom_tool_call_input.delta" && e.get_string("delta")) custom_delta += *e.get_string("delta");
+    if (type == "response.function_call_arguments.delta" && e.get_string("delta")) function_delta += *e.get_string("delta");
+    if (type == "response.output_item.done")
+      if (const json::Value *it = e.get_object("item"); it && it->get_string("type")->ends_with("_call")) done.push_back(it);
+  }
+  expect(res.status == 200 && calls_of(done) == want && custom_delta == "text(1)" && function_delta == "{\"ms\": 5}" && !ev.empty() &&
+             ev.back().first == "response.completed",
+         "server: /v1/responses stream: custom input and function arguments deltas, done items (" + calls_of(done) + ")");
 }
 
 // POST /v1/messages (the Anthropic Messages API over the chat path) and /v1/messages/count_tokens. The block -> message
@@ -12111,6 +12378,7 @@ int main() {
   test_jump_forward();
   test_grammar_checker();
   test_spec_cache();
+  test_lane_workers();
   test_structured_fields_pass();
   test_foreign_draft_cands();
   test_waiting_constraint_not_copied();
@@ -12158,8 +12426,11 @@ int main() {
   test_image_refusal_status();
   test_images(dir);
   test_media_lane(dir);
+  test_grammar_lanes(dir);
   test_responses(dir);
   test_responses_tools(dir);
+  test_responses_codex_translation();
+  test_responses_codex_calls(dir);
   test_messages_translation();
   test_messages(dir);
   test_messages_tools(dir);

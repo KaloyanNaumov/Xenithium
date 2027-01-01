@@ -33,6 +33,7 @@ Don't use for: measuring speed (`docs/bench-guide.md`, `build/xenithium-bench`);
 | the change | the gate | it passes when |
 | --- | --- | --- |
 | refactor, move, rename; an opt-in feature switched off | identity | replies and log-prob dumps byte-equal to the base build's |
+| a speed change on by default that claims the same output | identity, on the default settings | as above, from inputs that reach the new path, plus proof it ran (a log line, a host test's pick) |
 | a new or changed kernel | bit-exact against its CPU reference | every claimed shape and a degenerate input give equal bits |
 | numerics: precision, summation order, KV format, a fused path | KL beside a null variant | KL(base \|\| new) not above the null's |
 | a new model or checkpoint format | KL against the reference implementation | KL and top-1 within the reference's self-KL and the null |

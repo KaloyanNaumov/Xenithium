@@ -48,7 +48,9 @@ the catalog files) need no edit for a new one, and none of them may compare an a
      helper whose meaning of "set" it needs (`env_flag`: non-empty and not `0`; `env_is_one`; `env_unless_zero`: on by
      default; `env_int_or` / `env_real_or`: empty = the default, which the entry's default or brief states);
      `test_settings` fails on a `std::getenv` anywhere else, an unknown name, a helper that does not fit the kind, or a
-     fallback the entry does not state.
+     fallback the entry does not state. Only for diagnostics and probe switches that leave the default path as it
+     was: a switch for a feature, a kernel form or a numerics choice is a flag setting carried in `serve::Options`
+     and the arch's options, never a function-local `static` read of the environment.
    - `Delivery::front_end`: only the launcher reads it (`XEN_MODELS_DIR`).
 
    Done when: the delivery is chosen and, for a flag setting, the name of the field is fixed.
@@ -134,6 +136,11 @@ the catalog files) need no edit for a new one, and none of them may compare an a
   `XEN_Q38_TP`); the command line takes the entry the model's arch reads.
 - An environment switch set in a settings file reaches the server through one re-start of the process
   (`XEN_SETTINGS_APPLIED`); a switch read before `main` is only correct after that re-start. Prefer a flag setting.
+- A rebase that conflicts in `docs/server-env.md` or `tests/data/settings_catalog.json`: take the base branch's copy,
+  then run `docs --write` and `snapshot --write`. Never merge the generated lines by hand.
+- A rename, a removal or a new meaning of a key the web console or the terminal launcher names in code: run
+  `git grep -n XEN_<KEY> dashboard/console/src tools/launch` first and update every hit and its test. Both read the
+  catalog for their rows, so a new key needs no edit there.
 
 ## Verification
 
