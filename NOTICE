@@ -32,3 +32,8 @@ https://github.com/mlc-ai/xgrammar (Apache License 2.0), an optional library: no
 only a build configured with XENITHIUM_XGRAMMAR=ON links it, from a checkout the builder provides. A binary built that
 way carries xgrammar and must ship its licence and notices, and those of its dlpack and picojson submodules. The tool-call
 structural tag in src/text/chat/formats.cpp follows the form of xgrammar's own tag for Qwen XML calls.
+
+Tool calls — from b-line (https://github.com/nxtlvlyt/b-line, Copyright 2026 nxtlvltech, Apache License 2.0), a modified copy
+of Xenithium: a tool call the output ends inside of is text (commit cf810e12; cut_off in src/text/chat/parser_qwen3.cpp, its
+cases in tests/test_chat.cpp and tests/data/chat_golden.json) and argument types behind a local $ref (77e009e4;
+src/text/chat/parse_args.cpp).
