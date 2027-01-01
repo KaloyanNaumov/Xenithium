@@ -1151,6 +1151,44 @@ void test_store_ahead_chats(int user, const char *what) {
   e.stop();
 }
 
+// S1. A store full of marks still keeps how far a long prompt was read (its newest chunk snapshot): marks that thinning would drop next make room, a slot's newest
+// two stay. (The rule is b-line's, 43e7b70c; see NOTICE.)
+void test_marks_make_room() {
+  TmpDir dir;
+  SpillModel fm(4, 8192, 0);
+  fm.set_shape(64, 128, 6);
+  core::BatchConfig bc = cfg_chat(dir.path, "fast");
+  core::BatchEngine e(fm, bc);
+  Collect sink;
+  e.start(&sink);
+  uint64_t id = 0;
+  auto ask = [&](const std::vector<int32_t> &p, const core::SamplingParams &sp) {
+    e.submit(++id, p, sp);
+    sink.wait_all({id}, 20);
+    std::lock_guard<std::mutex> lk(sink.mu);
+    expect(sink.by[id].toks == reference(p, 4), "marks: request " + std::to_string(id) + " answers as a cold prefill would");
+    return sink.by[id].cached;
+  };
+  Chat c(7, 130);
+  for (uint32_t t = 0; t < 8; ++t) {
+    ask(c.prompt(), c.params(4));
+    c.say(300 + t, 130);
+  }
+  const Chat tip = c;
+  const int32_t before = ask(tip.prompt(), tip.params(4));
+  auto longer = tip.body;
+  const auto more = prompt_of(900, 9, 77);
+  longer.insert(longer.end(), more.begin(), more.end());
+  ask(longer, greedy(4));  // no mark of its own: its chunks are plain snapshots
+  auto other = longer;
+  other.back() = other.back() == 20 ? 21 : 20;
+  const int32_t shared = ask(other, greedy(4));
+  expect(shared > static_cast<int32_t>(tip.body.size()) + 256, "marks: a prompt that shares the long one continues inside it (cached " + std::to_string(shared) + " of " +
+                                                                     std::to_string(other.size()) + ", the last turn ended at " + std::to_string(tip.body.size()) + ")");
+  expect(before > 256, "marks: the turns themselves were continued (cached " + std::to_string(before) + ")");
+  e.stop();
+}
+
 // K3. fast never copies at eviction and never waits: the evicted sequence is prefilled again on its next request; its eviction counts without a copy.
 void test_store_fast() {
   TmpDir dir;
@@ -1283,6 +1321,7 @@ int main() {
     test_store_runtime_keys();
     test_store_ahead_chats(150, "long turns");
     test_store_ahead_chats(30, "short turns");
+    test_marks_make_room();
     bool covered_fast = false, covered_ahead = false;
     for (int attempt = 0; attempt < 3 && !covered_fast; ++attempt) covered_fast = test_soak(attempt, false, "fast");
     expect(covered_fast, "soak fast: preemptions and evictions happened with no copy at all (up to 3 runs)");

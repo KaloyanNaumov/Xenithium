@@ -24,7 +24,8 @@ license text as the MIT license requires.
 b-line (nxtlvltech) — the KV offload store and its index.
 include/xenithium/model/kv_spill.hpp, src/model/kv_spill.cpp and their host tests are b-line's, copyright 2026
 nxtlvltech, Apache-2.0 like this repository (https://github.com/nxtlvlyt/b-line, a7e48854; the file headers keep the
-credit): the record store, the background writer, the page-run planner and the token-history index. The directory
+credit): the record store, the background writer, the page-run planner and the token-history index. The prefix cache's rule
+that an unmarked snapshot may replace a mark thinning would drop (BatchEngine::pc_spare) is b-line's too (43e7b70c). The directory
 checks (owner, mode, no symlinks, exclusive creates) are ours.
 
 Thinking budget — the engine's reasoning-token budget (XEN_THINKING_BUDGET, XEN_THINKING_BUDGET_TABLE, XEN_THINKING_END_STR).
