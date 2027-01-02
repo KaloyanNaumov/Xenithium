@@ -243,7 +243,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
   p.has = {C::dense_runtime_cards, C::page_select, C::trained_select, C::decode_numerics, C::segment_rows, C::int4_prefill_gemm, C::int4_prefill_numerics,
            C::two_stage_head, C::lm_head_formats, C::block_drafter, C::drafter_switch, C::two_drafters, C::draft_trees, C::draft_scheduling,
            C::onednn_prefill, C::vision, C::kv_lend, C::dense_step, C::gqa_prefill, C::adapters, C::yarn,
-           C::vision_tower_place};
+           C::vision_tower_place, C::deny_tokens};
   p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE", "XEN_TP_SPLIT"};
   p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});
   p.narrow.push_back({.key = "XEN_DRAFTER_MTP_FROM", .lo = 0, .hi = 16});

@@ -214,6 +214,7 @@ std::vector<Rule> make_generic_rules() {
       {.id = "lm-head-tiles.needs-rescore", .keys = {"XEN_LM_HEAD_TILES"}, .when = one_of("XEN_LM_HEAD", {"int4-rescore", "auto"}),
        .why = "only with lm_head int4-rescore (or auto on a two-head directory)"},
       {.id = "draft-head.needs-checkpoint-drafter", .keys = {"XEN_DRAFT_HEAD"}, .when = is("XEN_DRAFTER", "1"), .why = "needs the checkpoint drafter on"},
+      {.id = "cjk-mask-default.needs-mask", .keys = {"XEN_CJK_MASK_DEFAULT"}, .when = is("XEN_CJK_MASK", "1"), .why = "needs the Chinese character mask on"},
       {.id = "prefix-cache.needs-cache",
        .keys = {"XEN_PREFIX_CACHE_GIB", "XEN_KV_HOST_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PREFIX_LIVE", "XEN_PF_RESUME_ALIGN", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE",
                 "XEN_PC_FORK_UNSHARED",

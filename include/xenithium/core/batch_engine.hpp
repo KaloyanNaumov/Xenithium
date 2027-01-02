@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -67,6 +68,8 @@
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/prefix_disk.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
+#include "xenithium/util/wire_timeout_error.hpp"
 
 namespace xenithium::core {
 
@@ -92,12 +95,20 @@ class StepModel {
   virtual int seg_rows_max() const { return max_rows(); }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
+  // A model call whose waits between the cards expired throws util::WireTimeoutError, with its wires ready again: the
+  // engine computes that call's requests again. The expired waits so far, by wire (empty = not counted).
+  [[nodiscard]] virtual std::span<const WireTimeouts> wire_timeouts() const { return {}; }
   // Activation steering. steering_profiles: the bundle's profile names, none without a bundle. steer_begin: the request
   // on a slot, before its prompt's calls (replied: the tokens at the prompt's end it wrote before a preemption);
   // steer_end: it leaves the slot (keep: it comes back under the same id).
   [[nodiscard]] virtual std::optional<std::vector<std::string>> steering_profiles() const { return std::nullopt; }
   virtual void steer_begin(int slot, uint64_t id, const SamplingParams &p, std::span<const int32_t> replied) { (void)slot, (void)id, (void)p, (void)replied; }
   virtual void steer_end(int slot, bool keep) { (void)slot, (void)keep; }
+  // Token ids some requests may not pick. deny_tokens(bits): the set (bit t of word t / 64, vocab() ids), once after the
+  // load; false = the model cannot. deny_slot: whether the request now on the slot is held to it, before its prompt's
+  // calls. Its logits then hold -inf at those ids for every reader: picks, candidates, logits(), the check of drafts.
+  virtual bool deny_tokens(std::span<const uint64_t> bits) { (void)bits; return false; }
+  virtual void deny_slot(int slot, bool on) { (void)slot, (void)on; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /
@@ -404,6 +415,10 @@ class StepModel {
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
+  // The live expert exchange: why none runs (empty: one does), and holding it. Paused, no new round starts (one that
+  // started is finished); the reads made meanwhile are not counted when it goes on. Called between steps.
+  virtual std::string expert_exchange_missing() const { return "this model has no expert exchange"; }
+  virtual void pause_expert_exchange(bool paused) { (void)paused; }
   // KV lending (qwen38). kv_blocks_lend(slot): the slot holds KV pages above the lend keep (they keep lent
   // experts out of VRAM); kv_reserve_lends(slot, tokens): that reservation would give lent experts back.
   virtual bool kv_blocks_lend(int slot) const { (void)slot; return false; }
@@ -603,6 +618,8 @@ class BatchEngine final : public Engine {
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
+  std::optional<Controls> controls() const override;
+  uint64_t control(const ControlValues &next) override;
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
   // loop one after another (a wave's requests submitted together, the next wave once all finished),
@@ -663,6 +680,7 @@ class BatchEngine final : public Engine {
     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
     bool paused = false;   // preempted with its KV in host memory: it keeps its slot and state (pause_to_host)
+    int wire_timeouts = 0;  // the model calls of its whose waits between the cards expired (wire_recover)
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
@@ -785,6 +803,15 @@ class BatchEngine final : public Engine {
   static bool constrains(const Req &r, const int32_t *t, int n);
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
+  // A model call threw util::WireTimeoutError: nothing it wrote counts. Each of its requests gives its slot back with all
+  // the slot holds and leaves as a preempted one: it reads its prompt and its tokens so far again, which were all checked
+  // before they went out. It ends with an error instead at its kWireTimeoutsMax-th time, or when its tokens were not kept.
+  // The other requests are not touched.
+  void wire_recover(const util::WireTimeoutError &x, std::vector<std::pair<size_t, Finish>> &done);
+  static constexpr int kWireTimeoutsMax = 8;  // 1 to 4 s each
+  std::vector<util::WireTimeoutError> wire_late_;  // thrown where no stage of the loop handles it (a request left a shared call)
+  void recover_late(std::vector<std::pair<size_t, Finish>> &done);  // wire_recover for each of them
+  [[nodiscard]] bool lost_late(const Req &r) const;  // r's slot was in such a call: its state must not be kept
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). While a prefill call of the
   // youngest is under way and host memory could take it, the request that needs the pages sits the step out instead: the
@@ -792,8 +819,8 @@ class BatchEngine final : public Engine {
   // serve ends with length (appended to done). Returns the requests that decode this step.
   std::vector<size_t> kv_ensure(const std::vector<size_t> &cand, std::vector<std::pair<size_t, Finish>> &done);
   void preempt_now(size_t i);  // mark + release the pages (+ abort its split prefill)
-  // preempt_now, but the pages go to host memory; false (nothing changed): no room there, or a prefill call of its is
-  // under way.
+  // preempt_now, but the pages go to host memory; false (nothing changed): no room there, a prefill call of its is
+  // under way, or one was lost (lost_late).
   [[nodiscard]] bool pause_to_host(size_t i);
   [[nodiscard]] bool in_prefill_call(const Req &r) const;  // a call of its runs in parts now: its pages cannot move
   // Host memory has room for r's whole prompt, the parked sequences there given up for it.
@@ -925,6 +952,7 @@ class BatchEngine final : public Engine {
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
   bool pc_free_balanced(int current);  // the same with StepModel::prefill_min_rows
   size_t pc_victim(const SlotCache &c) const;
+  size_t pc_spare(const SlotCache &c) const;
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot's KV pages back; false: none holds any
   // A parked slot's KV pages back to the pool: its sequence moved to host memory when the model has room there (older
   // ones dropped for it, never keep_a / keep_b), else dropped.
@@ -942,10 +970,11 @@ class BatchEngine final : public Engine {
   EventSink *sink_ = nullptr;
   std::thread thread_;
 
-  std::mutex mu_;  // the inbox and stop_
+  mutable std::mutex mu_;  // the inbox, the controls and stop_
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  Controls ctl_;
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;
@@ -1053,6 +1082,14 @@ class BatchEngine final : public Engine {
   void inputs_drop(uint64_t id);       // id leaves (cancel, preemption): the work pending for it is dropped
   void pf_group_read();
   bool pf_group_leave(uint64_t id);
+  // Runtime controls. take_control: the step thread, between two steps.
+  [[nodiscard]] bool control_waits() const { return ctl_.applied_revision != ctl_.revision; }  // under mu_
+  void take_control(const ControlValues &v);
+  // The model's depths under draft_cap_.
+  static constexpr int kNoDraftCap = std::numeric_limits<int>::max();
+  int draft_cap_ = kNoDraftCap;  // the most drafts a request verifies per step (ControlValues)
+  [[nodiscard]] int draft_depth(int sequences) const { return std::min(m_.draft_depth(sequences), draft_cap_); }
+  [[nodiscard]] int wide_depth() const { return m_.wide_depth() <= draft_cap_ ? m_.wide_depth() : 0; }
   // sampling workers
   struct Pool;
   std::unique_ptr<Pool> pool_;

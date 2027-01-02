@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/core/wire_timeouts.hpp"
+
 
 namespace xenithium::core {
 
@@ -107,6 +109,7 @@ struct SamplingParams {
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
   SteerParams steer;
+  bool deny_tokens = false;  // the picks never take one of the ids the model was given to deny (StepModel::deny_tokens)
   // Prefix cache: where the conversation's fixed head ends (the server: the system message with the tools, when the
   // prompt starts with one). Every conversation with the same head renders the same tokens up to here, so a snapshot
   // here is continued by the next one (a new chat of the same agent, the next step of a stateless agent). -1 = none.
@@ -281,6 +284,8 @@ struct Stats {
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  std::vector<WireTimeouts> wire_timeouts;  // StepModel::wire_timeouts
+  uint64_t wire_recomputed = 0;     // requests computed again because a wait between the cards expired in a call of theirs
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they
@@ -322,6 +327,26 @@ struct ModelInfo {
   std::optional<std::vector<std::string>> steering;
 };
 
+// What an operator may change while the engine serves (POST /xenithium/v1/control).
+struct ControlValues {
+  double prefill_stall_ms = 0;  // BatchConfig's
+  double prefill_part_ms = 0;
+  bool drafting = true;       // false: no drafts of any source; the drafter stays loaded and follows the requests
+  int max_draft_tokens = 0;   // the most drafts a request verifies per step while drafting (0 without a drafter)
+  bool exchange_paused = false;  // no new round of the expert exchange
+  bool operator==(const ControlValues &) const = default;
+};
+
+// The controls of an engine that has them: the limits are fixed from start() on, so a caller can judge a change before
+// asking for it.
+struct Controls {
+  ControlValues start;  // as start() found them
+  ControlValues asked;  // after the last change asked for
+  uint64_t revision = 0, applied_revision = 0;  // that change, and the last one the step thread took
+  int draft_tokens_limit = 0;    // 0: no drafter
+  std::string exchange_missing;  // why no expert exchange runs; empty: one does
+};
+
 class Engine {
  public:
   virtual ~Engine() = default;
@@ -335,6 +360,10 @@ class Engine {
   // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
   // caller never waits on a step). An engine that does not report slots returns none.
   virtual std::vector<SlotInfo> slots() const { return {}; }
+  // Runtime controls; nullopt: this engine has none. control() asks for `next` as a whole (within the limits above) and
+  // returns its revision; the step thread takes it between two steps, at once when it is idle. The caller never waits.
+  virtual std::optional<Controls> controls() const { return std::nullopt; }
+  virtual uint64_t control(const ControlValues& next) { (void)next; return 0; }
 };
 
 }  // namespace xenithium::core

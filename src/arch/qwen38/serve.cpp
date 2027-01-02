@@ -152,6 +152,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
 ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig &cfg, const util::CardSpans &spans) {
   ModelOptions mo;
   mo.slots = o.slots;
+  mo.deny_tokens = o.cjk_mask != 0;
   mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
@@ -546,6 +547,11 @@ class Backend final : public serve::Backend {
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
+    if (o_.prefill_long_parts != "auto") {  // --prefill-long-parts, auto = the adapter's default for these cards
+      adapter_->set_long_parts(o_.prefill_long_parts == "on");
+      std::fprintf(stderr, "server: long prompts beside decoding streams: %s\n",
+                   adapter_->prefill_long_parts() ? "whole chunks in parts of whole layers" : "calls sized by the stall budget");
+    }
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     // the drafter's top-16 per position: the engine's grammar draft pick (--grammar-draft-pick) and its log
     if (m.has_dflash() && (o_.grammar_draft_pick != 0 || util::env_set("XEN_GRAMMAR_DRAFT_LOG"))) model_->dflash()->keep_draft_cands(true);
@@ -569,8 +575,8 @@ class Backend final : public serve::Backend {
     return serve::drafter_name(block ? o_.drafter_model : std::string(), !o_.mtp.empty() && (!block || o_.drafter_mtp_from > 0));
   }
   int64_t vocab() const override { return model_->config().vocab; }
-  // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards keep
-  // 12 ms with the stall budget's calls
+  // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards 12 ms (a
+  // decode step where that is longer), with the stall budget's calls unless --prefill-long-parts is on
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {

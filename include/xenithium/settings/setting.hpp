@@ -71,8 +71,9 @@ enum class Capability : uint8_t {
   step_graphs,
   resume_align,
   vision_tower_place,
+  deny_tokens,
 };
-inline constexpr int kCapabilityCount = 30;
+inline constexpr int kCapabilityCount = 31;
 
 class Capabilities {
  public:
