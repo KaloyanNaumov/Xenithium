@@ -1569,6 +1569,11 @@ class FakeModel final : public core::StepModel {
   int verify_us = 0, verify_us_row = 0, one_row_verifies = 0, verifies = 0;
   double spec_cost(int n, int rows) const override { return verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * n * rows : 0; }
   int accepts = 0;
+  // The expert exchange as the engine sees it: why it has none (empty: it has), and the last pause asked for.
+  std::string exchange_missing = "off in the test";
+  std::atomic<int> exchange_paused{-1};
+  std::string expert_exchange_missing() const override { return exchange_missing; }
+  void pause_expert_exchange(bool paused) override { exchange_paused = paused; }
   // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call)
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
@@ -2983,6 +2988,45 @@ void test_grammar_checker() {
   const auto n = none.check("regex", "a"), m = mute.check("regex", "a");
   expect(n.outcome == Outcome::unavailable && m.outcome == Outcome::unavailable && m.err.find("no tokenizer") != std::string::npos,
          "grammar checker: one that cannot start says so (" + n.err + "; " + m.err + ")");
+}
+
+// An object's rules together: an additional property never takes a declared name, and anyOf / oneOf beside properties is
+// joined with them.
+void test_schema_objects(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  struct Case {
+    const char *schema;
+    std::vector<const char *> good, bad;
+  };
+  const std::vector<Case> cases = {
+      {R"({"type":"object","properties":{"id":{"type":"integer"},"b":{"type":"string"}},"required":["id","b"],"additionalProperties":true})",
+       {R"({"id":1,"b":"x"})", R"({"id":1,"b":"x","c":[1]})", R"({"i":0,"id":1,"b":"x"})", R"({"idx":0,"id":1,"b":"x"})"},
+       {R"({"id":"wrong","id":1,"b":"x"})", R"({"id":1,"b":2})", R"({"b":"x","id":1,"b":"x"})"}},
+      {R"({"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"],"anyOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"b":{"type":"integer"}},"required":["b"]}]})",
+       {R"({"kind":"k","a":1})", R"({"kind":"k","b":1})"},
+       {R"({"a":1})", R"({"kind":"k"})"}},
+      {R"({"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"],"oneOf":[{"$ref":"#/$defs/A"},{"properties":{"kind":{"const":"b"}}}],"$defs":{"A":{"type":"object","properties":{"kind":{"const":"a"},"n":{"type":"integer"}},"required":["n"]}}})",
+       {R"({"kind":"a","n":1})", R"({"kind":"b"})"},
+       {R"({"kind":"a"})", R"({"kind":"c"})"}},
+      {R"({"type":"object","anyOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"b":{"type":"integer"}},"required":["b"]}]})", {R"({"a":1})", R"({"b":1})"}, {"{}"}}};
+  for (const Case &c : cases) {
+    json::Value s;
+    json::parse(c.schema, s);
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    std::string wrong = spec ? "" : "compile: " + err;
+    const auto takes = [&](const char *doc) {
+      const auto w = text::walk_constraint(*spec, tok.encode(doc));
+      return w.first_rejected < 0 && w.complete;
+    };
+    for (const char *doc : c.good)
+      if (spec && !takes(doc)) wrong += std::string(" refused ") + doc;
+    for (const char *doc : c.bad)
+      if (spec && takes(doc)) wrong += std::string(" took ") + doc;
+    expect(wrong.empty(), std::string("structured output: ") + c.schema + (wrong.empty() ? "" : ":" + wrong));
+  }
 }
 
 // tool_grammar, constraint_in_prompt and cjk_mask reach the chat request from /v1/responses and /v1/messages.
@@ -5401,6 +5445,43 @@ void jf_replay() {
     for (const auto &[n, v] : per)
       std::printf("  %-8s %5lld tokens  %5lld steps  %5.1f%% forced\n", n.c_str(), v[0], v[1], v[0] ? 100.0 * double(v[2]) / double(v[0]) : 0.0);
   }
+}
+
+// minLength / maxLength: a long string does not take a mask per character, and the bounds still hold to the character.
+void test_schema_lengths(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  const auto compiled = [&](const std::string &schema) {
+    json::Value s;
+    json::parse(schema, s);
+    return text::compile_json_constraint(s, false, cv, -1, err);
+  };
+  for (const char *bounds : {R"("minLength":1)", R"("maxLength":2000)", R"("minLength":3,"maxLength":900)"}) {
+    const auto spec = compiled(std::string(R"({"type":"object","properties":{"fact":{"type":"string",)") + bounds + R"(}},"required":["fact"]})");
+    const auto w = spec ? text::walk_constraint(*spec, tok.encode("{\"fact\":\"" + std::string(600, 'a') + "\"}")) : text::WalkResult{};
+    expect(spec && w.first_rejected < 0 && w.complete && w.masks_computed <= 30,
+           std::string("structured output: a string of 600 characters with ") + bounds + " takes a few masks (" + std::to_string(w.masks_computed) + ")");
+  }
+  struct Bound {
+    const char *schema;
+    int min, max;
+  };
+  for (const Bound &b : {Bound{R"({"type":"string","minLength":3,"maxLength":40})", 3, 40}, {R"({"type":"string","minLength":20})", 20, 1000}, {R"({"type":"string","maxLength":5})", 0, 5}}) {
+    const auto spec = compiled(b.schema);
+    int wrong = spec ? -1 : 0;
+    for (int n = 0; spec && n <= 60 && wrong < 0; ++n) {
+      std::string s = "\"";
+      for (int i = 0; i < n; ++i) s += i % 2 ? "\u00e9" : "b";
+      const auto w = text::walk_constraint(*spec, tok.encode(s + "\""));
+      if ((n >= b.min && n <= b.max) != (w.first_rejected < 0 && w.complete)) wrong = n;
+    }
+    expect(wrong < 0, std::string("structured output: lengths 0 to 60 under ") + b.schema + (wrong < 0 ? "" : ": wrong at " + std::to_string(wrong)));
+  }
+  const auto items = compiled(R"({"type":"array","items":{"type":"integer"},"minItems":2})");
+  expect(items && !text::walk_constraint(*items, tok.encode("[1]")).complete && text::walk_constraint(*items, tok.encode("[1,2,3,4,5]")).complete,
+         "structured output: minItems without maxItems");
 }
 
 void test_constraint(const std::string &tokdir) {
@@ -9843,6 +9924,73 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// Long prompts beside a decoding stream, read by a model whose calls cost far more than their rows. The stall budget
+// cannot buy more than its fewest rows per call (the fixed cost alone is over it), and seeing only such calls its cost
+// fit never learns that longer ones are cheaper per row. With StepModel::prefill_long_parts the calls stay whole chunks,
+// run in parts of whole layers with a decode step between them, and the tokens are the same.
+void test_long_prompt_parts() {
+  constexpr int kChunk = 256, kPrompt = 1000, kFloorRows = 64;
+  constexpr double kStallMs = 10;
+  struct Reading {
+    std::vector<int> calls{};  // the long prompts' rows per call
+    std::vector<int32_t> first{}, second{};
+    int begins = 0, parts = 0, steps_between = 0, errors = 0;
+  };
+  auto read = [&](bool long_parts) {
+    FakeModel fm(3, 8192, kChunk, kVocab);
+    fm.split_layers = 8;
+    fm.step_us = 1000;
+    fm.pf_us_fixed = 30000;  // three times the stall budget before the first row
+    fm.pf_us_row = 20;
+    fm.long_parts = long_parts;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = kStallMs;
+    bc.prefill_part_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.ignore_eos = true;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along, on slot 0
+    for (int w = 0; w < 5000; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 4;
+    e.submit(2, prompt_of(21, kPrompt), p);
+    e.submit(3, prompt_of(22, kPrompt), p);
+    c.wait(2, 30);
+    e.cancel(1);
+    c.wait(3, 30);
+    e.stop();
+    Reading r{.first = c.toks[2], .second = c.toks[3], .begins = fm.split_begins, .parts = fm.split_parts, .steps_between = fm.steps_between_parts, .errors = fm.errors};
+    for (const auto &call : fm.pf_log)
+      if (call.slot != 0) r.calls.push_back(call.n);
+    return r;
+  };
+  const Reading budget = read(false), whole = read(true);
+  const auto most = [](const Reading &r) { return r.calls.empty() ? 0 : *std::max_element(r.calls.begin(), r.calls.end()); };
+  const auto rows = [](const Reading &r) { return std::accumulate(r.calls.begin(), r.calls.end(), 0); };
+  std::printf("  long prompts beside a stream: stall budget %zu calls of up to %d rows; in parts %zu calls of up to %d rows, %d parts, %d steps between\n", budget.calls.size(),
+              most(budget), whole.calls.size(), most(whole), whole.parts, whole.steps_between);
+  expect(budget.errors == 0 && whole.errors == 0 && rows(budget) == 2 * kPrompt && rows(whole) == 2 * kPrompt, "long prompts: every row is read once, no slot misuse");
+  expect(most(budget) == kFloorRows && budget.begins == 0, "long prompts: a fixed cost over the stall budget keeps every call at its fewest rows");
+  expect(most(whole) == kChunk && whole.calls.size() == 2 * ((kPrompt + kChunk - 1) / kChunk), "long prompts: with long parts every call is a whole chunk or the prompt's rest");
+  expect(whole.parts >= 2 * whole.begins && whole.steps_between >= whole.parts - whole.begins, "long prompts: a decode step between the parts of every call");
+  expect(budget.first.size() == 4 && whole.first == budget.first && whole.second == budget.second, "long prompts: the same tokens either way");
+}
+
 // A short prompt's call beside decoding streams: parts of prefill_part_ms while the steps are shorter, parts of about
 // one decode step once the steps are longer (each part costs the new request a step; the decoders lose the call's
 // time either way).
@@ -10596,6 +10744,325 @@ void test_loopback_admin(const std::string &tokdir) {
   }
 }
 
+// Runtime controls in the engine: a change is taken between two steps, also by an idle engine; drafting off, short and on
+// again beside running requests, with every token as without a drafter.
+void test_controls_engine() {
+  const auto until = [](const std::function<bool()> &ok) {
+    for (int i = 0; i < 5000 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return ok();
+  };
+  const auto taken = [&](const core::BatchEngine &e) { return until([&] { const auto c = e.controls(); return c->applied_revision == c->revision; }); };
+  constexpr int kRequests = 3, kTokens = 1200;
+  const auto requests = [&](core::BatchEngine &e) {
+    for (int i = 0; i < kRequests; ++i) {
+      core::SamplingParams p;
+      p.temperature = i == 1 ? 0.8f : 0.0f;
+      p.has_seed = true, p.seed = 5 + i;
+      p.ignore_eos = true;
+      p.max_tokens = kTokens;
+      e.submit(static_cast<uint64_t>(1 + i), prompt_of(60 + i, 20 + 7 * i), p);
+    }
+  };
+  std::map<uint64_t, std::vector<int32_t>> plain;
+  {
+    FakeModel fm(4, 4096, 64, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    expect(e.controls()->draft_tokens_limit == 0, "controls: an engine without a drafter says so");
+    requests(e);
+    c.wait(kRequests, 60);
+    e.stop();
+    plain = c.toks;
+  }
+  for (const bool tree : {false, true}) {
+    const std::string who = tree ? "controls (draft trees): " : "controls: ";
+    FakeModel fm(4, 4096, 64, kVocab);
+    fm.depth = 7;
+    fm.rows_max = 32;
+    fm.tree = tree;
+    fm.copy_period = 0;
+    fm.verify_us = 200;
+    fm.exchange_missing.clear();
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.lookup = 4;
+    bc.prefill_stall_ms = 100;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::ControlValues v = e.controls()->start;
+    expect(e.controls()->draft_tokens_limit == 7 && v.max_draft_tokens == 7 && v.drafting && v.prefill_stall_ms == 100 && e.controls()->revision == 0,
+           who + "the start's values are the configuration's");
+    v.exchange_paused = true;
+    const uint64_t first = e.control(v);
+    expect(first == 1 && taken(e) && fm.exchange_paused == 1, who + "an idle engine takes a change at once");
+    requests(e);
+    const auto drafted = [&] { return e.stats().spec_draft_tokens; };
+    const auto made = [&] { return e.stats().generation_tokens; };
+    const bool before = until([&] { return drafted() > 50; });
+    v.drafting = false;
+    e.control(v);
+    const bool off = taken(e);
+    const uint64_t d0 = drafted(), g0 = made();
+    until([&] { return made() > g0 + 60; });
+    const uint64_t d1 = drafted(), g1 = made();
+    v.drafting = true, v.max_draft_tokens = 2, v.exchange_paused = false;
+    e.control(v);
+    const bool shorter = taken(e);
+    const core::Stats s0 = e.stats();
+    until([&] { return drafted() > s0.spec_draft_tokens + 40; });
+    const core::Stats s1 = e.stats();
+    const double per_step = static_cast<double>(s1.spec_draft_tokens - s0.spec_draft_tokens) / static_cast<double>(std::max<uint64_t>(1, s1.spec_drafts - s0.spec_drafts));
+    v.max_draft_tokens = 7;
+    e.control(v);
+    const bool full = taken(e);
+    c.wait(kRequests, 60);
+    const uint64_t d2 = drafted();
+    e.stop();
+    expect(before && off && d1 == d0 && g1 > g0 + 60, who + "off, no step verifies a draft while tokens go on (" + std::to_string(g1 - g0) + " tokens, " + std::to_string(d1 - d0) + " drafts)");
+    expect(shorter && s1.spec_drafts > s0.spec_drafts && per_step <= 2, who + "at most 2 drafts a request and step (" + std::to_string(per_step) + ")");
+    expect(full && d2 > s1.spec_draft_tokens && fm.exchange_paused == 0, who + "on again, the drafter drafts");
+    expect(c.toks == plain, who + "every reply == the same request without a drafter");
+    expect(fm.errors == 0, who + "no slot misuse");
+  }
+  {  // the prompt's share: a longer stall budget gives longer calls from the next call on
+    FakeModel fm(2, 8192, 256, kVocab);
+    fm.pf_us_fixed = 2000, fm.pf_us_row = 50;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = 6;  // 64 rows
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.ignore_eos = true, p.temperature = 0, p.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), p);
+    until([&] { return e.stats().generation_tokens > 0; });
+    p.max_tokens = 1;
+    e.submit(2, prompt_of(9, 1000), p);
+    c.wait(1, 30);
+    core::ControlValues v = e.controls()->start;
+    v.prefill_stall_ms = 0;  // whole chunks
+    e.control(v);
+    const bool ok = taken(e);
+    e.submit(3, prompt_of(10, 1000), p);
+    c.wait(2, 30);
+    e.cancel(1);
+    c.wait(3, 30);
+    e.stop();
+    int most_before = 0, most_after = 0, rows = 0;
+    for (const auto &call : fm.pf_log) {
+      if (call.slot == 0) continue;
+      (rows < 1000 ? most_before : most_after) = std::max(rows < 1000 ? most_before : most_after, call.n);
+      rows += call.n;
+    }
+    expect(ok && most_before < 256 && most_after == 256, "controls: prefill_stall_ms takes effect at the next prompt call (" + std::to_string(most_before) + " rows a call, then " + std::to_string(most_after) + ")");
+  }
+}
+
+// A request paused in host memory keeps its drafts while it waits: drafting switched off meanwhile drops them too, so none
+// of them is verified when it comes back.
+void test_controls_paused_drafts() {
+  const auto until = [](const std::function<bool()> &ok) {
+    for (int i = 0; i < 20000 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return ok();
+  };
+  constexpr int kRequests = 8, kSlots = 4, kPool = 40, kHost = 256;  // pages of FakeModel::kPage tokens
+  constexpr int kPromptTokens[kRequests] = {5, 40, 17, 90, 3, 61, 120, 33};
+  FakeModel fm(kSlots, 256, 16, kVocab);
+  fm.pool_pages = kPool, fm.host_pages = kHost, fm.snap_cap = 64, fm.depth = 7, fm.rows_max = 32, fm.uneq = true, fm.verify_us = 500;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  for (int i = 0; i < kRequests; ++i) {
+    core::SamplingParams p;
+    p.temperature = 0, p.ignore_eos = true, p.max_tokens = 60 + 11 * i;
+    e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, kPromptTokens[i]), p);
+  }
+  const bool paused = until([&] { return e.stats().preemptions_paused > 0 && e.stats().waiting > 0; });
+  core::ControlValues v = e.controls()->start;
+  v.drafting = false;
+  e.control(v);
+  const bool off = until([&] { const auto s = e.controls(); return s->applied_revision == s->revision; });
+  const uint64_t drafted = e.stats().spec_draft_tokens;
+  const bool done = c.wait(kRequests, 60);
+  e.stop();
+  expect(paused && off && done && e.stats().spec_draft_tokens == drafted && fm.errors == 0,
+         "controls: drafting off reaches a request paused in host memory (" + std::to_string(e.stats().spec_draft_tokens - drafted) + " drafts verified after it)");
+}
+
+// A change taken between the parts of a shared prompt call, beside a long prompt whose calls are whole chunks in parts (long)
+// or the stall budget's: every reply stays the request's own. lost: a member is cancelled in the same turn and a wait between
+// the cards expires in the rest of the call.
+void test_controls_shared_call() {
+  constexpr int kLong = 5;  // request 5: a prompt of several calls; 2 to 4 share one
+  const auto prompt = [](int id) { return id == kLong ? prompt_of(70, 700) : prompt_of(30 + id, 40 + 20 * id); };
+  core::SamplingParams p;
+  p.temperature = 0, p.ignore_eos = true, p.max_tokens = 40;
+  std::map<int, std::vector<int32_t>> alone;
+  for (int id = 2; id <= kLong; ++id) {
+    FakeModel fm(1, 2048, 256, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, prompt(id), p);
+    c.wait(1, 30);
+    e.stop();
+    alone[id] = c.toks[1];
+  }
+  for (const bool long_parts : {false, true})
+    for (const bool lost : {false, true}) {
+      const std::string who = std::string("controls: between the parts of a shared prompt call") + (long_parts ? ", long prompts in parts" : "") + (lost ? ", a wait expires in it" : "") + ": ";
+      FakeModel fm(6, 2048, 256, kVocab);
+      fm.pool_pages = 1024;
+      fm.depth = 3;
+      fm.split_layers = 64;
+      fm.merge_max = 8;
+      fm.long_parts = long_parts;
+      fm.fault_rushed = lost;
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      bc.prefill_merge = 8;
+      bc.prefill_part_ms = 1e-6;  // every call beside decoding in parts of one layer
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams beside = p;
+      beside.max_tokens = 1500;
+      e.submit(1, prompt_of(0, 6), beside);
+      fm.step_hold.arm();
+      bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
+      for (int id = 2; id <= kLong; ++id) e.submit(static_cast<uint64_t>(id), prompt(id), p);
+      fm.part_hold.arm();
+      fm.step_hold.release();
+      held = held && fm.part_hold.wait_held(std::chrono::seconds(10));
+      core::ControlValues v = e.controls()->start;
+      v.drafting = false, v.prefill_stall_ms = 5;
+      e.control(v);
+      if (lost) e.cancel(3);
+      fm.part_hold.release();
+      {
+        std::unique_lock<std::mutex> lk(c.mu);
+        c.cv.wait_for(lk, std::chrono::seconds(30), [&] { return c.fin.count(2) && c.fin.count(4) && c.fin.count(kLong) && (lost || c.fin.count(3)); });
+      }
+      const core::Stats st = e.stats();
+      const bool taken = e.controls()->applied_revision == 1;
+      e.cancel(1);
+      e.stop();
+      bool same = true;
+      for (int id = 2; id <= kLong; ++id)
+        if (!(lost && id == 3)) same = same && c.toks[static_cast<uint64_t>(id)] == alone[id];
+      // (the long prompt may already stand on the slot the cancelled request left: it then starts again with the two that stayed)
+      const bool again = lost ? st.wire_recomputed == 2 || st.wire_recomputed == 3 : st.wire_recomputed == 0;
+      expect(held && taken && fm.merge_rushed == (lost ? 1 : 0) && again, who + "the change and the cancel came inside the call (" + std::to_string(st.wire_recomputed) + " computed again)");
+      expect(same && fm.errors == 0, who + "every reply is the request's own (" + std::to_string(fm.errors) + " slot misuses)");
+    }
+}
+
+// GET and POST /xenithium/v1/control: admins only, unknown while the setting is off; a change is whole or refused with the key
+// and the reason.
+void test_controls_route(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string path = "/xenithium/v1/control";
+  const auto with = [](bool on) { return [on](xenithium::server::Config &cfg) { cfg.runtime_control = on; }; };
+  {
+    FakeModel fm(2, 1024, 64, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Running r;
+    start_server(r, e, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(false));
+    const RawReply got = raw_call(r.srv->port(), "GET", path), unknown = raw_call(r.srv->port(), "GET", "/xenithium/v1/nothing");
+    expect(got.status == 404 && got.body == unknown.body && raw_call(r.srv->port(), "POST", path, {}, "{}").status == 404, "control: an unknown path while the setting is off");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
+    expect(raw_call(r.srv->port(), "GET", path).status == 409, "control: an engine without controls says so");
+  }
+  FakeModel fm(2, 1024, 64, kVocab);
+  fm.depth = 3;
+  core::BatchConfig bc;
+  bc.log_interval_s = 0;
+  bc.prefill_stall_ms = 100;
+  bc.prefill_part_ms = 12;
+  core::BatchEngine e(fm, bc);
+  Running r;
+  start_server(r, e, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
+  const int port = r.srv->port();
+  const auto state = [&] {
+    json::Value v;
+    json::parse(raw_call(port, "GET", path).body, v);
+    return v;
+  };
+  const auto number = [](const json::Value &v, const char *section, const char *key) {
+    const json::Value *k = v.get(section) && v.get(section)->get(key) ? v.get(section)->get(key) : nullptr;
+    return !k ? -1.0 : k->is_object() && k->get("value") ? k->get("value")->num : k->is_bool() ? (k->b ? 1.0 : 0.0) : k->num;
+  };
+  const json::Value first = state();
+  expect(number(first, "schedule", "prefill_stall_ms") == 100 && number(first, "schedule", "prefill_part_ms") == 12 && number(first, "speculation", "enabled") == 1 &&
+             number(first, "speculation", "limit") == 3 && first.get("expert_exchange")->is_null() && first.get("kv_pool")->is_null() &&
+             first.get("unavailable")->get("expert_exchange")->str == "off in the test" && first.get("unavailable")->get("vision_tower"),
+         "control: the state has the values, the limits and why a section is null");
+  const RawReply set = raw_call(port, "POST", path, {}, R"({"schedule": {"prefill_stall_ms": 40}, "speculation": {"enabled": false, "max_draft_tokens": 2}})");
+  json::Value now = state();
+  for (int i = 0; i < 1000 && now.get("applied_revision")->num < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1)), now = state();
+  expect(set.status == 202 && now.get("applied_revision")->num == 1 && number(now, "schedule", "prefill_stall_ms") == 40 && number(now, "schedule", "prefill_part_ms") == 12 &&
+             number(now, "speculation", "enabled") == 0 && number(now, "speculation", "max_draft_tokens") == 2,
+         "control: a change is 202, taken by the engine, and leaves what it does not name");
+  struct Bad {
+    const char *body, *param;
+    int status;
+  };
+  const Bad refused[] = {{"", "", 400},
+                         {"[]", "", 400},
+                         {"{}", "", 400},
+                         {R"({"speed": {"x": 1}})", "speed", 400},
+                         {R"({"schedule": {}})", "schedule", 400},
+                         {R"({"schedule": {"prefill_rows": 1}})", "schedule.prefill_rows", 400},
+                         {R"({"schedule": {"prefill_stall_ms": -1}})", "schedule.prefill_stall_ms", 400},
+                         {R"({"schedule": {"prefill_part_ms": "12"}})", "schedule.prefill_part_ms", 400},
+                         {R"({"speculation": {"enabled": 1}})", "speculation.enabled", 400},
+                         {R"({"speculation": {"max_draft_tokens": 4}})", "speculation.max_draft_tokens", 400},
+                         {R"({"speculation": {"max_draft_tokens": 0}})", "speculation.max_draft_tokens", 400},
+                         {R"({"speculation": {"max_draft_tokens": 1.5}})", "speculation.max_draft_tokens", 400},
+                         {R"({"expert_exchange": {"paused": true}})", "expert_exchange", 409},
+                         {R"({"kv_pool": {"tokens": 1}})", "kv_pool", 409},
+                         {R"({"schedule": {"prefill_stall_ms": 7}, "expert_exchange": {"paused": true}})", "expert_exchange", 409}};
+  std::string wrong;
+  for (const Bad &b : refused) {
+    const RawReply got = raw_call(port, "POST", path, {}, b.body);
+    json::Value v;
+    const bool parsed = json::parse(got.body, v) && v.get("error");
+    const json::Value *param = parsed ? v.get("error")->get("param") : nullptr;
+    if (got.status != b.status || !parsed || (b.param[0] && (!param || param->str != b.param))) wrong += std::string(b.body) + " -> " + std::to_string(got.status) + " " + got.body + "; ";
+  }
+  const json::Value after = state();
+  expect(wrong.empty(), "control: what is wrong gets 400, what this server lacks 409, both with the key " + wrong);
+  expect(after.get("revision")->num == 1 && number(after, "schedule", "prefill_stall_ms") == 40, "control: a refused body changes nothing, the good half neither");
+  raw_call(port, "POST", path, {}, R"({"schedule": {"prefill_stall_ms": null}, "speculation": {"enabled": true, "max_draft_tokens": null}})");
+  const json::Value back = state();
+  expect(number(back, "schedule", "prefill_stall_ms") == 100 && number(back, "speculation", "enabled") == 1 && number(back, "speculation", "max_draft_tokens") == 3,
+         "control: null goes back to the start's values");
+  expect(raw_call(port, "GET", path, "X-Forwarded-For: 192.168.0.7\r\n").status == 401 &&
+             raw_call(port, "POST", path, "Origin: https://example.com\r\n", R"({"speculation": {"enabled": false}})").status == 401 && raw_call(port, "PUT", path, {}, "{}").status == 405 &&
+             number(state(), "speculation", "enabled") == 1,
+         "control: neither a relayed client nor a web page reads or changes it; another method is 405");
+}
+
 // Wrong bearer tokens: past five from one address, its next tries get 429 with Retry-After and are not judged (the
 // right admin token or key included), so neither can be guessed at line rate; the wait ends with time and a right token
 // starts the address over. A wrong token that costs nothing (a program of this machine, an admin anyway) is not
@@ -11234,14 +11701,20 @@ int main() {
   test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();
+  test_long_prompt_parts();
+  test_controls_engine();
+  test_controls_paused_drafts();
+  test_controls_shared_call();
   test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);
   test_server(dir);
   test_cjk_mask_route(dir);
   test_prefix_mark(dir);
+  test_schema_lengths(dir);
   test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
+  test_schema_objects(dir);
   test_image_refusal_status();
   test_images(dir);
   test_media_lane(dir);
@@ -11273,6 +11746,7 @@ int main() {
   test_events_stream(dir);
   test_drain(dir);
   test_loopback_admin(dir);
+  test_controls_route(dir);
   test_bearer_backoff(dir);
   test_queue_auto(dir);
   test_media_client_left(dir);

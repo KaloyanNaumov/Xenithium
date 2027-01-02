@@ -273,6 +273,10 @@ void test_needs() {
              unused_on("llama", "XEN_CJK_MASK", {}) == "ignored for llama",
          "needs: the mask's default is read with the mask on, the mask where the runtime can deny tokens");
   expect(unused_on("qwen38", "XEN_HOT", {}).empty(), "needs: the arch with the capability reads it");
+  expect(unused_on("qwen38", "XEN_PREFILL_LONG_PARTS", {}).empty() && unused_on("qwen35", "XEN_PREFILL_LONG_PARTS", {}) == "ignored for qwen35",
+         "needs: qwen38 alone reads the long prompts' parts");
+  expect(!unused_on("qwen38", "XEN_PREFILL_LONG_PARTS", {{"XEN_PREFILL_LONG_PARTS", "on"}, {"XEN_PREFILL_PART_MS", "0"}}).empty(),
+         "needs: long prompts in parts only while calls run in parts");
   expect(unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "4"}}).empty() &&
              unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "2"}, {"XEN_PREFILL_OWNER_ROWS", "1"}}).empty() &&
              !unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "2"}}).empty() &&

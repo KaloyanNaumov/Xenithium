@@ -77,6 +77,8 @@ std::vector<st::Rule> option_rules() {
       {.id = "prefill-gemm.needs-long-chunks", .keys = {"XEN_PREFILL_GEMM"},
        .when = st::any_of({st::is("XEN_PREFILL_CHUNK", "0"), st::at_least("XEN_PREFILL_CHUNK", kOneDnnMinChunk)}),
        .why = "qwen38: only with a prefill chunk of 2,048+"},
+      {.id = "prefill-long-parts.needs-parts", .keys = {"XEN_PREFILL_LONG_PARTS"}, .when = st::is_not("XEN_PREFILL_PART_MS", "0"),
+       .why = "needs prompt calls in parts (XEN_PREFILL_PART_MS 0 turns them off)"},
       {.id = "prefill-wire.two-cards", .keys = {"XEN_PREFILL_WIRE"}, .when = st::is_not("XEN_Q38_TP", "1"), .why = "TP1 has no two-card sums"},
 
       // ---- refuses ----
@@ -133,7 +135,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics, C::deny_tokens};
   p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE",
-             "XEN_KV_HOST_GIB", "XEN_PREFIX_CACHE_DISK", "XEN_PREFIX_CACHE_DISK_GIB", "XEN_PREFIX_CACHE_DISK_MAX_AGE", "XEN_PREFILL_MERGE"};
+             "XEN_KV_HOST_GIB", "XEN_PREFIX_CACHE_DISK", "XEN_PREFIX_CACHE_DISK_GIB", "XEN_PREFIX_CACHE_DISK_MAX_AGE", "XEN_PREFILL_LONG_PARTS", "XEN_PREFILL_MERGE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

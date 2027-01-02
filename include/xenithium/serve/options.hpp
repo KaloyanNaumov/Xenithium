@@ -71,6 +71,7 @@ struct Options {
   int prefill_chunk = 0;  // 0 = the arch's
   double prefill_stall_ms = 100;
   double prefill_part_ms = -1;  // -1 = the arch's
+  std::string prefill_long_parts = "auto";  // qwen38: long prompts beside decoding in whole chunks run in parts (auto | on | off; auto = four cards)
   int prefill_merge = 0;  // qwen35 / qwen38: the waiting prompts one prefill call may carry; 1 = one each, 0 = the arch's
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8
@@ -240,6 +241,7 @@ struct Options {
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
   std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback callers only
+  bool runtime_control = false;  // GET / POST /xenithium/v1/control: an admin changes the engine while it serves
   bool loopback_admin = true;  // a program of this machine is an admin without the token; false = the token only (a proxy here)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none

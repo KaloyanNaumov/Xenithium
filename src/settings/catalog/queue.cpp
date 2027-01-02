@@ -90,6 +90,16 @@ constexpr Setting kEntries[] = {
          "Note: set `0` behind a reverse proxy on this machine: every client it lets in arrives over loopback, and a proxy "
          "that adds no forwarding header (a bare nginx `proxy_pass`) looks like a local program. The console sends the "
          "token, so it keeps working."},
+    {.key = "XEN_RUNTIME_CONTROL", .flag = "--runtime-control", .label = "Runtime controls", .group = Group::queue, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::runtime_control>(), .value_hint = "0|1",
+     .brief = "Lets an admin change a few things while the server runs, without a restart: how prompt reading and the running streams share the time, "
+         "drafting on, off or shorter, and a pause of the expert exchange. The endpoint is `/xenithium/v1/control` (docs/engine-endpoints.md).\n"
+         "\n"
+         "`0`  off: the endpoint does not exist\n"
+         "`1`  admins may read and change it: programs on this machine, or the admin token (`XEN_ADMIN_TOKEN`, `XEN_LOOPBACK_ADMIN`)\n"
+         "\n"
+         "Note: a change lasts until the server stops; the next start uses the settings again.\n"
+         "Output: identical. What can be changed moves speed, not the tokens of a reply."},
     {.key = "XEN_API_KEYS_FILE", .flag = "--api-keys-file", .label = "API keys file", .group = Group::queue, .kind = Kind::path, .bounds = {.empty_ok = true},
      .bind = bind<&serve::Options::api_keys_file>(), .value_hint = "FILE", .stub_reads = true, .path = PathRole::file,
      .brief = "The API keys the OpenAI endpoints accept (format `xenithium.keys/1`, the console's keys.json: each key's "

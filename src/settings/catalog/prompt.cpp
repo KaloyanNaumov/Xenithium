@@ -10,6 +10,7 @@ namespace {
 constexpr Choice kPrefillChunkChoices[] = {{"0", "arch default"}, {"512"}, {"1024"}, {"2048"}, {"4096"}};
 constexpr Choice kPrefillStallMsChoices[] = {{"0", "whole chunks"}, {"100"}, {"150"}};
 constexpr Choice kPrefillPartMsChoices[] = {{"-1", "arch default"}, {"0", "whole calls"}, {"6"}, {"12"}, {"25"}, {"90"}};
+constexpr Choice kPrefillLongPartsChoices[] = {{"auto", "auto (on with four cards)"}, {"on"}, {"off"}};
 constexpr Choice kPrefillMergeChoices[] = {{"0", "the model's default"}, {"1", "off (a call per prompt)"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"64"}, {"128"}};
 constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
@@ -59,6 +60,22 @@ constexpr Setting kEntries[] = {
          "Gives (shorter parts): + smoothness and speed of the running streams.\n"
          "Takes (shorter parts): - time to first token of the new request, growing with the number of running streams.\n"
          "Output: identical."},
+    {.key = "XEN_PREFILL_LONG_PARTS", .flag = "--prefill-long-parts", .label = "Long prompts in parts", .group = Group::prompt, .kind = Kind::choice,
+     .bounds = {.choices = kPrefillLongPartsChoices}, .bind = bind<&serve::Options::prefill_long_parts>(), .value_hint = "auto|on|off",
+     .needs = {Capability::arch_listed},
+     .brief = "qwen38: how a long prompt is read while other streams are generating. Every call of a prompt has a cost that does not depend on its "
+         "length (the weights, and the experts read from host memory), so many short calls read slowly.\n"
+         "\n"
+         "`on`  in whole chunks (`XEN_PREFILL_CHUNK`), each split into parts of whole layers (`XEN_PREFILL_PART_MS`) with a generation step for the "
+         "other streams after every part. `XEN_PREFILL_STALL_MS` is not used\n"
+         "`off`  in short calls of about `XEN_PREFILL_STALL_MS`, one generation step after each\n"
+         "`auto`  on with four cards, off with one or two\n"
+         "\n"
+         "Gives (on): + speed of the running streams while a prompt is read, and + prompt reading speed where a short call costs nearly as much as a "
+         "long one (many experts in host memory).\n"
+         "Takes (on): - prompt reading speed where short calls are cheap: the running streams get about half of the time. A longer "
+         "`XEN_PREFILL_PART_MS` gives it back to the prompt. - a short prompt that arrives while a chunk is being read waits for the rest of that chunk.\n"
+         "Output: identical. The parts compute the rows of the whole chunk."},
     {.key = "XEN_PREFILL_MERGE", .flag = "--prefill-merge", .label = "Prompts per prefill call", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 16, .choices = kPrefillMergeChoices}, .bind = bind<&serve::Options::prefill_merge>(), .unit = "prompts",
      .value_hint = "0..16", .needs = {Capability::arch_listed},

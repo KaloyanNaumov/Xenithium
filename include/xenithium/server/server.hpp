@@ -19,7 +19,8 @@
 // file is set (Config::api_keys_file). A client that
 // disconnects mid-generation cancels its request in the engine immediately.
 // The console's endpoints (docs/engine-endpoints.md): GET /xenithium/v1/status, /config, /stats, /events (SSE, built
-// on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin).
+// on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin), and with
+// Config::runtime_control GET / POST /xenithium/v1/control (admin).
 #pragma once
 
 #include <algorithm>
@@ -240,6 +241,7 @@ struct Config {
   std::string admin_token;
   bool loopback_admin = true;  // XEN_LOOPBACK_ADMIN: false = only the admin token makes an admin (a proxy on this machine)
   std::string api_keys_file;
+  bool runtime_control = false;  // XEN_RUNTIME_CONTROL: /xenithium/v1/control answers (admins); false = an unknown path
   // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed
   // before the load, as --plan prints it); null = none (the stub engine, a runtime without a plan).
   json::Value plan;
