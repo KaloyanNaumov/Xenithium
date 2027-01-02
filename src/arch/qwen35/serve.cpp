@@ -139,7 +139,7 @@ void set_head_stores(ModelOptions &mo, const serve::Options &o, bool flint) {
 // it runs as); nullopt when a card is of no kind the table knows. By kind and not by what the cards have free now: a
 // split that follows it moves the output's last bits, so two starts on one pair of cards must resolve alike.
 std::optional<std::array<double, 2>> card_read_gbs(const serve::Options &o) {
-  const memory::Available cards = memory::read_available({.cards = serve::kTpSplitCards, .first_card = o.card, .emu_card = o.emu_card});
+  const memory::Available cards = memory::read_available({.cards = serve::kTpSplitCards, .card_spec = o.cards, .emu_card = o.emu_card});
   std::array<double, 2> read_gbs{};
   for (size_t card = 0; card < read_gbs.size(); ++card) {
     const util::CardSpec *kind = card < cards.cards.size() ? util::card_by_key(cards.cards[card].kind) : nullptr;
@@ -496,7 +496,7 @@ class Backend final : public serve::Backend {
       lora_vram(o_, c, mo.mlp_columns, mo.prefill_chunk);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const bool pf_prof = util::env_flag("XEN_PF_PROFILE");  // diagnostic: profiling queues + the per-stage prefill times
-    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true, muse), pf_prof);  // queue profiling only for XEN_PF_PROFILE
+    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.cards, arch_id, true, muse), pf_prof);  // queue profiling only for XEN_PF_PROFILE
     mo.loader = loader_.get();
     mo.later_bytes = muse ? mvp.bytes : vp.bytes;  // the tower loads after the model: its VRAM stays free in the load's KV checks
     model_ = std::make_unique<Model>(*fab_, o_.model_dir, mo);
@@ -588,7 +588,7 @@ class Backend final : public serve::Backend {
   void log_load() {
     Model &m = *model_;
     const std::string head_desc = o_.lm_head + (o_.lm_head == "int4-rescore" ? " (" + std::to_string(o_.lm_head_tiles) + " tiles)" : std::string()) + ", draft rows " + o_.draft_head;
-    const std::string tp_desc = o_.tp == 1 ? "TP1 on card " + std::to_string(o_.card) : "TP" + std::to_string(o_.tp) + ", " + o_.wire + " wire";
+    const std::string tp_desc = serve::tp_name(o_) + (o_.tp == 1 ? "" : ", " + o_.wire + " wire");  // the wire is a multi-card part; a chosen set names its cards
     std::string drafter = "no drafter";
     if (m.dflash())
       drafter = "DFlash 2 drafter " + m.dflash()->dir() + " (block " + std::to_string(m.dflash()->config().block) + ", draft vocabulary " +
