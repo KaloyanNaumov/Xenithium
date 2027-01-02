@@ -49,11 +49,13 @@
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/ple_table.hpp"
 #include "xenithium/arch/qwen38/qsa.hpp"
+#include "xenithium/kernels/attention/kv_copy.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/arch/common/image_store_fwd.hpp"
+#include "xenithium/model/kv_host_pages.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/model/expert_cache.hpp"
@@ -180,6 +182,20 @@ struct ModelOptions {
   // its tokens; tokens = each every other token (a quarter of the K / V per card; the partner's q heads replicated, one
   // pair exchange per attention layer, a numerics change). The MTP layer's KV follows. Four cards only.
   kernels::QsaKvSplit kv_split = kernels::QsaKvSplit::heads;
+  // Where the indexer's compressed keys are stored (kernels/attention/qsa.hpp): replicated = on every card; blocks =
+  // each block's key on one card, 1 / cards of them each, for an exchange of the cards' candidate lists per selecting
+  // layer. The same bits. The MTP layer's follow. Two or four cards.
+  kernels::QsaIndexSplit index_split = kernels::QsaIndexSplit::replicated;
+  double kv_host_gib = 0;  // pinned host memory for the KV of parked sequences the pool has no room for (0: none)
+  // Running sequences keep their old pages in that host memory and go on decoding (src/arch/qwen38/kv_tier.hpp).
+  // window_tokens: a sequence's newest tokens, always in the pool. cache_tokens: the pool's part that holds copies of
+  // the blocks selected most (0: the tier is off).
+  struct KvTierOptions {
+    int64_t window_tokens = 8192;
+    int64_t cache_tokens = 0;
+    [[nodiscard]] bool on() const { return cache_tokens > 0; }
+  };
+  KvTierOptions kv_tier;
   int64_t hot = -1;                   // hot experts per card; -1 = measured from free VRAM
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
@@ -550,6 +566,7 @@ struct ColdVram {
 struct ModelDims;
 struct MtpPassBytes;
 struct ColdBytes;
+class KvTier;
 
 class Model {
  public:
@@ -676,6 +693,15 @@ class Model {
   std::string expert_stats_note(double step_ms, uint64_t tokens);
   int prefill_fetch_bufs() const { return pf_bufs_; }
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only
+  // ---- parked sequences in host memory (ModelOptions::kv_host_gib; core::StepModel::kv_move_out) ----
+  int64_t kv_host_tokens() const { return static_cast<int64_t>(kv_host_.pages()) * model::KvPages::kPageTokens; }
+  int64_t kv_host_free_tokens() const { return static_cast<int64_t>(kv_host_.free_pages()) * model::KvPages::kPageTokens; }
+  // (a running sequence with only its old pages there: 0)
+  int64_t kv_host_held_tokens(int slot) const {
+    return kv_old_pages_[static_cast<size_t>(slot)] > 0 ? 0 : static_cast<int64_t>(kv_host_.held_pages(slot)) * model::KvPages::kPageTokens;
+  }
+  bool kv_move_out(int slot, int64_t tokens);
+  void kv_move_in(int slot, int64_t tokens);
   // ---- the prefix cache (ModelOptions:snap_gib) ----
   // A snapshot is what a slot's sequence holds outside its KV pages, at its position right after a prefill call: every
   // GDN layer's S and both conv windows, every QSA layer's raw indexer-key ring, the PLE position ring, the drafter's
@@ -687,6 +713,7 @@ class Model {
   // prefill call (after a prefill, or after decode steps whose last accept count the next call replays).
   size_t snap_bytes(int c) const;
   int snap_capacity() const { return snap_cap_; }
+  bool snap_savable(int slot) const;  // a prefill call was the last on the slot (decode steps leave rows pending)
   int snap_save(int slot);  // an id, -1 = every snapshot in use (or no store)
   // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine's idle work after the
   // load); returns the ids pinned (0: all are)
@@ -694,6 +721,11 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // Optional on-disk tier of the prefix cache: snapshot state plus the target's / drafter's KV pages.
+  std::string snap_disk_key() const;
+  size_t snap_disk_bytes(int slot, int64_t pos) const;
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes);  // pages in host memory too
+  bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes);
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
@@ -1404,7 +1436,29 @@ class Model {
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
   int32_t *fork_pages_[kMaxCards] = {};
+  // Parked sequences in host memory: which host pages each slot holds, and per card one pinned buffer for each of
+  // kv_page_bufs' with the same page layout. kv_host_alloc: after the experts' load, cut to the host RAM they and the
+  // snapshots leave.
+  enum class KvPlace : uint8_t { pool, host };
+  model::KvHostPages kv_host_;
+  std::vector<kernels::KvPageBuf> kv_host_bufs_[kMaxCards];
+  void kv_host_alloc();
+  void kv_host_drop(int slot);  // the slot's host pages back, old pages of a running sequence too
+  // The tier (ModelOptions::kv_tier). Slot s's logical pages [0, kv_old_pages_[s]) are index-only: their K / V are on the
+  // slot's first host pages. (A sequence parked in host memory holds host pages and no old ones.)
+  std::unique_ptr<KvTier> kv_tier_;
+  std::vector<int> kv_old_pages_;
+  int kv_index_pages_ = 0;  // index-only page ids past the pool: the host pages planned before the pool is allocated
+  [[nodiscard]] double kv_page_bytes_all() const;  // one page over every card
+  void kv_tier_setup();
+  void kv_move_old_pages(int slot);    // out of the pool: the pages behind the window
+  void kv_return_old_pages(int slot);  // back into it (a prompt call reads its slot's K / V there); throws when it is full
+  void kv_tier_step_done(std::span<const SeqRows> segs, int rows);
+  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;  // every paged KV buffer of card c, the MTP layer's too
+  std::vector<int32_t> pool_pages_of(int slot, int n) const;  // the pool pages of the slot's first n logical pages
+  void kv_copy(KvPlace from, std::span<const int32_t> src, KvPlace to, std::span<const int32_t> dst);  // page src[i] -> dst[i] on every card; waits
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+  [[nodiscard]] size_t disk_stage_pages(int c) const;  // prefix_disk.cpp: KV pages per copy of a disk checkpoint
   void snap_copy(int slot, SnapRec &r, bool save);
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   // One sequence slot's host state.

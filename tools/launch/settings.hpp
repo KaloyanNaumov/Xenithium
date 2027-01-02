@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,7 +38,7 @@ struct Spec {
   double lo = -1e300, hi = 1e300;
   int64_t multiple = 0;  // Int: the value must be a multiple of this (0 = any)
   bool allow_empty = false;
-  bool allow_auto = false;  // Int: the word "auto" is also valid
+  bool allow_auto = false;  // Int, Float: the word "auto" is also valid
   bool path_file = false;  // Path: a file (else a directory)
   bool path_auto = false;  // Path: the word "auto" is also valid (the model's own file, resolved by the script)
   bool diag = false;  // read by the server from its environment (a two-column table of docs/server-env.md)
@@ -119,20 +120,24 @@ int64_t max_hot_of(const struct ModelInfo &m);
 // The PCI device ids of the GPUs sysfs lists (`DRM_DIR`/cardN/device/device), by card number; no driver call, so it
 // runs beside a live server. Battlemage ids only (an integrated GPU is not a card the engine opens).
 std::vector<uint32_t> detected_card_ids(const std::string &drm_dir = "/sys/class/drm");
-// The cards a setup of `cards` cards opens among `ids` (the server's order: TP1 the card `tp1_card`, else the first
-// `cards`); fewer when the machine has fewer.
-std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards, int tp1_card);
+// The card numbers a setup of `cards` cards opens for a XEN_CARD value: the spec expanded by util::card_plan (empty =
+// the first cards), the same expansion the server and the memory plan make. A spec the server refuses reads as the
+// first cards: the launcher shows the refusal itself, and the summary must still name a set.
+std::vector<size_t> setup_card_numbers(int cards, std::string_view card_spec);
+// The cards among `ids` (PCI-sorted sysfs order) with these numbers; numbers past the machine are left out.
+std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, std::span<const size_t> numbers);
 // What the server will print for these cards at start, under the XEN_EMU_CARD and XEN_LAUNCH_PROFILE values: one
 // "card N: ..." line per card (from the card table: sysfs has no core or memory figures, and the driver's name and PCI
 // address come from the device at start) and the "profile: ..." line with its warning lines (a set of unlike cards
-// runs at its smallest card's profile). `first_card` is the server's number of ids[0] (a one-card setup's card), which
-// the lines name and a per-card XEN_EMU_CARD is read by. ok = false: a value the server refuses (its reason is the last
-// line), or no card of the table found.
+// runs at its smallest card's profile). `numbers` is the setup's card numbers (setup_card_numbers) naming ids[i] on
+// line i, which the lines print and a per-card XEN_EMU_CARD is read by; empty = 0, 1, ... (the whole machine). ok =
+// false: a value the server refuses (its reason is the last line), or no card of the table found.
 struct CardsSummary {
   std::vector<std::string> lines;
   bool ok = true;
 };
-CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile, size_t first_card = 0);
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile,
+                           const std::vector<size_t> &numbers = {});
 
 // The memory plan's findings (memory::Plan: the server's --plan, read back with memory::from_json) as the launcher's
 // problems. The VRAM refusal warns (an estimate: the load measures the cards and decides); the host-RAM refusal blocks

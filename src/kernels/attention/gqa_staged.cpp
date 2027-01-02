@@ -251,22 +251,24 @@ sycl::event attn_staged(sycl::queue &q, const GqaShape &s, int m, const GqaCache
 
 }  // namespace
 
+void gqa_attn_staged_check(const GqaShape &s, const GqaCache &c, int rows_per_group) {
+  if (s.kv == QsaKv::i8v4) throw std::invalid_argument("gqa_attn_staged: int8 | bf16 KV (int8-v4 runs the fa body)");
+  if (c.slot_pages) throw std::invalid_argument("gqa_attn_staged: one slot (page table without slot stride)");
+  const bool built = s.grp() == 6 ? rows_per_group == 0 || rows_per_group == 8 || rows_per_group == 16
+                                  : s.grp() == 12 && (rows_per_group == 0 || rows_per_group == 4 || rows_per_group == 8);
+  if (!built) throw std::invalid_argument("gqa_attn_staged: built for 6 (8 / 16 rows per group) or 12 (4 / 8) q heads per kv head");
+}
+
 sycl::event gqa_attn_staged(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                             const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group) {
-  if (s.kv == QsaKv::i8v4) throw std::invalid_argument("gqa_attn_staged: int8 | bf16 KV (int8-v4 runs the fa body)");
+  gqa_attn_staged_check(s, c, rows_per_group);
   const bool i8 = s.kv == QsaKv::i8;
-  if (c.slot_pages) throw std::invalid_argument("gqa_attn_staged: one slot (page table without slot stride)");
   if (s.grp() == 6) {
     if (rows_per_group == 8) return i8 ? attn_staged<QsaKv::i8, 6, 8>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_staged<QsaKv::bf16, 6, 8>(q, s, m, c, pos_word, y, ldy, qb, attn);
-    if (rows_per_group == 0 || rows_per_group == 16)
-      return i8 ? attn_staged<QsaKv::i8, 6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_staged<QsaKv::bf16, 6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn);
+    return i8 ? attn_staged<QsaKv::i8, 6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_staged<QsaKv::bf16, 6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn);
   }
-  if (s.grp() == 12) {
-    if (rows_per_group == 4) return i8 ? attn_staged<QsaKv::i8, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_staged<QsaKv::bf16, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn);
-    if (rows_per_group == 0 || rows_per_group == 8)
-      return i8 ? attn_staged<QsaKv::i8, 12, 8>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_staged<QsaKv::bf16, 12, 8>(q, s, m, c, pos_word, y, ldy, qb, attn);
-  }
-  throw std::invalid_argument("gqa_attn_staged: built for 6 (8 / 16 rows per group) or 12 (4 / 8) q heads per kv head");
+  if (rows_per_group == 4) return i8 ? attn_staged<QsaKv::i8, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_staged<QsaKv::bf16, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn);
+  return i8 ? attn_staged<QsaKv::i8, 12, 8>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_staged<QsaKv::bf16, 12, 8>(q, s, m, c, pos_word, y, ldy, qb, attn);
 }
 
 }  // namespace xenithium::kernels

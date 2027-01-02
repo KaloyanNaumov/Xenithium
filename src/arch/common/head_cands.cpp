@@ -18,8 +18,8 @@ struct CandBytes {
 };
 
 CandBytes cand_bytes(int vocab_per_card, int max_rows) {
-  // tiles per row and card: kHeadTilesMax per part (a row past 8,192 tiles - TP1's whole vocabulary - selects per part)
-  const size_t T = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vocab_per_card)), R = static_cast<size_t>(max_rows);
+  // tiles per row and card: kHeadCandTilesMax per part (a row past 8,192 tiles - TP1's whole vocabulary - selects per part)
+  const size_t T = static_cast<size_t>(k::kHeadCandTilesMax * k::head_select_parts(vocab_per_card)), R = static_cast<size_t>(max_rows);
   return {.scratch = k::head_select_scratch_bytes(vocab_per_card), .tiles = R * T * 4, .vals = R * T * 16 * 4,
           .masks = R * static_cast<size_t>(vocab_per_card / 16) * 2};
 }
@@ -55,14 +55,14 @@ HeadCands::~HeadCands() {
   if (host_vals_) fab_.release(host_vals_);
 }
 
-int HeadCands::max_tiles() { return k::kHeadTilesMax; }
+int HeadCands::max_tiles() { return k::kHeadCandTilesMax; }
 
 int HeadCands::run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals,
                    const uint64_t *const *masks, int64_t vocab) {
   const size_t C = fab_.size();
-  if (logits.size() != C || rows < 1 || rows > rows_ || T < 1 || T > k::kHeadTilesMax) throw std::invalid_argument("HeadCands::run: shape");
+  if (logits.size() != C || rows < 1 || rows > rows_ || T < 1 || T > k::kHeadCandTilesMax) throw std::invalid_argument("HeadCands::run: shape");
   const int PT = k::head_select_parts(vpc_) * T;  // tiles per row and card
-  const size_t TM = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
+  const size_t TM = static_cast<size_t>(k::kHeadCandTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
   std::vector<sycl::event> ev(C);
   const int NTc = vpc_ / 16;  // tiles per card (all parts)
   bool masked = false;
