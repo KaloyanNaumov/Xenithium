@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/lm_mat.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/residual/hc_steer_data.hpp"
@@ -61,12 +62,12 @@ class Head {
 
   // One card's buffers (the constructor allocates each floored to kPageFloorBytes, runtime_vram.hpp; the memory plan
   // sums them): the residual and down output (each double-buffered), the final mixer's scratch and output, the logits,
-  // the picks, the pick's scratch, and with more than one card the pick wire's inbox (a mailbox), step and error words.
+  // the picks, the pick's scratch, and with more than one card the pick wire's inbox (a mailbox) and step word.
   struct Bytes {
     static constexpr int kStateBuffers = 2;  // res and lora, double-buffered
     size_t res{}, lora{}, xn{}, s{}, gate{}, out{}, logits{}, tokens{}, scratch{};
     size_t sel_scratch{}, tiles{};  // the two-stage head (rescore > 0); 0 otherwise
-    size_t wire_inbox{}, wire_step{}, wire_error{};  // 0: one card
+    size_t wire_inbox{}, wire_step{};  // 0: one card
     [[nodiscard]] size_t card_bytes() const;
   };
   [[nodiscard]] static Bytes bytes_of(const Config &cfg, int cards, int buf_rows, int rescore = 0);
@@ -102,6 +103,8 @@ class Head {
   int buf_rows() const { return buf_rows_; }  // rows of every per-row buffer (Card)
   // The embedding table card c gathers from (pinned host).
   const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }
+  // Token ids the picks of lm_pick(rows) may not take, from the next call on (null: none); the caller marks the rows.
+  void set_deny(TokenDeny *deny) { deny_ = deny; }
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
 
@@ -117,7 +120,11 @@ class Head {
     const Card &k = cards_[static_cast<size_t>(c)];
     return {k.xn, k.s, k.gate};
   }
-  uint32_t wire_error(int c);
+  uint32_t wire_error(int c) const;
+  // The pick wire's error word on card c (host memory the card can write): the caller's instead of the head's own.
+  void set_wire_error(int c, uint32_t *word);
+  // After an expired wait, the cards idle: the pick wire and every row of the inputs as the constructor leaves them.
+  void reset();
 
  private:
   Fabric &fab_;
@@ -125,6 +132,9 @@ class Head {
   int vpc_ = 0, lora_ld_ = 0;
   int buf_rows_ = kRows;
   std::vector<Card> cards_;
+  TokenDeny *deny_ = nullptr;
+  Bytes bytes_;                     // one card's buffers
+  uint32_t *wire_words_ = nullptr;  // the pick wire's error words, pinned host
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
   std::vector<Events> ev_;
   // weights per card

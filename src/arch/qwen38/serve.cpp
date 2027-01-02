@@ -152,6 +152,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
 ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig &cfg, const util::CardSpans &spans) {
   ModelOptions mo;
   mo.slots = o.slots;
+  mo.deny_tokens = o.cjk_mask != 0;
   mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
