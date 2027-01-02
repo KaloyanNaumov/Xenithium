@@ -43,6 +43,7 @@
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/wire_bufs.hpp"
 #include "xenithium/arch/common/wire_words.hpp"
+#include "xenithium/arch/qwen38/flag_seq.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/model/ocast.hpp"
@@ -1580,7 +1581,7 @@ class Model {
   // context). Throws util::WireTimeoutError with the call's slots when its rows cannot be trusted.
   void wires_check_step(const std::vector<SeqRows> &segs, std::chrono::steady_clock::time_point t0);
   void wires_check_prompt(bool end);
-  uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
+  PromptFlagSeq<kPfLanesMax, kernels::kPairSplitSeqs> pf_seq_;  // the numbers on the split sums' flag lines, per lane
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
   // queues stay as served (without event profiling)

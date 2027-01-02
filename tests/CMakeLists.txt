@@ -34,6 +34,7 @@ xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per c
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(pad-groups-host)  # the drafter's segment groups at the context limit
 xenithium_test(wires-host)  # qwen38: the error words of the waits between the cards, and the report of one that expired
+xenithium_test(flag-seq-host)  # qwen38: the numbers on the prompt path's flag lines, per line
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
 xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)

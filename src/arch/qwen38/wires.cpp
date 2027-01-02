@@ -85,7 +85,7 @@ std::string Model::wires_lines(const std::vector<WireWords::Hit> &hits) {
       return l;
     };
     s += (s.empty() ? "" : "; ") + std::string(sel ? "selection" : "lane") + " lines " + std::to_string(lane) + " on card " + std::to_string(h.card) + ": sums" +
-         line(k::kPairSplitRecvWord) + ", shares" + line(k::kPairSplitOutWord) + ", last sent " + std::to_string(pf_split_seq_);
+         line(k::kPairSplitRecvWord) + ", shares" + line(k::kPairSplitOutWord) + ", last sent " + std::to_string(sel ? pf_seq_.last_select(lane) : pf_seq_.last_lane(lane));
   }
   return s;
 }
