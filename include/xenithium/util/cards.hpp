@@ -13,12 +13,16 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "xenithium/util/env.hpp"
 
@@ -165,5 +169,58 @@ CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_
 const CardSpec &sysfs_card();
 // The one card a host-only plan budgets a setup for: the smallest emulated card, else sysfs_card.
 const CardSpec &plan_card();
+
+// The cards a setup runs on (XEN_CARD / --card, docs/server-env.md): a comma-separated list of card numbers, the first
+// entry the server's rank 0. The forms:
+//   empty      the first `tp` cards: 0 at TP1, 0 and 1 at TP2, 0-3 at TP4 (the default, as before any choice existed)
+//   "N"        the block that starts at card N: N, N+1, ... tp of them (at TP1 the lone number is the card, its old meaning)
+//   tp numbers exactly those cards, in this rank order ("1,2": rank 0 on card 1, rank 1 on card 2)
+// card_plan judges syntax, count (1 or tp items) and duplicates without the devices; whether every named card is
+// visible is the loader's question, checked by each caller against its device count. The engine, the memory plan and
+// the launcher's card summary expand a spec through this one function, so all three name the same cards.
+enum class CardSpecError : uint8_t { none, syntax, count, duplicate };
+
+struct CardPlan {
+  CardSpecError error = CardSpecError::none;
+  std::vector<int> cards{};  // the setup's card numbers in rank order; empty unless error == none
+  [[nodiscard]] bool ok() const { return error == CardSpecError::none; }
+};
+
+inline CardPlan card_plan(std::string_view spec, int tp) {
+  if (tp < 1) return {.error = CardSpecError::count};  // no such setup; refuse rather than name a wrong card
+  if (spec.empty()) {
+    CardPlan out{};
+    for (int c = 0; c < tp; ++c) out.cards.push_back(c);
+    return out;
+  }
+  std::vector<int> items;
+  for (size_t p = 0;;) {  // one from_chars pass per comma-separated item (the resolver's own strictness)
+    const size_t e = std::min(spec.find(',', p), spec.size());
+    int v = 0;
+    if (const auto [end, ec] = std::from_chars(spec.data() + p, spec.data() + e, v); ec != std::errc() || end != spec.data() + e || v < 0)
+      return {.error = CardSpecError::syntax};
+    items.push_back(v);
+    if (e == spec.size()) break;
+    p = e + 1;
+  }
+  std::vector<int> cards;
+  if (items.size() == 1)  // the lone number: the block from it (at TP1 that is the single card)
+    for (int c = 0; c < tp; ++c) cards.push_back(items[0] + c);
+  else if (items.size() == static_cast<size_t>(tp))
+    cards = items;
+  else
+    return {.error = CardSpecError::count};
+  if (std::vector sorted = cards; std::ranges::sort(sorted), std::ranges::adjacent_find(sorted) != sorted.end())
+    return {.error = CardSpecError::duplicate};
+  return {.error = CardSpecError::none, .cards = std::move(cards)};
+}
+
+// "2,3": the numbers of a setup's cards, in rank order (the banners and summaries of both front ends).
+template <std::integral T>
+inline std::string card_numbers_text(std::span<const T> cards) {
+  std::string out;
+  for (const T c : cards) out += (out.empty() ? "" : ",") + std::to_string(c);
+  return out;
+}
 
 }  // namespace xenithium:util

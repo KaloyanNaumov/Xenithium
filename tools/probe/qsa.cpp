@@ -159,7 +159,7 @@ Dev make_dev(xenithium::Fabric &fab, int card, const k::QsaShape &s, const k::Qs
   d.c.v = static_cast<uint8_t *>(dev(P * k::qsa_page_v_bytes(s)));
   d.c.ks = static_cast<float *>(dev(P * k::qsa_page_scale_floats(s) * 4));
   d.c.vs = static_cast<float *>(dev(P * k::qsa_page_vscale_floats(s) * 4));
-  d.c.kc = static_cast<bf16 *>(dev(P * k::qsa_page_kc_elems() * 2));
+  d.c.kc = static_cast<bf16 *>(dev(P * k::qsa_page_kc_elems(s) * 2));
   d.c.ring = static_cast<bf16 *>(dev(k::kQsaRing * 128 * 2));
   std::vector<int32_t> pages(P);
   for (size_t i = 0; i < P; ++i) pages[i] = static_cast<int32_t>(i);
@@ -347,7 +347,7 @@ int cmd_qsa_run(const std::string &model, const std::string &layers_arg, int ite
         const size_t NP = kCapCheck / 64;
         const auto kp = rd(q, d[c].c.k, NP * k::qsa_page_kv_bytes(s)), vp = rd(q, d[c].c.v, NP * k::qsa_page_v_bytes(s));
         const auto ksp = rd(q, d[c].c.ks, NP * 64), vsp = rd(q, d[c].c.vs, NP * k::qsa_page_vscale_floats(s));
-        const auto kcp = rd16(q, d[c].c.kc, NP * k::qsa_page_kc_elems());
+        const auto kcp = rd16(q, d[c].c.kc, NP * k::qsa_page_kc_elems(s));
         auto kvv = [&](const std::vector<uint8_t> &pool, const std::vector<float> &sp, int tok, int dd) {
           if (i8) return static_cast<float>(static_cast<int8_t>(pool[static_cast<size_t>(tok) * D + dd])) * sp[tok];
           uint16_t b;
@@ -467,7 +467,7 @@ int cmd_qsa_run(const std::string &model, const std::string &layers_arg, int ite
       const size_t NP = cap / 64;
       std::vector<uint8_t> kvh(NP * k::qsa_page_kv_bytes(s0));
       std::vector<float> scl(NP * 64);
-      std::vector<uint16_t> kch(NP * k::qsa_page_kc_elems());
+      std::vector<uint16_t> kch(NP * k::qsa_page_kc_elems(s0));
       uint64_t x = 88172645463325252ull;
       auto nx = [&]() {
         x ^= x << 13;

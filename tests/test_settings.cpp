@@ -70,6 +70,7 @@ bool kind_fits_field(st::Kind k, st::FieldType t) {
   switch (k) {
     case K::integer: return t == F::int32 || t == F::int64 || t == F::text;  // text: the sampling defaults (empty = the checkpoint's)
     case K::real: return t == F::real || t == F::text;
+    case K::duration: return t == F::int64;
     case K::toggle: return t == F::boolean || t == F::int32;
     case K::choice: return t == F::text || t == F::int32;
     case K::path:
@@ -142,6 +143,24 @@ void test_parse() {
   expect(!graphs.bind.set(o, "2") && graphs.bind.set(o, "0") && !o.graphs, "strict parse: a toggle is 0 or 1");
   expect(pool.bind.set(o, "auto") && o.kv_pool_tokens == -1 && pool.bind.set(o, "4096") && o.kv_pool_tokens == 4096 && pool.bind.get(o) == "4096",
          "the KV pool's auto word round-trips");
+  const st::Setting &disk = *cat.find("XEN_PREFIX_CACHE_DISK_GIB");
+  const auto bad_disk = st::check_value(disk, "many"), negative_disk = st::check_value(disk, "-1");
+  expect(cat.default_of(disk) == "auto" && disk.bind.set(o, "2.5") && o.prefix_cache_disk_gib == 2.5 && disk.bind.get(o) == "2.5" && disk.bind.set(o, "auto") &&
+             o.prefix_cache_disk_gib == -1 && disk.bind.get(o) == "auto" && !st::check_value(disk, "auto") && !st::check_value(disk, "0") &&
+             negative_disk && bad_disk && bad_disk->message.find("a number or auto") != std::string::npos,
+         "a real setting's auto word round-trips, and the message for a bad value names it");
+  const st::Setting &age = *cat.find("XEN_PREFIX_CACHE_DISK_MAX_AGE");
+  expect(age.kind == st::Kind::duration && age.bind.set(o, "24h") && o.prefix_cache_disk_max_age_s == 86400 &&
+             age.bind.set(o, "90m") && o.prefix_cache_disk_max_age_s == 5400 &&
+             age.bind.set(o, "2d") && o.prefix_cache_disk_max_age_s == 172800 &&
+             age.bind.set(o, "30s") && o.prefix_cache_disk_max_age_s == 30 &&
+             age.bind.set(o, "0") && o.prefix_cache_disk_max_age_s == 0,
+         "duration: seconds and s/m/h/d suffixes parse to seconds");
+  const auto bad_age = st::check_value(age, "1w");
+  expect(!age.bind.set(o, "1w") && !age.bind.set(o, "1.5h") && !age.bind.set(o, "-1h") && !age.bind.set(o, "h") &&
+             !age.bind.set(o, "99999999999999999999d") && bad_age && bad_age->message.find("s, m, h or d") != std::string::npos &&
+             !st::check_value(age, "24h") && !st::check_value(age, "0"),
+         "duration: fractions, signs, unknown suffixes and overflow are refused");
   serve::Options a;
   const auto bad = st::apply({{"XEN_SLOTS", "8"}, {"XEN_KV", "bf16"}, {"XEN_PORT", "x"}, {"XEN_UNKNOWN", "1"}}, a);
   expect(a.slots == 8 && a.kv == "bf16" && bad == std::vector<std::string>{"XEN_PORT"}, "apply: values through the bindings, a bad one named");
@@ -289,6 +308,23 @@ void test_refuses_and_warns() {
          "refuses: a weak admin token (5 characters), saying why without repeating the token");
   expect(!finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "admin-token.weak") && !finding(check_on("qwen38", {}), "admin-token.weak"),
          "refuses: quiet for a token the console would take, and for none");
+  // the card list of XEN_CARD / XEN_Q38_CARD must fit the card count: the shape, not the visible devices (the load's cards rule)
+  expect(!finding(check_on("qwen35", {}), "card.shape") && !finding(check_on("qwen35", {{"XEN_CARD", "1"}}), "card.shape") &&
+             !finding(check_on("qwen35", {{"XEN_CARD", "1"}, {"XEN_TP", "1"}}), "card.shape") &&
+             !finding(check_on("qwen35", {{"XEN_CARD", "2,3"}, {"XEN_TP", "2"}}), "card.shape") &&
+             !finding(check_on("qwen35", {{"XEN_CARD", "0"}, {"XEN_TP", "2"}}), "card.shape"),
+         "card.shape: quiet for the empty default, a card at TP1, a starting card or a pair at TP2, and for the old default 0 at TP2");
+  const st::Report too_many_rep = check_on("qwen35", {{"XEN_CARD", "1,2,3"}, {"XEN_TP", "2"}});
+  const st::Finding *too_many = finding(too_many_rep, "card.shape");
+  expect(too_many && too_many->severity == st::Severity::error && too_many->message.find("'1,2,3'") != std::string::npos &&
+             too_many->message.find("TP2 runs on one starting card or the cards '1,2'") != std::string::npos,
+         "card.shape: three cards at TP2 are refused, naming the value and what TP2 takes");
+  expect(finding(check_on("qwen35", {{"XEN_CARD", "1,1"}}), "card.shape") && finding(check_on("qwen35", {{"XEN_CARD", "1,2"}, {"XEN_TP", "1"}}), "card.shape"),
+         "card.shape: a card named twice and a pair at TP1 are refused too");
+  expect(finding(check_on("qwen38", {{"XEN_Q38_CARD", "2,3,4"}, {"XEN_Q38_TP", "2"}}), "q38-card.shape") &&
+             !finding(check_on("qwen38", {{"XEN_Q38_CARD", "2,3"}, {"XEN_Q38_TP", "2"}}), "q38-card.shape") &&
+             !finding(check_on("qwen38", {{"XEN_Q38_CARD", "3"}, {"XEN_Q38_TP", "4"}}), "q38-card.shape"),
+         "q38-card.shape: the qwen38 list follows XEN_Q38_TP, its own card count");
 }
 
 void test_unsupported() {
@@ -327,6 +363,26 @@ void test_unsupported() {
   const st::Report zero = check_on("llama", {{"XEN_SLOTS", "0"}});
   const st::Finding *slots0 = finding_on(zero, "XEN_SLOTS");
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");
+}
+
+// XEN_INDEX_SPLIT: qwen38 on two or four cards; one card and the other archs refuse a value other than the default.
+void test_index_split() {
+  for (const char *cards : {"2", "4"})
+    expect(!finding_on(check_on("qwen38", {{"XEN_INDEX_SPLIT", "blocks"}, {"XEN_Q38_TP", cards}}), "XEN_INDEX_SPLIT"),
+           std::string("qwen38 takes XEN_INDEX_SPLIT blocks on cards: ") + cards);
+  expect(finding_on(check_on("qwen38", {{"XEN_INDEX_SPLIT", "blocks"}, {"XEN_Q38_TP", "1"}}), "XEN_INDEX_SPLIT") &&
+             finding_on(check_on("qwen35", {{"XEN_INDEX_SPLIT", "blocks"}}), "XEN_INDEX_SPLIT"),
+         "XEN_INDEX_SPLIT blocks: refused on one card and by an arch without the index");
+  expect(!finding_on(check_on("qwen38", {}), "XEN_INDEX_SPLIT"), "XEN_INDEX_SPLIT: quiet at the defaults");
+}
+
+// XEN_KV_HOST_GIB: read by qwen38 with the prefix cache on.
+void test_kv_host_gib() {
+  expect(!finding_on(check_on("qwen38", {{"XEN_KV_HOST_GIB", "8"}}), "XEN_KV_HOST_GIB") && !finding_on(check_on("qwen38", {}), "XEN_KV_HOST_GIB"),
+         "qwen38 takes XEN_KV_HOST_GIB, quiet at the default");
+  expect(finding_on(check_on("qwen38", {{"XEN_KV_HOST_GIB", "8"}, {"XEN_PREFIX_CACHE", "0"}}), "XEN_KV_HOST_GIB") &&
+             finding_on(check_on("qwen35", {{"XEN_KV_HOST_GIB", "8"}}), "XEN_KV_HOST_GIB"),
+         "XEN_KV_HOST_GIB: a finding without the prefix cache and on an arch that does not read it");
 }
 
 // XEN_TP_SPLIT: the value's forms (one parser, serve/tp_split.hpp), the default, and who refuses what.
@@ -404,6 +460,24 @@ void test_tp_split() {
   const st::Rule &declared_mlp = xenithium::arch::qwen35::backend_rule(xenithium::arch::qwen35::BackendRule::tp_split);
   expect(declared_mlp.id == "tp-split.uneven-mlp" && declared_mlp.backend_checked && declared_mlp.keys.front() == "XEN_TP_SPLIT",
          "the dense runtime's uneven-split refusal is a declared rule");
+}
+
+void test_created_directory_role() {
+  const st::Setting *s = st::catalog().find("XEN_PREFIX_CACHE_DISK");
+  expect(s && s->path == st::PathRole::created_directory, "created-directory role: the disk cache directory may be absent at startup");
+  const st::Profile p = xenithium::model::arch_settings("qwen38");
+  const std::filesystem::path base = std::filesystem::temp_directory_path() / ("xen-settings-created-" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base, ec);
+  const std::string missing = (base / "nested/cache").string();
+  expect(s && !st::check_setting(*s, missing, p, ""), "created-directory role: a missing nested path is accepted");
+  std::filesystem::create_directories(base, ec);
+  const std::string file = (base / "not-a-dir").string();
+  { std::ofstream f(file); f << "x"; }
+  const auto bad = s ? st::check_setting(*s, file, p, "") : std::nullopt;
+  expect(bad && bad->rule == "model.path" && bad->message == "not a directory", "created-directory role: an existing file is refused");
+  expect(s && !st::check_setting(*s, base.string(), p, ""), "created-directory role: an existing directory is accepted");
+  std::filesystem::remove_all(base, ec);
 }
 
 void test_mtp_expert_set_rule() {
@@ -638,6 +712,28 @@ void test_resolve_layers() {
   expect(!bad.report.ok(), "resolve: a named settings file that is missing is an error");
 }
 
+// A max context left at its default past the model's limit becomes the limit; one a layer set is kept (the rules judge
+// it), as is a default within the limit.
+void test_resolve_context_limit() {
+  const Scratch s;
+  constexpr int64_t kLimit = 32768;
+  const st::ProfileOf limited = [](const std::string &) { return st::Profile{.arch = "speech", .max_context = kLimit}; };
+  const auto resolve = [&](std::vector<std::string> args, const st::ProfileOf &profile_of) {
+    return st::resolve({.root = s.root.string(), .settings_file = (s.root / "server.env").string(), .args = std::move(args), .profile_of = profile_of});
+  };
+  const st::Resolved fit = resolve({}, limited);
+  expect(fit.values.at("XEN_CONTEXT") == std::to_string(kLimit) && fit.options.context == kLimit &&
+             std::ranges::any_of(fit.notes, [](const std::string &n) { return n.find("max context 32768, this model's limit") != std::string::npos; }),
+         "resolve: a default context past the model's limit is the limit, with a note");
+  expect(st::command_line(fit, "x").find(" --context 32768") != std::string::npos, "resolve: the command line carries the fitted context");
+  expect(resolve({"--context", "65536"}, limited).values.at("XEN_CONTEXT") == "65536", "resolve: a context a flag sets is kept past the limit");
+  const st::ProfileOf wide = [](const std::string &) { return st::Profile{.arch = "text", .max_context = 1048576}; };
+  const st::Resolved within = resolve({}, wide);
+  expect(within.values.at("XEN_CONTEXT") == st::catalog().default_of(*st::catalog().find("XEN_CONTEXT")), "resolve: a default within the limit stays");
+  expect(!st::context_for_unset(st::Profile{}) && !st::context_for_unset(wide("")) && st::context_for_unset(limited(""))->context == kLimit,
+         "context_for_unset: the limit only where the default is past it (the server's flags-only start)");
+}
+
 void test_resolve_files() {
   const Scratch s;
   s.write("models/other.env", "XEN_MODEL=/somewhere/else\nXEN_SLOTS=7\n");
@@ -690,7 +786,10 @@ int main() {
   test_needs();
   test_refuses_and_warns();
   test_unsupported();
+  test_index_split();
+  test_kv_host_gib();
   test_tp_split();
+  test_created_directory_role();
   test_mtp_expert_set_rule();
   test_unread_flags();
   test_flag_spelling();
@@ -699,6 +798,7 @@ int main() {
   test_env_reads();
   test_env_file();
   test_resolve_layers();
+  test_resolve_context_limit();
   test_resolve_files();
   std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;

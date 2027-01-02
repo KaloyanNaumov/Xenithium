@@ -15,6 +15,8 @@ constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"6
 constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
 constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
+constexpr std::string_view kPrefixCacheDiskGibWords[] = {"auto"};
+constexpr Choice kKvHostGibChoices[] = {{"0", "off"}, {"8"}, {"16"}, {"32"}};
 constexpr Choice kResumeAlignChoices[] = {{"0", "the prefill chunk"}, {"64"}, {"256"}, {"1024"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
@@ -138,6 +140,62 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (more): + conversations remembered, so fewer prompts are read again from the start (it matters with many agents at once).\n"
          "Takes (more): - host RAM. One snapshot takes roughly 60-160 MiB, depending on the model and its drafter."},
+    {.key = "XEN_PREFIX_CACHE_DISK", .flag = "--prefix-cache-disk", .label = "Prefix cache disk directory", .group = Group::prompt, .kind = Kind::path,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::prefix_cache_disk>(), .value_hint = "DIR",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused, .path = PathRole::created_directory,
+     .brief = "Directory for the prefix cache's second tier on disk (nemochonk, qwen38): checkpoints survive a server restart (the directory is created, private, when missing). Empty = off.\n"
+         "\n"
+         "Gives: a repeated prompt or conversation can resume after a restart without reading its prefix again.\n"
+         "Takes: - disk space, capped by `XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so "
+         "protect it from other users.\n"
+         "Note: one server owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the "
+         "engine is idle and expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, nemochonk writes the end of a finished reply too. "
+         "A prompt with an image or a video is not kept on disk. Checkpoints belong to the model's folder name: empty the directory after "
+         "replacing the files in that folder.",
+     .docs = "Directory for the prefix cache's second tier on disk (nemochonk, qwen38): checkpoints survive a server restart (the directory is created, private, when missing). Empty = off.<br><br>Gives: a "
+        "repeated prompt or conversation can resume after a restart without reading its prefix again.<br>Takes: - disk space, capped by "
+        "`XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so protect it from other users.<br>Note: one server "
+        "owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the engine is idle and "
+        "expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, nemochonk writes the end of a finished reply too. "
+        "A prompt with an image or a video is not kept on disk. Checkpoints belong to the model's folder name: empty the directory after "
+        "replacing the files in that folder."},
+    {.key = "XEN_PREFIX_CACHE_DISK_GIB", .flag = "--prefix-cache-disk-gib", .label = "Prefix cache disk size", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .words = kPrefixCacheDiskGibWords}, .bind = bind_auto<&serve::Options::prefix_cache_disk_gib, -1>(), .unit = "GiB", .value_hint = "auto|F",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,
+     .brief = "Disk space cap for the prefix cache's disk tier. A conversation whose checkpoint is larger than the cap is not kept, and the server's log says so.\n"
+         "\n"
+         "`auto`  8 GiB, or one checkpoint of the longest prompt the context allows when that is larger (at 1M tokens about 15 GiB on qwen38, 23 on nemochonk)\n"
+         "`0`  no disk tier even when a directory is set\n"
+         "\n"
+         "Gives (more): + checkpoints kept across restarts.\n"
+         "Takes (more): - disk space. When full, least recently used checkpoints are removed first, after the new one is written: the "
+         "directory needs room for one checkpoint over the cap."},
+    {.key = "XEN_PREFIX_CACHE_DISK_MAX_AGE", .flag = "--prefix-cache-disk-max-age", .label = "Prefix cache disk max age", .group = Group::prompt,
+     .kind = Kind::duration, .bounds = {.lo = 0}, .bind = bind_duration<&serve::Options::prefix_cache_disk_max_age_s>(), .unit = "seconds", .value_hint = "S",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,
+     .brief = "Remove disk checkpoints that have not been stored or restored for this long. `0` keeps them until the size cap needs the space.\n"
+         "\n"
+         "A whole number is seconds; suffixes `s`, `m`, `h` and `d` are accepted (`24h` = `86400`). Checkpoints in RAM do not expire, "
+         "and a RAM hit does not refresh the disk checkpoint.\n"
+         "\n"
+         "Gives (lower): + disk space returned after unused conversations.\n"
+         "Takes (lower): - a conversation can have to read its prefix again after a long pause."},
+    {.key = "XEN_KV_HOST_GIB", .flag = "--kv-host-gib", .label = "Conversations in host memory", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvHostGibChoices}, .bind = bind<&serve::Options::kv_host_gib>(), .unit = "GiB", .value_hint = "F",
+     .needs = {Capability::arch_listed}, .moves_memory = true,
+     .brief = "qwen38: host RAM for conversations the KV pool has no room for. Without it the least recently used finished one is dropped and its "
+         "next turn reads the whole prompt again, and a running request that must give its room up reads its prompt and its reply so far again; "
+         "with it the conversation waits in host RAM and is copied back.\n"
+         "\n"
+         "`0`  off: conversations are dropped\n"
+         "\n"
+         "Gives (more): + time to first token of a conversation that returns after others filled the pool. + running requests that outgrow the pool "
+         "go on where they stopped.\n"
+         "Takes (more): - host RAM, pinned at start and cut to what the experts and the prefix cache leave. - a short pause of the running "
+         "replies while a conversation is copied out or back.\n"
+         "Output: identical.\n"
+         "Needs: the prefix cache (XEN_PREFIX_CACHE 1), with snapshots for as many conversations (XEN_PREFIX_CACHE_GIB) and a slot for each "
+         "(XEN_SLOTS)."},
     {.key = "XEN_PREFIX_MARK_MIN", .flag = "--prefix-mark-min", .label = "Prefix cache mark from", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefixMarkMinChoices}, .bind = bind<&serve::Options::prefix_mark_min>(), .unit = "tokens", .value_hint = "N",
      .brief = "Chat prompts at least this long are split where the reply starts, so the next turn can resume exactly there.\n"

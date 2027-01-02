@@ -31,11 +31,33 @@ flag() { local i v=""; for ((i = 1; i + 1 < ${#cmd[@]}; i++)); do [[ ${cmd[i]} =
 port=$(flag --port) tp=$(flag --tp) card=$(flag --card)
 stub=0
 for w in "${cmd[@]}"; do [[ $w == --stub ]] && stub=1; done
-# a running server holds both cards, unless both it and this one are TP1 on different cards (one model per card)
+# The card numbers a setup takes: XEN_CARD's specced list, or TP consecutive cards from one starting card
+# (unset spec: the block from 0, the first cards). card_set TP SPEC prints the numbers space-separated.
+card_set() {
+  local tp=$1 spec=${2:-0} i out=""
+  [[ $tp =~ ^[0-9]+$ && $tp -ge 1 ]] || tp=2
+  [[ $spec == *,* ]] && { echo "${spec//,/ }"; return; }
+  [[ $spec =~ ^[0-9]+$ ]] || spec=0
+  for ((i = 0; i < tp; i++)); do out+="${out:+ }$((spec + i))"; done
+  echo "$out"
+}
+arg_flag() { local prev= w v=; for w in $1; do [[ $prev == "$2" ]] && v=$w; prev=$w; done; printf '%s' "$v"; }
+# a running server holds its cards: the start goes through only when the two setups share no card (one model per card).
+# A server whose command line names no --tp (started through a settings file) has cards this script cannot know: it is
+# taken to hold all of them, as the old both-cards rule did.
+this_set=$(card_set "${tp:-2}" "$card")
 while read -r pid args; do
   [[ -z "$pid" ]] && continue
-  if [[ "$tp" == 1 && " $args " == *" --tp 1 "* && " $args " != *" --card $card "* ]]; then continue; fi
-  echo "start-server: a xenithium-server is already running (pid $pid)$([[ "$tp" == 1 ]] && echo " on card $card or both cards")" >&2
+  other_tp=$(arg_flag "$args" --tp)
+  if [[ -z "$other_tp" ]]; then
+    echo "start-server: a xenithium-server is already running (pid $pid), its cards are not on the command line (a settings-file start); stop it first" >&2
+    exit 1
+  fi
+  other_set=$(card_set "$other_tp" "$(arg_flag "$args" --card)")
+  overlap=""
+  for c in $this_set; do [[ " $other_set " == *" $c "* ]] && overlap="$overlap $c"; done
+  [[ -z "$overlap" ]] && continue
+  echo "start-server: a xenithium-server is already running (pid $pid, cards$other_set); it shares cards$overlap with this setup" >&2
   exit 1
 done < <(pgrep -a -x xenithium-serve || true)
 source scripts/containers.sh

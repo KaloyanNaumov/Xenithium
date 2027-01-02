@@ -44,6 +44,7 @@
 #include "xenithium/server/lane_workers.hpp"
 #include "xenithium/server/local_caller.hpp"
 #include "xenithium/server/messages.hpp"
+#include "xenithium/server/otel.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/request_timings.hpp"
@@ -58,6 +59,7 @@
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/random_hex.hpp"
 #include "xenithium/util/sha256.hpp"
+#include "xenithium/util/wav.hpp"
 
 namespace xenithium::server {
 
@@ -564,6 +566,7 @@ bool read_trace(const Value& r, bool& trace, ApiError& err) {
 
 struct Server::Impl final : core::EventSink {
   struct Gen;
+  struct SpeechJob;
   struct EventsClient;
   struct Prepared;
   using clock = std::chrono::steady_clock;
@@ -587,6 +590,7 @@ struct Server::Impl final : core::EventSink {
     bool preparing = false;  // a request is on a prepare thread: input waits, the Conn outlives a close
     Prepared* prep = nullptr;  // that request's job while preparing (it outlives the Conn's close: prepared())
     Gen* gen = nullptr;  // the request this connection is waiting on
+    SpeechJob* speech = nullptr;  // or the utterance it is waiting on (POST /v1/audio/speech)
     EventsClient* events = nullptr;  // the connection carries an events stream (GET /xenithium/v1/events) until it closes
     Peer peer;
     std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
@@ -686,9 +690,27 @@ struct Server::Impl final : core::EventSink {
     std::string client;
     std::chrono::steady_clock::time_point t_submit{};
     int64_t context_limit_tokens = 0;
+    // For the request's span, set only with --otlp-traces-endpoint: its traceparent when it sent a valid one, and the
+    // sampling it ran with.
+    std::optional<otel::TraceContext> trace_parent;
+    double temperature = 0, top_p = 0;
+    int64_t max_tokens = 0;
     bool trace = false;
     // The last time a chunk went to the client (a stream's head, a delta): a long silence gets an SSE comment.
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
+  };
+
+  // One utterance (POST /v1/audio/speech): its engine request, whose frames go to the speech hook, and the samples
+  // the hook gives back. wav holds them until the last run (the file's sizes come first); pcm sends each run as an
+  // HTTP chunk.
+  struct SpeechJob {
+    uint64_t engine_id = 0;
+    Conn* conn = nullptr;
+    AudioFormat format = AudioFormat::wav;
+    bool keep_alive = true;
+    bool head_sent = false;     // pcm: the chunked head is out, so a failure can only close the connection
+    bool engine_done = false;   // the engine ended the request; the hook was told to finish
+    std::vector<float> samples;  // wav: every run so far
   };
 
   // A generation request between the loop and a prepare thread: the body in,
@@ -719,6 +741,7 @@ struct Server::Impl final : core::EventSink {
     bool anthropic = false;   // POST /v1/messages (or /v1/messages/count_tokens)
     bool count_only = false;  // /v1/messages/count_tokens: the prompt's token count, no generation
     std::string client;  // who sent it (Impl::client_of)
+    std::optional<otel::TraceContext> trace_parent;  // its traceparent, read only with --otlp-traces-endpoint
     bool trace = false;  // "xenithium": {"trace": true}
     // The body names an image or video part (mentions_media): the job takes a media lane (prepare_loop).
     bool media_lane = false;
@@ -727,6 +750,9 @@ struct Server::Impl final : core::EventSink {
     std::atomic<bool> abandoned{false};
     std::chrono::steady_clock::time_point prep_started{};  // prep_s counts from here, a grammar lane's wait included
     std::optional<ConstraintRequest> constraint_request;   // the structured output asked for (attach_constraint)
+    // POST /v1/audio/speech: prepare_speech() fills `prompt`, `sp` and the response's format instead.
+    bool speech = false;
+    AudioFormat audio_format = AudioFormat::wav;
     std::optional<SpecCache::Lane> grammar_lane;           // PrepareStep::deferred: the lane whose worker finishes it
 
     // `e` is the answer instead of a generation.
@@ -773,8 +799,14 @@ struct Server::Impl final : core::EventSink {
   std::vector<Conn*> graveyard;
   std::unordered_map<uint64_t, std::unique_ptr<Gen>> gens;  // by group id
   std::unordered_map<uint64_t, std::pair<Gen*, size_t>> slots;  // engine id -> group, choice
+  std::unordered_map<uint64_t, std::unique_ptr<SpeechJob>> speech_jobs;  // by engine id
+  std::vector<SpeechHook::Audio> audio_pending;  // the speech hook's runs, under ev_mu like the engine's events
   uint64_t next_id = 0;
   std::atomic<uint64_t> rejected{0};  // 429s: the queue was full
+
+  // Request spans (Config::otlp_traces_endpoint; null = off): the exporter owns a thread and a bounded queue.
+  std::unique_ptr<otel::Exporter> exporter;
+  uint64_t otel_unsampled = 0;  // requests whose traceparent said "not sampled" (loop thread only)
 
   std::string fingerprint;
 
@@ -832,6 +864,31 @@ struct Server::Impl final : core::EventSink {
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
     if (im_start < 0) im_start = tok.token_id("<|start|>");      // Muse's native message header (the generation prompt starts one)
+    if (cfg.speech) cfg.speech->set_deliver([this](SpeechHook::Audio a) { on_audio(std::move(a)); });
+    if (!cfg.otlp_traces_endpoint.empty()) start_tracing();
+  }
+
+  void start_tracing() {
+    otel::ExporterOptions eo;
+    eo.url = cfg.otlp_traces_endpoint;
+    eo.protocol = cfg.otlp_protocol;
+    eo.resource.service_name = cfg.otel_service_name;
+    eo.resource.service_version = cfg.build;
+    eo.resource.pid = static_cast<int64_t>(::getpid());
+    eo.delay = std::chrono::milliseconds(std::max(1, cfg.otel_flush_ms));
+    if (cfg.otel_sender) eo.sender = cfg.otel_sender;
+    exporter = std::make_unique<otel::Exporter>(std::move(eo));
+  }
+
+  // The speech hook's thread: a run of samples joins the engine's events and wakes the loop.
+  void on_audio(SpeechHook::Audio a) {
+    bool signal = false;
+    {
+      std::lock_guard<std::mutex> lk(ev_mu);
+      audio_pending.push_back(std::move(a));
+      if (!ev_signaled) signal = ev_signaled = true;
+    }
+    if (signal) wake();
   }
 
   // The chat format's message headers as tokens. Only when its end and answer markers are special tokens of this
@@ -927,7 +984,9 @@ struct Server::Impl final : core::EventSink {
   }
 
   ~Impl() override {
+    if (cfg.speech) cfg.speech->set_deliver({});  // no run reaches this server once it returns
     stop_prepare();
+    if (exporter) exporter->stop();  // sends what is queued (one pass), then the thread ends
     for (Conn* c : conns) {
       if (c->fd >= 0) ::close(c->fd);
       delete c;
@@ -1040,14 +1099,17 @@ struct Server::Impl final : core::EventSink {
           uint64_t v;
           [[maybe_unused]] ssize_t r = ::read(wake_fd, &v, sizeof(v));  // clear before taking the batch
           std::vector<std::unique_ptr<Prepared>> ready;
+          std::vector<SpeechHook::Audio> audio;
           {
             std::lock_guard<std::mutex> lk(ev_mu);
             batch.swap(ev_pending);
             ready.swap(prep_done);
+            audio.swap(audio_pending);
             ev_signaled = false;
           }
           for (const core::Event& ev : batch) on_engine_event(ev);
           batch.clear();
+          for (SpeechHook::Audio& a : audio) on_speech_audio(a);
           for (auto& p : ready) prepared(*p);
         } else {
           Conn* c = static_cast<Conn*>(tag);
@@ -1071,7 +1133,7 @@ struct Server::Impl final : core::EventSink {
       resume_accepting(clock::now());
       for (Conn* c : graveyard) delete c;
       graveyard.clear();
-      live.store(gens.size(), std::memory_order_relaxed);
+      live.store(gens.size() + speech_jobs.size(), std::memory_order_relaxed);
     }
     for (Conn* c : std::vector<Conn*>(conns.begin(), conns.end())) close_conn(c);
     stop_prepare();
@@ -1174,9 +1236,29 @@ struct Server::Impl final : core::EventSink {
     p->count_only = count_only;
     p->ka = req.keep_alive;
     p->client = client_of(*c, req);
+    if (exporter) {  // a valid traceparent parents the span; an absent or malformed one starts a trace of its own
+      otel::TraceContext tc;
+      if (otel::trace_context_of(req.header("traceparent"), req.header("tracestate"), tc) == otel::ParentKind::parent) p->trace_parent = std::move(tc);
+    }
     // Anthropic image blocks carry no image_url key: the block's own "image" type names them
     p->media_lane = mentions_media(req.body) || (anthropic && req.body.find("\"image\"") != std::string::npos);
     p->body = std::move(req.body);
+    enqueue_prepare(c, std::move(p));
+  }
+
+  // POST /v1/audio/speech: prepared like a generation (prepare_speech on a prepare thread), committed by commit_speech.
+  void start_speech(Conn* c, http::Request& req) {
+    auto p = std::make_unique<Prepared>();
+    p->conn = c;
+    p->speech = true;
+    p->ka = req.keep_alive;
+    p->client = client_of(*c, req);
+    p->body = std::move(req.body);
+    enqueue_prepare(c, std::move(p));
+  }
+
+  // A request's preparation: on a prepare thread, or inline on the loop thread when there are none.
+  void enqueue_prepare(Conn* c, std::unique_ptr<Prepared> p) {
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread, but for a grammar it defers
       if (const PrepareStep step = prepare(*p); step != PrepareStep::deferred) {
         p->ok = step == PrepareStep::ready;
@@ -1209,7 +1291,7 @@ struct Server::Impl final : core::EventSink {
     }
     if (p.ok) commit(c, p);
     else send_error(c, p.err, p.ka);
-    if (!p.ka && !c->gen) c->close_after_flush = true;
+    if (!p.ka && !responding(c)) c->close_after_flush = true;
     restart_request_clock(c);
     mark_dirty(c);
     process_input(c);  // a pipelined request may be waiting
@@ -1302,7 +1384,7 @@ struct Server::Impl final : core::EventSink {
     const auto now = std::chrono::steady_clock::now();
     std::vector<Conn*> dead;
     for (Conn* c : conns) {
-      if (c->gen || c->preparing || c->events || !c->out.empty()) continue;  // a running, preparing, streaming or unflushed response keeps it
+      if (responding(c) || c->preparing || c->events || !c->out.empty()) continue;  // a running, preparing, streaming or unflushed response keeps it
       const auto idle = std::chrono::duration_cast<std::chrono::seconds>(now - c->last_activity).count();
       if (idle >= cfg.idle_timeout_s) dead.push_back(c);
     }
@@ -1320,7 +1402,7 @@ struct Server::Impl final : core::EventSink {
     const auto now = clock::now();
     std::vector<Conn*> slow;
     for (Conn* c : conns) {
-      if (!c->request_since || c->gen || c->preparing || c->events || c->close_after_flush) continue;
+      if (!c->request_since || responding(c) || c->preparing || c->events || c->close_after_flush) continue;
       const double per_byte_s = cfg.min_receive_bytes_per_s ? 1.0 / static_cast<double>(cfg.min_receive_bytes_per_s) : 0.0;
       const double allowed_s = cfg.request_receive_s + static_cast<double>(c->in.size()) * per_byte_s;
       if (std::chrono::duration<double>(now - *c->request_since).count() > allowed_s) slow.push_back(c);
@@ -1389,7 +1471,7 @@ struct Server::Impl final : core::EventSink {
   }
 
   void process_input(Conn* c) {
-    while (!c->closed && !c->gen && !c->preparing && !c->events && !c->close_after_flush && !c->in.empty()) {
+    while (!c->closed && !responding(c) && !c->preparing && !c->events && !c->close_after_flush && !c->in.empty()) {
       const auto st = c->parser.feed(c->in);
       if (st == http::RequestParser::Status::need_more) {
         if (c->parser.head_done() && !c->head_checked) {
@@ -1426,7 +1508,7 @@ struct Server::Impl final : core::EventSink {
       restart_request_clock(c);
       // an answer written right away (no generation running) to a Connection: close request
       // closes once it is flushed; a generation closes in response_done, an events stream when its client leaves
-      if (!ka && !c->gen && !c->preparing && !c->events) c->close_after_flush = true;
+      if (!ka && !responding(c) && !c->preparing && !c->events) c->close_after_flush = true;
     }
   }
 
@@ -1468,7 +1550,7 @@ struct Server::Impl final : core::EventSink {
     c->out.clear();
     c->out_off = 0;
     set_epollout(c, false);
-    if (c->close_after_flush && !c->gen && !c->preparing && !c->linger_until) linger_close(c);
+    if (c->close_after_flush && !responding(c) && !c->preparing && !c->linger_until) linger_close(c);
   }
 
   // After a closing answer is flushed: ends the write side (the client reads the answer, then end of stream) and drops
@@ -1499,6 +1581,7 @@ struct Server::Impl final : core::EventSink {
         if (!ch->done) engine.cancel(ch->engine_id);
       c->gen = nullptr;
     }
+    if (c->speech) drop_speech(*c->speech);
     if (c->events) {
       std::erase_if(events_clients, [c](const std::unique_ptr<EventsClient>& e) { return e->conn == c; });
       c->events = nullptr;
@@ -1515,9 +1598,13 @@ struct Server::Impl final : core::EventSink {
     if (!c->preparing) graveyard.push_back(c);  // else deleted when its prepare thread is done
   }
 
+  // A response is being produced for the connection: a generation or an utterance (its next request waits).
+  [[nodiscard]] static bool responding(const Conn* c) { return c->gen || c->speech; }
+
   // Called when the connection's current response is complete.
   void response_done(Conn* c, bool keep_alive) {
     c->gen = nullptr;
+    c->speech = nullptr;
     c->last_activity = std::chrono::steady_clock::now();
     if (!keep_alive) c->close_after_flush = true;
     restart_request_clock(c);
@@ -1577,6 +1664,17 @@ struct Server::Impl final : core::EventSink {
       return send_error(c, e, ka);
     }
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
+    if (p == "/v1/audio/speech") {
+      if (!cfg.speech) return send_error(c, {404, "Model `" + engine.model().name + "` does not speak: POST /v1/audio/speech is served for a speech model", "NotFoundError"}, ka);
+      if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
+      if (refused_while_draining(c, ka)) return;
+      return start_speech(c, req);
+    }
+    if (cfg.speech && (p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/responses" || anthropic)) {
+      ApiError e{400, "Model `" + engine.model().name + "` speaks and does not write text: POST /v1/audio/speech"};
+      e.anthropic = anthropic;
+      return send_error(c, e, ka);
+    }
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
       if (refused_while_draining(c, ka)) return;
@@ -1822,7 +1920,7 @@ struct Server::Impl final : core::EventSink {
 
   // A draining server is idle once no request is left anywhere: none preparing, none in the server, none in the engine.
   void note_drain_idle() {
-    if (!gens.empty() || std::any_of(conns.begin(), conns.end(), [](const Conn* c) { return c->preparing; })) return;
+    if (!gens.empty() || !speech_jobs.empty() || std::any_of(conns.begin(), conns.end(), [](const Conn* c) { return c->preparing; })) return;
     const core::Stats st = engine.stats();
     if (st.running + st.waiting > 0) return;
     drain_idle = true;
@@ -1989,7 +2087,30 @@ struct Server::Impl final : core::EventSink {
     r.finish = f == "length" || f == "abort" || f == "error" ? std::string(f) : std::string("stop");
     if (g.expired) r.finish = "error";
     if (!events_clients.empty()) broadcast("request", to_json(r), true);
+    if (exporter) export_span(g, rc, r.finish);
     request_log.add(std::move(r));
+  }
+
+  // The request's span onto the exporter's queue (loop thread; it never waits: a full queue drops the span and counts it).
+  // A parent that says "not sampled" is honoured, as OpenTelemetry's default parent-based sampler does.
+  void export_span(const Gen& g, const RequestClock& rc, const std::string& finish) {
+    if (g.trace_parent && !g.trace_parent->sampled()) {
+      ++otel_unsampled;
+      return;
+    }
+    otel::RequestTrace t;
+    t.request_id = g.rid;
+    t.model = engine.model().name;
+    t.clock = rc;
+    t.finished = clock::now();
+    t.end_unix_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    t.temperature = g.temperature;
+    t.top_p = g.top_p;
+    t.max_tokens = g.max_tokens;
+    t.n = static_cast<int>(g.choices.size());
+    t.finish = finish;
+    t.parent = g.trace_parent;
+    exporter->submit(otel::build_span(t));
   }
 
   // GET /version: the build's `git describe` (a release build: its tag, "v0.2.0"; between releases
@@ -2153,6 +2274,15 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
     }
+    if (st.kv_host_tokens > 0) {  // conversations in host memory
+      metric("xenithium:kv_host_tokens", "gauge", "Tokens of KV the host memory for conversations holds.", static_cast<double>(st.kv_host_tokens));
+      metric("xenithium:kv_host_used_tokens", "gauge", "Tokens of conversations in host memory.", static_cast<double>(st.kv_host_used_tokens));
+      metric("xenithium:kv_host_moves_out_total", "counter", "Conversations moved to host memory.", static_cast<double>(st.kv_host_moves_out));
+      metric("xenithium:kv_host_moves_in_total", "counter", "Requests continued from a conversation in host memory.", static_cast<double>(st.kv_host_moves_in));
+      metric("xenithium:kv_host_drops_total", "counter", "Conversations dropped from host memory for newer ones.", static_cast<double>(st.kv_host_drops));
+      metric("xenithium:preemptions_paused_total", "counter", "Preempted requests whose KV waited in host memory instead of being recomputed.",
+             static_cast<double>(st.preemptions_paused));
+    }
     // the prefix cache (tokens: the prompts looked up, the prompt tokens continued from cached states)
     metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens of the requests looked up in the prefix cache.", static_cast<double>(st.prefix_queries));
     metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens continued from the prefix cache instead of prefilled.", static_cast<double>(st.prefix_hits));
@@ -2160,11 +2290,20 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:prefix_cache_live_total", "counter", "Requests continued from a parked slot's live state.", static_cast<double>(st.prefix_live));
     metric("xenithium:prefix_cache_restores_total", "counter", "Requests continued from a snapshot on its own slot.", static_cast<double>(st.prefix_restores));
     metric("xenithium:prefix_cache_forks_total", "counter", "Requests continued from a snapshot with the KV copied to another slot.", static_cast<double>(st.prefix_forks));
+    metric("xenithium:prefix_cache_disk_restores_total", "counter", "Requests continued from a disk checkpoint.", static_cast<double>(st.prefix_disk_restores));
     metric("xenithium:prefix_cache_holds_total", "counter", "Requests that waited for a running request to prefill their common prefix.", static_cast<double>(st.prefix_holds));
     metric("xenithium:kv_lend_park_drops_total", "counter", "Parked sequences dropped by the KV-lending park timeout (their pages lent to experts again).",
            static_cast<double>(st.lend_park_drops));
     metric("xenithium:kv_lend_pressure_drops_total", "counter", "Parked sequences dropped so a reservation keeps the lent experts.",
            static_cast<double>(st.lend_pressure_drops));
+    if (exporter) {  // --otlp-traces-endpoint: the span exporter's counters
+      const otel::ExporterStats os = exporter->stats();
+      metric("xenithium:otel_spans_exported_total", "counter", "Request spans a collector accepted.", static_cast<double>(os.exported));
+      metric("xenithium:otel_spans_dropped_total", "counter", "Request spans dropped because the exporter's queue was full.", static_cast<double>(os.dropped));
+      metric("xenithium:otel_spans_failed_total", "counter", "Request spans lost with an export the collector refused or never answered.", static_cast<double>(os.failed));
+      metric("xenithium:otel_spans_unsampled_total", "counter", "Request spans not exported because the request's traceparent said not sampled.",
+             static_cast<double>(otel_unsampled));
+    }
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));
     metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.",
@@ -2534,6 +2673,7 @@ struct Server::Impl final : core::EventSink {
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
   // inline with prepare_threads 0. A client grammar not compiled yet is deferred to its lane's worker.
   PrepareStep prepare(Prepared& p) {
+    if (p.speech) return prepare_speech(p);
     p.prep_started = std::chrono::steady_clock::now();
     const bool chat = p.chat;
     auto send_error = [&p](const ApiError& e) { return p.refuse(e); };
@@ -2626,9 +2766,16 @@ struct Server::Impl final : core::EventSink {
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
       // A Jinja chat template (Muse runs with XEN_CHAT_TEMPLATE=jinja) may reject the client's
-      // reasoning_effort="none" even though thinking is off. With thinking disabled the effort is
-      // irrelevant, so drop it before rendering instead of failing the request.
-      if (et && et->type == json::Type::boolean && !et->b) opt.reasoning_effort = nullptr;
+      // reasoning_effort="none" even though thinking is off, so the request's effort is dropped before rendering
+      // instead of failing the request. Muse's template states an effort in every prompt and takes a missing one as
+      // xhigh, the most reasoning, which without a reasoning message makes answers long and repetitive: a request without
+      // tools gets its lowest. With tools the default stays: at the lowest the model calls tools that nothing asks for.
+      static const Value kLowEffort = Value::string("low");
+      if (et && et->type == json::Type::boolean && !et->b) {
+        const Value* given = r.get("tools");  // (an empty list was refused above)
+        const bool has_tools = given && !given->is_null();
+        opt.reasoning_effort = cfg.arch == "muse_glimmer" && !has_tools ? &kLowEffort : nullptr;
+      }
       // A Messages effort sets the level of a format that has levels, only where thinking stays on: Claude Code sends one
       // with every request, and it must not turn on thinking that the request or the server left off.
       static const Value kLevels[] = {Value::string("low"), Value::string("high"), Value::string("xhigh")};
@@ -3109,8 +3256,26 @@ struct Server::Impl final : core::EventSink {
     return PrepareStep::ready;
   }
 
+  // 429 with Retry-After when `n` more engine requests would queue behind more than Config::max_queue.
+  bool refuse_if_queue_full(Conn* c, int n, const Prepared& p) {
+    if (cfg.max_queue <= 0) return false;
+    const core::Stats st = engine.stats();
+    const long wait_after = static_cast<long>(st.waiting) + st.running + n - st.slots;
+    if (st.slots <= 0 || wait_after <= cfg.max_queue) return false;
+    rejected.fetch_add(1, std::memory_order_relaxed);
+    ApiError full{429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " + std::to_string(cfg.max_queue) + "); retry later.",
+                  "TooManyRequestsError"};
+    full.anthropic = p.anthropic;
+    const std::string body = error_body(full);
+    http::write_head(c->out, 429, "application/json", body.size(), p.ka, cors() + "Retry-After: 1\r\n");
+    c->out += body;
+    mark_dirty(c);
+    return true;
+  }
+
   // The loop thread's part: the queue cap, the Gen, the stream head, submit.
   void commit(Conn* c, Prepared& p) {
+    if (p.speech) return commit_speech(c, p);
     const bool ka = p.ka, chat = p.chat;
     prepare_hist.observe(p.prep_s);
     const int n = p.n;
@@ -3124,22 +3289,7 @@ struct Server::Impl final : core::EventSink {
       send_json(c, 200, "{\"input_tokens\":" + std::to_string(prompt.size()) + "}", ka);
       return;
     }
-    if (cfg.max_queue > 0) {  // the request would have to queue behind more than the cap
-      const core::Stats st = engine.stats();
-      const long wait_after = static_cast<long>(st.waiting) + st.running + n - st.slots;
-      if (st.slots > 0 && wait_after > cfg.max_queue) {
-        rejected.fetch_add(1, std::memory_order_relaxed);
-        ApiError full{429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " + std::to_string(cfg.max_queue) +
-                               "); retry later.",
-                      "TooManyRequestsError"};
-        full.anthropic = p.anthropic;
-        const std::string body = error_body(full);
-        http::write_head(c->out, 429, "application/json", body.size(), ka, cors() + "Retry-After: 1\r\n");
-        c->out += body;
-        mark_dirty(c);
-        return;
-      }
-    }
+    if (refuse_if_queue_full(c, n, p)) return;
 
     auto g = std::make_unique<Gen>();
     g->id = ++next_id;
@@ -3168,6 +3318,12 @@ struct Server::Impl final : core::EventSink {
     g->client = std::move(p.client);
     g->t_submit = clock::now();
     g->context_limit_tokens = std::min<int64_t>(model.max_model_len, static_cast<int64_t>(prompt.size()) + sp.max_tokens);
+    if (exporter) {
+      g->trace_parent = std::move(p.trace_parent);
+      g->temperature = sp.temperature;
+      g->top_p = sp.top_p;
+      g->max_tokens = sp.max_tokens;
+    }
     g->trace = p.trace && chat && stream && !p.responses && !p.anthropic;  // the trace rides on chat chunks
     if (p.anthropic) {
       g->anthropic = true;
@@ -3739,6 +3895,7 @@ struct Server::Impl final : core::EventSink {
   // The engine's event for one choice: the progress the console's views read, then its chunks / text. A traced chat
   // stream writes the step's accepted drafts and the model's own tokens as chunks of their own.
   void on_engine_event(const core::Event& ev) {
+    if (const auto speech = speech_jobs.find(ev.id); speech != speech_jobs.end()) return on_speech_event(*speech->second, ev);
     const auto sit = slots.find(ev.id);
     if (sit == slots.end()) return;
     Gen& g = *sit->second.first;
@@ -4130,8 +4287,139 @@ struct Server::Impl final : core::EventSink {
     const bool ka = g.keep_alive;
     const uint64_t gid = g.id;
     gens.erase(gid);  // frees `g`
-    live.store(gens.size(), std::memory_order_relaxed);
+    live.store(gens.size() + speech_jobs.size(), std::memory_order_relaxed);
     if (c) response_done(c, ka);
+  }
+
+  // ---- POST /v1/audio/speech: an utterance's frames to the speech hook, its samples to the client
+
+  // Prepare thread: the request checked, the hook's prompt, the sampling (the model's defaults, the request's fields
+  // over them) and a token budget of the hook's frames, under the context.
+  PrepareStep prepare_speech(Prepared& p) {
+    p.prep_started = std::chrono::steady_clock::now();
+    Value r;
+    std::string perr;
+    if (!json::parse(p.body, r, &perr) || !r.is_object()) return p.refuse({400, perr.empty() ? "request body must be a JSON object" : "Invalid JSON: " + perr});
+    p.body.clear();
+    p.body.shrink_to_fit();
+    const core::ModelInfo& model = engine.model();
+    if (const std::string* m = r.get_string("model"); m && !m->empty() && *m != model.name)
+      return p.refuse({404, "The model `" + *m + "` does not exist.", "NotFoundError", "model"});
+    const auto parsed = parse_speech_request(r);
+    if (const auto* no = std::get_if<SpeechRefusal>(&parsed)) return p.refuse({400, no->message, "BadRequestError", no->param});
+    const SpeechRequest& sr = std::get<SpeechRequest>(parsed);
+    auto prompt = cfg.speech->prompt(sr);
+    if (const auto* no = std::get_if<SpeechRefusal>(&prompt)) return p.refuse({400, no->message, "BadRequestError", no->param});
+    p.prompt = std::move(std::get<std::vector<int32_t>>(prompt));
+    const int64_t room = static_cast<int64_t>(model.max_model_len) - static_cast<int64_t>(p.prompt.size());
+    if (room < 1)
+      return p.refuse({400, "The input makes a prompt of " + std::to_string(p.prompt.size()) + " tokens, which leaves no room for speech in the " +
+                                std::to_string(model.max_model_len) + "-token context; shorten it",
+                       "BadRequestError", "input"});
+    p.sp = model.default_sampling;
+    if (sr.temperature) p.sp.temperature = *sr.temperature;
+    if (sr.top_p) p.sp.top_p = *sr.top_p;
+    if (sr.top_k) p.sp.top_k = *sr.top_k;
+    if (sr.seed) {
+      p.sp.has_seed = true;
+      p.sp.seed = *sr.seed;
+    }
+    // The frames the utterance may have, then its tokens: an event carries the frame its fed token completed, so a
+    // request stopped at its budget ends on a token that completes none and needs one token past its frames.
+    int64_t frames = cfg.speech->max_frames();
+    if (sr.max_duration_s)
+      frames = std::min(frames, frames_for_duration(*sr.max_duration_s, cfg.speech->sample_rate(), cfg.speech->samples_per_frame()));
+    p.sp.max_tokens = static_cast<int32_t>(std::min(room, frames + 1));
+    p.audio_format = sr.format;
+    p.prep_s = p.seconds_preparing();
+    return PrepareStep::ready;
+  }
+
+  // Loop thread: the utterance's decoder opened, its engine request submitted.
+  void commit_speech(Conn* c, Prepared& p) {
+    prepare_hist.observe(p.prep_s);
+    if (refuse_if_queue_full(c, 1, p)) return;
+    auto job = std::make_unique<SpeechJob>();
+    job->engine_id = ++next_id;
+    job->conn = c;
+    job->format = p.audio_format;
+    job->keep_alive = p.ka;
+    c->speech = job.get();
+    const uint64_t id = job->engine_id;
+    speech_jobs.emplace(id, std::move(job));
+    cfg.speech->open(id);
+    engine.submit(id, std::move(p.prompt), p.sp);
+  }
+
+  // An engine event of an utterance: its frame goes to the decoder; the request's end finishes the decode (its last
+  // samples follow) or, ended by an error, fails the utterance.
+  void on_speech_event(SpeechJob& job, const core::Event& ev) {
+    if (!ev.frame.empty()) cfg.speech->push(job.engine_id, ev.frame);
+    if (ev.finish == core::Finish::none) return;
+    if (ev.finish == core::Finish::stop || ev.finish == core::Finish::length) {
+      job.engine_done = true;
+      cfg.speech->finish(job.engine_id);
+      return;
+    }
+    job.engine_done = true;  // the engine ended it: nothing to cancel
+    const bool busy = ev.finish == core::Finish::expired;
+    fail_speech(job, busy ? 503 : 500,
+                busy ? "The request waited too long for a slot; retry later." : "The utterance failed: " + (ev.error.empty() ? std::string(core::finish_name(ev.finish)) : ev.error));
+  }
+
+  // A run of samples from the decoder: pcm sends it as a chunk, wav keeps it; the last run ends the response.
+  void on_speech_audio(SpeechHook::Audio& a) {
+    const auto it = speech_jobs.find(a.id);
+    if (it == speech_jobs.end()) return;  // dropped (the client left): a run already queued is discarded
+    SpeechJob& job = *it->second;
+    if (!a.error.empty()) return fail_speech(job, 500, "The utterance's decode failed: " + a.error);
+    Conn* c = job.conn;
+    if (job.format == AudioFormat::pcm) {
+      if (!job.head_sent) {
+        http::write_chunked_head(c->out, 200, "audio/pcm", job.keep_alive, cors());
+        job.head_sent = true;
+      }
+      if (!a.samples.empty()) http::write_chunk(c->out, util::pcm16(a.samples));
+      if (a.last) http::write_last_chunk(c->out);
+    } else {
+      job.samples.insert(job.samples.end(), a.samples.begin(), a.samples.end());
+      if (a.last) {
+        const std::string wav = util::wav_pcm16(job.samples, cfg.speech->sample_rate());
+        http::write_head(c->out, 200, "audio/wav", wav.size(), job.keep_alive, cors());
+        c->out += wav;
+      }
+    }
+    mark_dirty(c);
+    if (a.last) end_speech(job);
+  }
+
+  // The utterance cannot finish: an error answer when nothing was sent yet, else the connection closes (a chunked
+  // body cannot change its status).
+  void fail_speech(SpeechJob& job, int status, const std::string& message) {
+    Conn* c = job.conn;
+    const bool sent = job.head_sent;
+    std::fprintf(stderr, "server: speech request %llu: %s\n", static_cast<unsigned long long>(job.engine_id), message.c_str());
+    drop_speech(job);  // frees `job`
+    if (sent) return close_conn(c);
+    send_error(c, {status, message, status == 503 ? "ServiceUnavailableError" : "InternalServerError"}, false);
+    response_done(c, false);
+  }
+
+  // The utterance leaves the server before its end: its engine request cancelled, its decoder dropped.
+  void drop_speech(SpeechJob& job) {
+    const uint64_t id = job.engine_id;
+    if (!job.engine_done) engine.cancel(id);
+    cfg.speech->drop(id);
+    job.conn->speech = nullptr;
+    speech_jobs.erase(id);  // frees `job`
+  }
+
+  // The last run went out: the connection takes its next request.
+  void end_speech(SpeechJob& job) {
+    Conn* c = job.conn;
+    const bool ka = job.keep_alive;
+    speech_jobs.erase(job.engine_id);  // frees `job`
+    response_done(c, ka);
   }
 };
 

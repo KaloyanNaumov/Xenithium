@@ -25,11 +25,13 @@ struct QsaSet {
   }
   // split: how a kv head's cards store its KV (kernels/attention/qsa.hpp; tokens = the partner's q rows in q_proj)
   static QsaSet from(const load::DenseStore &dense, const Config &cfg, int cards, kernels::QsaKv kv,
-                     kernels::QsaKvSplit split = kernels::QsaKvSplit::heads);
+                     kernels::QsaKvSplit split = kernels::QsaKvSplit::heads,
+                     kernels::QsaIndexSplit index = kernels::QsaIndexSplit::replicated);
 };
 
 // The QSA layers' shape (card 0) with this KV dtype and split: what QsaSet::from checks the weights against and what
 // the buffers are sized by.
-[[nodiscard]] kernels::QsaShape qsa_shape(const Config &cfg, int cards, kernels::QsaKv kv, kernels::QsaKvSplit split);
+[[nodiscard]] kernels::QsaShape qsa_shape(const Config &cfg, int cards, kernels::QsaKv kv, kernels::QsaKvSplit split,
+                                          kernels::QsaIndexSplit index = kernels::QsaIndexSplit::replicated);
 
 }  // namespace xenithium::arch::qwen38
