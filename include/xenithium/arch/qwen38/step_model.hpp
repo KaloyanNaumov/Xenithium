@@ -15,7 +15,7 @@ namespace xenithium::arch::qwen38 {
 
 class StepModelAdapter final : public core::StepModel {
  public:
-  explicit StepModelAdapter(Model &m) : m_(m) {}
+  explicit StepModelAdapter(Model &m) : m_(m), long_parts_(m.cards() == kMaxCards) {}
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
@@ -61,9 +61,10 @@ class StepModelAdapter final : public core::StepModel {
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }
-  // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
-  // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
-  bool prefill_long_parts() const override { return m_.cards() == 4; }
+  // While others decode, every prompt call is a whole prefill_chunk call run in parts of whole layers (serve.cpp
+  // prefill_part_ms), long prompts too, instead of the stall budget's calls: four cards, or where --prefill-long-parts says.
+  bool prefill_long_parts() const override { return long_parts_; }
+  void set_long_parts(bool on) { long_parts_ = on; }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
@@ -264,6 +265,7 @@ class StepModelAdapter final : public core::StepModel {
   bool dev_lp_ = true;
   bool rows_lp_ = true;
   bool kv_only_ = true;
+  bool long_parts_;  // set_long_parts
   int step_rows_ = kernels::kStepRows16;  // set_step_rows: XEN_STEP_ROWS, or the setup's default (serve.cpp)
   bool two_deep_ = false;
   // merge the two cards' records of row r (rec = [card][n][kLpRec]) into out
