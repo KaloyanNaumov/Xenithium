@@ -36,7 +36,7 @@ Head::Bytes Head::bytes_of(const Config &cfg, int cards, int buf_rows, int resco
           .logits = rows * static_cast<size_t>(vpc) * 4,
           .tokens = static_cast<size_t>(kernels::kPickMaxRows) * sizeof(int32_t),
           .scratch = kernels::pick_scratch_bytes(vpc)};
-  if (cards > 1) b.wire_inbox = kPickInboxBytes, b.wire_step = sizeof(int32_t), b.wire_error = sizeof(uint32_t);
+  if (cards > 1) b.wire_inbox = kPickInboxBytes, b.wire_step = sizeof(int32_t);
   if (rescore > 0) {
     b.sel_scratch = kernels::head_select_scratch_bytes(vpc);
     b.tiles = rows * static_cast<size_t>(kernels::kHeadTilesMax) * static_cast<size_t>(kernels::head_select_parts(vpc)) * 4;
@@ -48,7 +48,7 @@ size_t Head::Bytes::card_bytes() const {
   auto f = [](size_t bytes) { return floored(bytes, kPageFloorBytes); };
   size_t sum = kStateBuffers * (f(res) + f(lora)) + f(xn) + f(s) + f(gate) + f(out) + f(logits) + f(tokens) + f(scratch);
   if (sel_scratch > 0) sum += f(sel_scratch) + f(tiles);
-  if (wire_inbox > 0) sum += wire_inbox + f(wire_step) + f(wire_error);
+  if (wire_inbox > 0) sum += wire_inbox + f(wire_step);
   return sum;
 }
 
@@ -64,6 +64,9 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
   const int W = hc_.width(), R = hc_.lowrank;
   lora_ld_ = lora_ld_of(cfg);
   const Bytes z = bytes_of(cfg, C, buf_rows, rescore);
+  bytes_ = z;
+  wire_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
+  std::memset(wire_words_, 0, 4096);
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
@@ -105,32 +108,38 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
     if (C > 1) {
       k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), z.wire_inbox));
       k.wire.step = static_cast<int32_t *>(dev(z.wire_step));
-      k.wire.error = static_cast<uint32_t *>(dev(z.wire_error));
+      k.wire.error = wire_words_ + 16 * c;
     }
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(ids_host_, 0, 4096);
   // Dead rows of the GEMM inputs must hold finite values: zero them once (rows < buf_rows reuse
   // whatever the last full step left, which is finite).
-  for (int c = 0; c < C; ++c) {
+  for (int c = 0; c < C && C > 1; ++c) {
     Card &k = cards_[static_cast<size_t>(c)];
-    auto &q = fab.compute(static_cast<size_t>(c));
+    k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
+    if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
+  }
+  reset();
+}
+
+void Head::reset() {
+  const bool wire = cards_.size() > 1;
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    Card &k = cards_[c];
+    auto &q = fab_.compute(c);
     for (int i = 0; i < Bytes::kStateBuffers; ++i) {
-      q.memset(k.st.res[i], 0, z.res);
-      q.memset(k.st.lora[i], 0, z.lora);
+      q.memset(k.st.res[i], 0, bytes_.res);
+      q.memset(k.st.lora[i], 0, bytes_.lora);
     }
-    q.memset(k.xn, 0, z.xn);
-    q.memset(k.s, 0, z.s);
-    q.memset(k.out, 0, z.out);
-    if (C > 1) {
-      k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
-      if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
-      std::vector<uint32_t> empty(z.wire_inbox / sizeof(uint32_t), kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), z.wire_inbox);
-      q.memset(k.wire.step, 0, z.wire_step);
-      q.memset(k.wire.error, 0, z.wire_error);
+    q.memset(k.xn, 0, bytes_.xn);
+    q.memset(k.s, 0, bytes_.s);
+    q.memset(k.out, 0, bytes_.out);
+    if (wire) {
+      q.fill(k.wire.inbox, kernels::kMailEmpty, bytes_.wire_inbox / sizeof(uint32_t));
+      q.memset(k.wire.step, 0, bytes_.wire_step);
     }
-    q.wait();
+    q.wait_and_throw();
   }
 }
 
@@ -138,9 +147,10 @@ Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
     for (void *p : {(void *)k.st.res[0], (void *)k.st.res[1], (void *)k.st.lora[0], (void *)k.st.lora[1], (void *)k.xn, (void *)k.s, (void *)k.gate, (void *)k.out, (void *)k.logits,
-                    (void *)k.tokens, k.scratch, k.sel_scratch, (void *)k.tiles, (void *)k.wire.inbox, (void *)k.wire.step, (void *)k.wire.error})
+                    (void *)k.tokens, k.scratch, k.sel_scratch, (void *)k.tiles, (void *)k.wire.inbox, (void *)k.wire.step})
       if (p) fab_.release(p);
   if (ids_host_) fab_.release(ids_host_);
+  if (wire_words_) fab_.release(wire_words_);
 }
 
 void Head::set_ids(const int32_t *ids, int rows) {
@@ -190,10 +200,13 @@ void Head::lm_pick(int rows, const kernels::SteerRowBias *bias) {
       continue;
     }
     lm_gemm(q, rows, k.out, lm4_[c], k.logits);
+    if (deny_) deny_->apply(c, k.logits, rows);  // a denied id must not take a tile
     kernels::head_select_tiles(q, k.logits, vpc_, rows, vpc_, rescore_, k.sel_scratch, k.tiles);
     ev_[c].lm = kernels::dense_gemm_tiles(q, rows, k.out, lm_[c], k.logits, k.tiles, rescore_ * kernels::head_select_parts(vpc_));
   }
   if (bias) kernels::hc_steer_bias(fab_.compute(0), rows, bias, vpc_, cards_[0].logits, vpc_);
+  if (deny_)  // after the rescore: its int8 rows rewrote the tiles
+    for (size_t c = 0; c < C; ++c) deny_->apply(c, cards_[c].logits, rows);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);
@@ -220,11 +233,13 @@ std::vector<int32_t> Head::tokens(int card, int rows) {
   return t;
 }
 
-uint32_t Head::wire_error(int c) {
-  uint32_t e = 0;
-  if (cards_[static_cast<size_t>(c)].wire.error)
-    fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
-  return e;
+uint32_t Head::wire_error(int c) const {
+  const uint32_t *w = cards_[static_cast<size_t>(c)].wire.error;
+  return w ? __atomic_load_n(w, __ATOMIC_RELAXED) : 0u;
+}
+
+void Head::set_wire_error(int c, uint32_t *word) {
+  if (cards_.size() > 1) cards_[static_cast<size_t>(c)].wire.error = word;
 }
 
 }  // namespace xenithium::arch::qwen38

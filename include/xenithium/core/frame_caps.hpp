@@ -19,6 +19,7 @@
 // logits_cands_masked) answer about a feature the model implements or not, so an inherited no is the truth rather
 // than a default that could go stale; the engine's own refusal of a prompt-logprobs request it cannot serve is at
 // src/core/batch_engine.cpp:2840. prefill_inputs_begin / _advance / _abort do no work by default and change no bits.
+// deny_tokens / deny_slot serve --cjk-mask alone, which a profile without Capability::deny_tokens refuses.
 // note_prompt, steer_begin / _end and frame_begin are observations. kv_reserve / kv_release matter only with the
 // shared pool (refused by the kv_pool_tokens row).
 #pragma once

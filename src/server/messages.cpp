@@ -338,7 +338,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, 
   // A client names a Claude model (Claude Code's background calls do) whatever the server serves: those run on the
   // served model. Any other name has to be the served one (the chat path answers 404 otherwise).
   if (const std::string *m = r.get_string("model"); m && m->rfind("claude-", 0) != 0) chat.set("model", Value::string(*m));
-  for (const char *k : {"max_tokens", "stream", "temperature", "top_p", "top_k", "tool_grammar", "constraint_in_prompt"})
+  for (const char *k : {"max_tokens", "stream", "temperature", "top_p", "top_k", "tool_grammar", "constraint_in_prompt", "cjk_mask"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   return true;
 }
