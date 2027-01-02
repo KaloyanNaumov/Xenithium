@@ -85,6 +85,7 @@ namespace {
 Kind launcher_kind(settings::Kind k) {
   switch (k) {
     case settings::Kind::integer: return Kind::Int;
+    case settings::Kind::duration: return Kind::Text;
     case settings::Kind::real: return Kind::Float;
     case settings::Kind::toggle: return Kind::Bool;
     case settings::Kind::choice: return Kind::Choice;
@@ -120,7 +121,7 @@ Spec spec_of(const settings::Setting &e) {
   if (std::isfinite(e.bounds.hi)) s.hi = e.bounds.hi;
   s.multiple = e.bounds.multiple_of;
   s.allow_empty = e.bounds.empty_ok;
-  s.allow_auto = e.kind == settings::Kind::integer && has_word(e, "auto");
+  s.allow_auto = (e.kind == settings::Kind::integer || e.kind == settings::Kind::real) && has_word(e, "auto");
   s.path_file = e.path == settings::PathRole::file || e.path == settings::PathRole::ranking;
   s.path_auto = e.kind == settings::Kind::path && has_word(e, "auto");
   s.diag = e.delivery == settings::Delivery::environment;
@@ -273,19 +274,31 @@ std::vector<uint32_t> detected_card_ids(const std::string &drm_dir) {
   return ids;
 }
 
-std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards, int tp1_card) {
-  if (cards == 1) return tp1_card >= 0 && tp1_card < static_cast<int>(ids.size()) ? std::vector<uint32_t>{ids[static_cast<size_t>(tp1_card)]} : std::vector<uint32_t>{};
-  return {ids.begin(), ids.begin() + std::min<ptrdiff_t>(std::max(cards, 0), static_cast<ptrdiff_t>(ids.size()))};
+std::vector<size_t> setup_card_numbers(int cards, std::string_view card_spec) {
+  util::CardPlan plan = util::card_plan(card_spec, cards);
+  if (!plan.ok()) {  // the launcher shows the refusal itself; the summary must still name a set (available.cpp's fallback)
+    plan.cards.clear();
+    for (int c = 0; c < std::max(cards, 1); ++c) plan.cards.push_back(c);
+  }
+  return {plan.cards.begin(), plan.cards.end()};
 }
 
-CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile, size_t first_card) {
+std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, std::span<const size_t> numbers) {
+  std::vector<uint32_t> out;
+  for (const size_t n : numbers)
+    if (n < ids.size()) out.push_back(ids[n]);
+  return out;
+}
+
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile,
+                           const std::vector<size_t> &numbers) {
   namespace u = xenithium::util;
   namespace rt = xenithium::rt;
   CardsSummary out;
   std::vector<rt::FabricCard> fabric;
   try {
     for (size_t i = 0; i < ids.size(); ++i) {
-      const size_t card = first_card + i;
+      const size_t card = i < numbers.size() ? numbers[i] : i;  // the card's number on this machine (empty: its place in the list)
       const u::CardSpec *spec = u::card_by_pci(ids[i]);
       if (!spec) {  // an unlisted Battlemage id: the server identifies it by its cores and memory at start
         char b[96];
@@ -330,12 +343,12 @@ std::string hot_description(const ModelInfo &m, const memory::Plan *plan) {
 }
 
 bool moves_memory(std::string_view key) {
-  static const char *const keys[] = {"XEN_MODEL", "XEN_SLOTS", "XEN_CONTEXT", "XEN_KV", "XEN_KV_SPLIT", "XEN_KV_POOL_TOKENS", "XEN_RESERVE", "XEN_TP", "XEN_Q38_TP", "XEN_EMU_CARD",
+  static const char *const keys[] = {"XEN_MODEL", "XEN_SLOTS", "XEN_CONTEXT", "XEN_KV", "XEN_KV_SPLIT", "XEN_INDEX_SPLIT", "XEN_KV_POOL_TOKENS", "XEN_RESERVE", "XEN_TP", "XEN_Q38_TP", "XEN_EMU_CARD",
                                      "XEN_HOT", "XEN_MTP", "XEN_DRAFTER", "XEN_DRAFTER_MODEL", "XEN_DRAFTER_MTP_FROM", "XEN_DRAFTER_INT4",
                                      "XEN_SEG_ROWS", "XEN_DRAFT_VOCAB", "XEN_PREFILL_CHUNK", "XEN_PREFILL_GEMM", "XEN_PREFILL_W4", "XEN_PREFILL_ATTN", "XEN_ATTN_SELECT", "XEN_PREFILL_SELECT",
                                      "XEN_LM_HEAD", "XEN_VISION", "XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_WARMUP", "XEN_PREFILL_COLD_STAGE", "XEN_PREFILL_FETCH",
                                      "XEN_QSA_PREFILL", "XEN_QSA_PREFILL_ROWS",
-                                     "XEN_PREFIX_CACHE", "XEN_PREFIX_CACHE_GIB"};
+                                     "XEN_PREFIX_CACHE", "XEN_PREFIX_CACHE_GIB", "XEN_KV_HOST_GIB"};
   for (const char *k : keys)
     if (key == k) return true;
   return false;

@@ -40,6 +40,7 @@ struct Plan {
   double hot_gib = 0;       // per card
   double cold_gib = 0;      // pinned host RAM of the cold experts
   double prefix_gib = 0;    // the prefix cache's pinned host RAM after the load's cut
+  double kv_host_gib = 0;   // the parked conversations' pinned host RAM after the load's cut
   std::vector<settings::Finding> findings{};
 
   [[nodiscard]] double vram_used_gib() const;  // per card
