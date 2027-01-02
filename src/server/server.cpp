@@ -35,10 +35,12 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
+#include "xenithium/server/control.hpp"
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/grammar_checker.hpp"
 #include "xenithium/server/lane_workers.hpp"
@@ -1822,15 +1824,15 @@ struct Server::Impl final : core::EventSink {
     return !is_admin(c, req);
   }
   // Where a request's bearer decides: with keys required, every path keys_admit guards; always, the routes whose
-  // answer depends on being an admin (requests, drain, events).
+  // answer depends on being an admin (requests, drain, events, control).
   bool bearer_decides(const http::Request& req) {
     if (keys.mode() == KeysMode::required && (req.path.starts_with("/v1/") || is_status_path(req.path))) return true;
     return is_admin_route(req.path);
   }
-  static bool is_admin_route(std::string_view p) {
+  bool is_admin_route(std::string_view p) const {
     if (!p.starts_with(kConsolePrefix)) return false;
     const std::string_view route = p.substr(kConsolePrefix.size());
-    return route == "requests" || route == "drain" || route == "events";
+    return route == "requests" || route == "drain" || route == "events" || (route == "control" && cfg.runtime_control);
   }
 
   // Who sent a request (the requests log, the events stream): its API key's name; the name the admin gives it
@@ -1845,12 +1847,13 @@ struct Server::Impl final : core::EventSink {
 
   api::ServerView view() { return {.cfg = cfg, .model = engine.model(), .state = state, .started_at_ms = started_at_ms, .keys = keys.mode()}; }
 
-  // GET /xenithium/v1/{status,config,stats,events,requests}, POST /xenithium/v1/drain.
+  // GET /xenithium/v1/{status,config,stats,events,requests}, POST /xenithium/v1/drain, GET and POST /xenithium/v1/control.
   void handle_console(Conn* c, const http::Request& req) {
     const bool ka = req.keep_alive, head = req.method == "HEAD", get = head || req.method == "GET";
     const std::string_view route = std::string_view(req.path).substr(kConsolePrefix.size());
     const ApiError wrong_method{405, "Method Not Allowed", "MethodNotAllowed"};
     if (route == "drain") return req.method == "POST" ? drain(c, req) : send_error(c, wrong_method, ka);
+    if (route == "control" && cfg.runtime_control) return get || req.method == "POST" ? controls(c, req, head) : send_error(c, wrong_method, ka);
     if (route != "status" && route != "config" && route != "stats" && route != "events" && route != "requests")
       return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
     if (!get) return send_error(c, wrong_method, ka);
@@ -1905,6 +1908,25 @@ struct Server::Impl final : core::EventSink {
       broadcast("state", api::state_body(state, false, api::unix_ms()), false);
     }
     send_json(c, 202, json::dump(api::drain_body(state, engine.stats(), drain_deadline_ms)), ka);
+  }
+
+  // GET /xenithium/v1/control (admin): what can be changed while serving, its values and its limits. POST (admin): a change,
+  // all of it or none. Judged here against limits that do not move, so this loop never waits for a step: 202 with the
+  // change's revision, and GET's applied_revision says when the engine took it.
+  void controls(Conn* c, const http::Request& req, bool head) {
+    const bool ka = req.keep_alive;
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
+    const std::optional<core::Controls> now = engine.controls();
+    if (!now) return send_error(c, {409, "This engine has nothing that can be changed while it serves.", "ConflictError"}, ka);
+    if (req.method != "POST") return send_json(c, 200, json::dump(control::state_body(*now)), ka, head);
+    Value body;
+    if (!json::parse(req.body, body)) return send_error(c, {400, "the control body is not valid JSON", "BadRequestError"}, ka);
+    const auto read = control::read_change(body, *now);
+    if (const auto* no = std::get_if<control::Refusal>(&read))
+      return send_error(c, {no->status, no->message, no->status == 409 ? "ConflictError" : "BadRequestError", no->param}, ka);
+    const uint64_t revision = engine.control(std::get<core::ControlValues>(read));
+    std::fprintf(stderr, "server: control %llu by %s: %s\n", static_cast<unsigned long long>(revision), client_of(*c, req).c_str(), json::dump(body).c_str());
+    send_json(c, 202, json::dump(control::state_body(engine.controls().value_or(*now))), ka);
   }
 
   // A generation request while draining: 503 with Retry-After (the seconds left of the drain, at least 1).

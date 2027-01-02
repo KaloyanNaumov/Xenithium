@@ -72,7 +72,7 @@ add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_en
             server/placeholder_literals.cpp server/responses.cpp server/messages.cpp  # /v1/responses, /v1/messages
             server/responses_tools.cpp  # their namespace and custom tools
             server/spec_cache.cpp server/grammar_checker.cpp
-            server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp  # the console's /xenithium/v1 endpoints
+            server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp server/control.cpp  # the console's /xenithium/v1 endpoints
             server/request_timings.cpp  # per-request times: the requests log and the answers' `timings`
             server/otel.cpp  # request spans over OTLP/HTTP (--otlp-traces-endpoint)
             server/local_caller.cpp  # who on loopback is this machine's own program

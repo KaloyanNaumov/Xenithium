@@ -2965,6 +2965,11 @@ void Model::exchange_apply(int c, const XUpd *u, int n) {
   });
 }
 
+void Model::pause_exchange(bool paused) {
+  if (x_paused_ && !paused && xpl_) x_seen_ = hits_now();
+  x_paused_ = paused;
+}
+
 void Model::exchange_tick() {
   if (!xpl_) return;
   const auto t0 = std::chrono::steady_clock::now();
@@ -2977,7 +2982,7 @@ void Model::exchange_tick() {
     return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
   };
   if (xr_stage_ == 0) {
-    if (x_step_ % std::max(1, opt_.exchange_period) != 0) return;
+    if (x_paused_ || x_step_ % std::max(1, opt_.exchange_period) != 0) return;
     if (xc_ && !copy_queues_idle()) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
       return;
