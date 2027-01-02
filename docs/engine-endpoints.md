@@ -272,7 +272,8 @@ A `POST` names what to change and leaves the rest: `{"speculation": {"enabled": 
   them again only when the server is idle. Up to the start's size only: the load left nothing above it. `XEN_KV_LEND_KEEP` is the floor.
 - With a smaller pool fewer requests run at once: the others wait or are preempted, as with any pool of that size, and no
   reply is cut. A request longer than the pool gets what it needs while it runs; `max_model_len` stays. Cached conversations past
-  the size are dropped first. `kv_cache_usage_perc`, `kv_pool_tokens` in `/metrics`, `/v1/models` and `stats` follow.
+  the size leave at once: to host memory with `XEN_KV_HOST_GIB`, where a request that has to give way waits too; without it they
+  are dropped. `kv_cache_usage_perc`, `kv_pool_tokens` in `/metrics`, `/v1/models` and `stats` follow.
 - No change alters the tokens of a reply, and none outlives the process: the next start uses the settings.
 
 ## Additions to the OpenAI API

@@ -274,7 +274,7 @@ void BatchEngine::control_applied() {
 int64_t BatchEngine::kv_pool_want() const {
   int64_t longest = 0;
   for (const auto &r : active_) longest = std::max({longest, r->pos, static_cast<int64_t>(r->prompt.size())});
-  for (const auto &r : resume_) longest = std::max(longest, static_cast<int64_t>(r->prompt.size()));
+  for (const auto &r : resume_) longest = std::max({longest, r->pos, static_cast<int64_t>(r->prompt.size())});  // (pos: one paused in host memory comes back whole)
   for (const Submit &s : waiting_) longest = std::max(longest, static_cast<int64_t>(s.prompt.size()));
   const int64_t ahead = std::max<int64_t>(m_.max_rows(), m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth())));
   const int64_t need = std::min(m_.capacity(), longest + ahead);  // (for its next step: max_tokens is often the whole context)
@@ -290,7 +290,7 @@ void BatchEngine::kv_pool_tend() {
   if (want != pool_now_) m_.kv_pool_resize(want), pool_now_ = want;
   if (pc_on_)
     for (int s : free_slots_)
-      if (m_.kv_past_pool(s)) pc_evict(s);
+      if (m_.kv_past_pool(s)) pc_yield_pages(s, -1, -1);
   pool_settled_ = m_.kv_pool_work(active_.empty() ? kIdleBudget : kPoolBudget) == 0 && want == pool_asked_;
   kv_stats();
 }

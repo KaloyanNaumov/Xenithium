@@ -1093,7 +1093,7 @@ class BatchEngine final : public Engine {
   void take_control(const ControlValues &v);
   void control_applied();  // the change taken is in effect, once the pool has its size
   // The KV pool's size asked for (ControlValues::kv_pool_tokens; 0: not changeable). kv_pool_tend, once a loop: parked sequences
-  // past it leave, the model puts the memory to use. A request longer than the pool gets what it needs for as long as it runs.
+  // past it leave (pc_yield_pages), the model puts the memory to use. A request longer than the pool gets what it needs for as long as it runs.
   void kv_pool_tend();
   [[nodiscard]] int64_t kv_pool_want() const;
   int64_t pool_start_ = 0, pool_asked_ = 0, pool_now_ = 0;

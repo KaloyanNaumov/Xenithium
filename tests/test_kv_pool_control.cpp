@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
@@ -42,23 +43,40 @@ class PagedModel final : public core::StepModel {
  public:
   static constexpr int kPage = model::KvPages::kPageTokens, kVocab = 1000, kFloorPages = 8, kSlotPages = 64;
   PagedModel(int slots, int pool_pages) : pos_(static_cast<size_t>(slots)), pages_(slots, kSlotPages, pool_pages, true), rows_(static_cast<size_t>(pool_pages) * kPage), used_from_(pool_pages) {}
-  std::atomic<int> step_us{0}, used_pages{0};  // used_pages: put to other use now
+  std::atomic<int> step_us{0}, used_pages{0}, between{0};  // used_pages: put to other use now; between: steps inside a prompt call
   std::atomic<bool> bad{false};
+  static constexpr int kLayerUs = 1000;  // of a split call; longer than a step, so the engine runs it in parts
+  int host_pages = 0;  // > 0: a pool in host memory (kv_move_out)
+  bool split = false;  // prompt calls run in four parts, decode steps between them
 
   int slots() const override { return static_cast<int>(pos_.size()); }
   int64_t capacity() const override { return kSlotPages * kPage; }
   int64_t vocab() const override { return kVocab; }
   int max_rows() const override { return 8; }
   int prefill_chunk() const override { return 256; }
-  void begin(int s) override { at(s) = 0, pages_.release(s); }
+  void begin(int s) override { at(s) = 0, kv_release(s); }
   void prefill(int s, const int32_t *t, int n, int32_t) override {
+    if (split) std::this_thread::sleep_for(std::chrono::microseconds(4 * kLayerUs));
     for (int i = 0; i < n; ++i) feed(s, t[i]);
     last_ = {s};
   }
+  int prefill_layers() const override { return split ? 4 : 0; }
+  bool prefill_long_parts() const override { return split; }
+  void prefill_begin(int s, const int32_t *t, int n, int32_t) override { call_ = {.slot = s, .tokens = Tokens(t, t + n)}; }
+  bool prefill_advance(int layers) override {
+    for (; layers > 0 && call_.part < 4; --layers, ++call_.part) {
+      std::this_thread::sleep_for(std::chrono::microseconds(kLayerUs));
+      for (size_t i = call_.tokens.size() * call_.part / 4; i < call_.tokens.size() * (call_.part + 1) / 4; ++i) feed(call_.slot, call_.tokens[i]);
+    }
+    last_ = {call_.slot};
+    return call_.part == 4;
+  }
+  void prefill_abort() override { call_ = {}; }
   int32_t prefill_pick() override { return pick(last_.at(0)); }
   void prefill_logits(std::vector<float> &) override {}
   void step(const std::vector<int> &slots, const int32_t *t) override {
     if (const int us = step_us) std::this_thread::sleep_for(std::chrono::microseconds(us));
+    between += call_.part > 0 && call_.part < 4;
     for (size_t i = 0; i < slots.size(); ++i) feed(slots[i], t[i]);
     last_ = slots;
   }
@@ -75,9 +93,29 @@ class PagedModel final : public core::StepModel {
     count();
     return true;
   }
-  void kv_release(int s) override { pages_.release(s); }
+  void kv_release(int s) override { pages_.release(s), host_[static_cast<size_t>(s)].clear(); }
   void kv_trim(int s, int64_t n) override { pages_.trim(s, n); }
   int64_t kv_held_tokens(int s) const override { return static_cast<int64_t>(pages_.held_pages(s)) * kPage; }
+
+  int64_t kv_host_tokens() const override { return static_cast<int64_t>(host_pages) * kPage; }
+  int64_t kv_host_free_tokens() const override {
+    int64_t held = 0;
+    for (int s = 0; s < slots(); ++s) held += kv_host_held_tokens(s);
+    return kv_host_tokens() - held;
+  }
+  int64_t kv_host_held_tokens(int s) const override { return static_cast<int64_t>(model::KvPages::pages_for(std::ssize(host_[static_cast<size_t>(s)]))) * kPage; }
+  bool kv_move_out(int s, int64_t n) override {
+    if (static_cast<int64_t>(model::KvPages::pages_for(n)) * kPage > kv_host_free_tokens()) return false;
+    Tokens rows;
+    for (int64_t p = 0; p < n; ++p) rows.push_back(row(s, p));
+    pages_.release(s);
+    host_[static_cast<size_t>(s)] = std::move(rows);
+    return true;
+  }
+  void kv_move_in(int s, int64_t n) override {
+    const Tokens rows = std::exchange(host_[static_cast<size_t>(s)], {});
+    for (int64_t p = 0; p < n; ++p) row(s, p) = rows.at(static_cast<size_t>(p));
+  }
 
   std::string kv_pool_fixed() const override { return {}; }
   int64_t kv_pool_floor() const override { return kFloorPages * kPage; }
@@ -102,7 +140,8 @@ class PagedModel final : public core::StepModel {
   }
   void snap_restore(int s, int id) override { at(s) = snaps_.at(static_cast<size_t>(id)); }
   void snap_fork(int dst, int src, int id) override {
-    for (int64_t p = 0; p < snaps_.at(static_cast<size_t>(id)); ++p) row(dst, p) = row(src, p);
+    const Tokens &host = host_[static_cast<size_t>(src)];
+    for (int64_t p = 0; p < snaps_.at(static_cast<size_t>(id)); ++p) row(dst, p) = host.empty() ? row(src, p) : host.at(static_cast<size_t>(p));
     snap_restore(dst, id);
   }
   void snap_free(int id) override { snaps_.at(static_cast<size_t>(id)) = -1; }
@@ -128,6 +167,12 @@ class PagedModel final : public core::StepModel {
   std::vector<int32_t> rows_;
   int used_from_;  // pages from here up are in other use
   std::vector<int> last_;
+  std::vector<Tokens> host_ = std::vector<Tokens>(pos_.size());  // per slot: its rows in host memory
+  struct {
+    int slot = 0;
+    Tokens tokens{};
+    size_t part = 0;
+  } call_;
 };
 
 struct Replies final : core::EventSink {
@@ -168,14 +213,16 @@ struct Server {
     core::BatchConfig bc;
     bc.log_interval_s = 0;
     bc.prefix_min_tokens = 64;
+    bc.prefill_part_ms = 0.001;  // (PagedModel::split: a part per loop)
     return bc;
   }
-  void submit(uint64_t id, size_t prompt, int max_tokens) {
+  void submit(uint64_t id, size_t prompt, int max_tokens) { submit(id, tokens_from(static_cast<int>(id), prompt), max_tokens); }
+  void submit(uint64_t id, const Tokens &prompt, int max_tokens) {
     core::SamplingParams p;
     p.temperature = 0;
     p.ignore_eos = true;
     p.max_tokens = max_tokens;
-    engine.submit(id, tokens_from(static_cast<int>(id), prompt), p);
+    engine.submit(id, prompt, p);
   }
   void size(int pages) {
     core::ControlValues v = engine.controls()->asked;
@@ -205,6 +252,57 @@ void test_idle() {
   expect(until([&] { return s.applied(); }) && s.pool() == kPool, "and larger again");
 }
 
+// With a host pool nothing is lost: the conversation past the size waits there, and its next turn reads its new text only.
+void test_host_idle() {
+  const Tokens first = tokens_from(2, 1500), next = tokens_from(9, 100);
+  const auto turns = [&](bool resize, core::Stats &st) {
+    PagedModel m(4, kPool);
+    m.host_pages = 128;
+    Server s(m);
+    s.submit(1, 1500, 8);
+    s.submit(2, first, 8);
+    s.replies.wait(2);
+    if (resize) s.size(30), until([&] { return s.applied(); });
+    st = s.engine.stats();
+    Tokens second = first;
+    second.insert(second.end(), s.replies.tokens[2].begin(), s.replies.tokens[2].end());
+    second.insert(second.end(), next.begin(), next.end());
+    const uint64_t hits = st.prefix_hits;
+    s.submit(3, second, 20);
+    s.replies.wait(3);
+    st.prefix_hits = s.engine.stats().prefix_hits - hits;
+    expect(!m.bad, "no page in other use is read or written");
+    return s.replies.tokens;
+  };
+  core::Stats kept, moved;
+  const auto want = turns(false, kept), got = turns(true, moved);
+  expect(moved.kv_host_moves_out == 1 && moved.kv_host_drops == 0 && moved.kv_used_tokens == 24 * PagedModel::kPage && kept.kv_host_moves_out == 0,
+         "a host pool takes the parked conversation past the size");
+  expect(got == want && moved.prefix_hits == kept.prefix_hits && moved.prefix_hits >= 1280, "and its next turn continues it (" + std::to_string(moved.prefix_hits) + " tokens not read again)");
+}
+
+// A request paused in host memory that has outgrown a still smaller pool, its prompt has not: the pool grows for it too.
+void test_host_paused() {
+  const auto serve = [](bool resize, uint64_t &paused) {
+    PagedModel m(4, kPool);
+    m.host_pages = resize ? 128 : 0;
+    m.step_us = resize ? 300 : 0;
+    Server s(m);
+    if (resize) s.size(20), until([&] { return s.applied(); });
+    for (uint64_t id = 1; id <= 3; ++id) s.submit(id, 20, 400);
+    until([&] { return s.replies.made(3) > 0; });
+    s.submit(4, 400, 400);  // the youngest
+    if (resize) until([&] { return s.engine.stats().preemptions_paused > 0; }), s.size(PagedModel::kFloorPages);
+    expect(s.replies.wait(4) && !m.bad, "every request ends, the paused one too");
+    if (resize) expect(until([&] { return s.applied(); }) && s.pool() == PagedModel::kFloorPages, "the pool has its size afterwards");
+    paused = s.engine.stats().preemptions_paused;
+    return s.replies.tokens;
+  };
+  uint64_t none = 0, paused = 0;
+  const auto want = serve(false, none), got = serve(true, paused);
+  expect(got == want && none == 0 && paused > 0, "its reply is the one of a pool that keeps its size (" + std::to_string(paused) + " pauses)");
+}
+
 // Six requests that need more than the pool together, and one longer than the small size, in every order of events.
 std::map<uint64_t, Tokens> serve(PagedModel &m, bool resize, uint64_t &preempted) {
   Server s(m);
@@ -223,17 +321,26 @@ std::map<uint64_t, Tokens> serve(PagedModel &m, bool resize, uint64_t &preempted
   bool whole = true;
   for (const auto &[id, f] : s.replies.ends) whole &= f == core::Finish::length && s.replies.tokens[id].size() == (id == 7 ? 200u : id == 8 ? 50u : 400u);
   expect(whole, "every reply has all its tokens: none is cut for the pool's size");
-  preempted = s.engine.stats().preemptions;
+  const core::Stats st = s.engine.stats();
+  preempted = st.preemptions;
+  if (resize) expect((st.preemptions_paused > 0) == (m.host_pages > 0) && (m.between > 0) == m.split, "a request that gives way waits in host memory where there is some (" + std::to_string(st.preemptions_paused) + "; " + std::to_string(m.between) + " steps inside prompt calls)");
   return s.replies.tokens;
 }
 
 void test_replies() {
-  uint64_t p0 = 0, p1 = 0;
-  PagedModel fixed(4, kPool), moving(4, kPool);
-  moving.step_us = 50;
-  const auto want = serve(fixed, false, p0), got = serve(moving, true, p1);
-  expect(got == want, "every reply is the one of a pool that keeps its size (" + std::to_string(p1) + " preemptions, " + std::to_string(p0) + " without resizing)");
-  expect(!moving.bad && !fixed.bad, "no sequence reads or writes a page in other use");
+  PagedModel fixed(4, kPool);
+  uint64_t p0 = 0;
+  const auto want = serve(fixed, false, p0);
+  for (const bool host : {false, true})
+    for (const bool split : {false, true}) {
+      uint64_t p1 = 0;
+      PagedModel moving(4, kPool);
+      moving.step_us = 50, moving.host_pages = host ? 128 : 0, moving.split = split;
+      const auto got = serve(moving, true, p1);
+      const std::string with = std::string(host ? ", a host pool" : "") + (split ? ", prompt calls in parts" : "");
+      expect(got == want, "every reply is the one of a pool that keeps its size" + with + " (" + std::to_string(p1) + " preemptions, " + std::to_string(p0) + " without resizing)");
+      expect(!moving.bad && !fixed.bad, "no sequence reads or writes a page in other use" + with);
+    }
 }
 
 void test_held() {  // a running request holds pages past the size: it goes on, and the change is in effect once they are free
@@ -256,6 +363,8 @@ void test_held() {  // a running request holds pages past the size: it goes on, 
 
 int main() {
   test_idle();
+  test_host_idle();
+  test_host_paused();
   test_replies();
   test_held();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);

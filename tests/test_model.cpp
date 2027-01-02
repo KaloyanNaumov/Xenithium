@@ -1629,6 +1629,8 @@ void kv_pages() {
     p.release(1);
     expect(p.free_tokens() == 2 * 64 && p.set_limit(32) && p.free_below_limit() == 2 && p.reserve(1, 2 * 64) && !p.reserve(1, 3 * 64), "kv pool size: whatever the lend limit");
     expect(p.set_cap(32) && p.free_tokens() == 20 * 64 && p.reserve(1, 16 * 64), "kv pool size: up again");
+    p.release(1), p.leave_pool(0, 0, std::vector<int32_t>{40, 41});
+    expect(p.set_cap(12) && !p.holds_past_cap(0), "kv pool size: an index-only page is no page past it");
   }
 }
 
