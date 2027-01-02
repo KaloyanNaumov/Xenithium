@@ -71,7 +71,7 @@ struct Options {
   int prefill_chunk = 0;  // 0 = the arch's
   double prefill_stall_ms = 100;
   double prefill_part_ms = -1;  // -1 = the arch's
-  std::string prefill_long_parts = "auto";  // qwen38: long prompts beside decoding in whole chunks run in parts (auto | on | off; auto = four cards)
+  std::string prefill_long_parts = "auto";  // qwen38: long prompts beside decoding in whole chunks run in parts (auto | on | off)
   int prefill_merge = 0;  // qwen35 / qwen38: the waiting prompts one prefill call may carry; 1 = one each, 0 = the arch's
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8

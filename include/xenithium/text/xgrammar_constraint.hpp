@@ -60,6 +60,11 @@ struct StartWith {
   int bytes = 0;
 };
 
+// What follows <tool_call> before the tool grammar takes over (StartWith::bytes). It ends before the '=': a tokenizer
+// can join that to what comes next (`=>` of a call with no name), and a token reaching past the watched bytes into a
+// broken call would end the watch instead of being masked.
+inline constexpr std::string_view kCallOpening = "\n<function";
+
 // start_after >= 0: the constraint starts after this token (a thinking chat's </think>); every token is allowed before
 // it. start_with: see StartWith. nullptr + err (a message for a 400) when the source does not compile.
 std::shared_ptr<const core::ConstraintSpec> compile_xgrammar_constraint(const XgrammarVocab &vocab, XgrammarKind kind,
