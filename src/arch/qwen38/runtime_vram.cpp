@@ -20,7 +20,9 @@
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
+#include "xenithium/kernels/moe/tp_blob.hpp"
 #include "xenithium/kernels/pack.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -55,7 +57,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   if (d.cards == kMaxCards) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)
-  if (cold_flags_on(opt, false, false)) v.scratch_bytes += page(cold_bytes(cfg, opt, d.cards).cold_flags);
+  if (cold_flags_on(cfg, opt, d.cards, false, false)) v.scratch_bytes += page(cold_bytes(cfg, opt, d.cards).cold_flags);
   const bool mtp = !opt.mtp_dir.empty();
   if (mtp) {
     const MtpPassBytes m = Model::mtp_pass_bytes(cfg, d);
@@ -449,13 +451,35 @@ size_t fork_pages_bytes(const ModelDims &d) { return 2 * static_cast<size_t>(d.c
 
 // ---- the cold experts --------------------------------------------------------------------------------------------
 
-bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched) { return staged || fetched || opt.moe_cpu.mode != "off"; }
+std::optional<std::string> moe_cpu_refusal(const Config &cfg, const ModelOptions &opt, int cards) {
+  if (!opt.moe_tp) return "needs the expert TP layout";
+  kernels::MoeShape s = model_moe_shape(cfg, opt, cards);
+  if (s.rot || s.a8) return "needs the W4A16 decode experts without rotation";
+  if (s.fp8()) return "its kernels read int4 experts, not FP8";
+  // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
+  // experts then stream over PCIe as at moe_cpu off)
+  for (s.card = 0; s.card < cards; ++s.card)
+    if (k::moe_tp_piece(s.span()) != k::kMoeSpanHalf) return "its kernels read 64-column halves; TP4's experts are in 32-column quarters";
+  if (k::kMoeCpuRows * cfg.topk > k::kMoeCpuMax) return "top-k past the pool's request size";
+  const std::string &mode = opt.moe_cpu.mode;
+  if (k::moe_cpu_detect(mode) == k::MoeCpuIsa::none)
+    return mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + mode;
+  return std::nullopt;
+}
+
+bool moe_cpu_runs(const Config &cfg, const ModelOptions &opt, int cards) {
+  return opt.moe_cpu.mode != "off" && !opt.moe_cpu.mode.empty() && !moe_cpu_refusal(cfg, opt, cards);
+}
+
+bool cold_flags_on(const Config &cfg, const ModelOptions &opt, int cards, bool staged, bool fetched) {
+  return staged || fetched || moe_cpu_runs(cfg, opt, cards);
+}
 
 ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   ColdBytes z;
   const kernels::MoeShape moe = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
   z.blob = expert_card_strides(cfg, moe);
-  const bool cpu_off = opt.moe_cpu.mode == "off";  // the exchange and the fetch run only without the MoE CPU path
+  const bool cpu_off = !moe_cpu_runs(cfg, opt, cards);  // the exchange and the fetch run only without the MoE CPU path
   const size_t experts = static_cast<size_t>(cfg.experts);
   if (opt.moe_tp && opt.prefill_cold_stage > 0) {
     z.stage_blobs = opt.prefill_cold_stage;
@@ -478,7 +502,7 @@ int64_t ColdBytes::blobs() const { return int64_t{stage_blobs} + spare_blobs + i
 
 int prefill_fetch_blobs(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total) {
   if (opt.prefill_fetch >= 0) return opt.prefill_fetch;
-  if (cards != 1 || !opt.moe_tp || opt.moe_cpu.mode != "off" || cold_total <= 0) return 0;
+  if (cards != 1 || !opt.moe_tp || cold_total <= 0 || moe_cpu_runs(cfg, opt, cards)) return 0;
   const double per_layer = static_cast<double>(cold_total) / std::max(1, cfg.layers);
   int n = static_cast<int>(std::ceil(per_layer * kPfFetchAutoMargin)) - std::max(0, opt.prefill_cold_stage);
   n = (n + 7) / 8 * 8;
@@ -521,7 +545,7 @@ ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards, int64_
   if (staged) tables += buf(z.stage_table) + buf(z.stage_list);
   if (fetched) tables += static_cast<size_t>(z.fetch_bufs) * (page(z.fetch_table) + page(z.fetch_flags));
   // the cold flags come with the cold experts unless the CPU path brings them anyway (model_vram counts them then)
-  if (cold_flags_on(opt, staged, fetched) && !cold_flags_on(opt, false, false)) tables += page(z.cold_flags);
+  if (cold_flags_on(cfg, opt, cards, staged, fetched) && !cold_flags_on(cfg, opt, cards, false, false)) tables += page(z.cold_flags);
   return ColdVram{.blob_bytes = z.blob, .blobs = z.blobs(), .table_bytes = tables};
 }
 
