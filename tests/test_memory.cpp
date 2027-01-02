@@ -251,6 +251,19 @@ void test_host() {
   CHECK(!p.first_error() && finding_of(p, st::EngineRule::prefix_cut) && std::fabs(p.prefix_gib - (15.5 - p.cold_gib - 1)) < 1e-9,
         "the prefix cache is cut to the RAM left (%.3f GiB)", p.prefix_gib);
   CHECK(std::fabs(p.pinned_gib() - (p.cold_gib + 1 + p.prefix_gib)) < 1e-12, "the prefix cache counts as pinned");
+  // conversations in host memory take what the prefix cache leaves: nothing at 20 GiB, 3 of the 4 asked for once 11.3 more are free
+  mem::Demand parked = moe();
+  parked.host.kv_host_gib = 4;
+  const mem::Plan no_room = mem::fit(parked, idle_cards(2, 20)), some_room = mem::fit(parked, idle_cards(2, 20 + 3 + 8 - p.prefix_gib)),
+                  all_room = mem::fit(parked, idle_cards(2, 64));
+  CHECK(no_room.kv_host_gib == 0 && no_room.prefix_gib == p.prefix_gib && finding_of(no_room, st::EngineRule::kv_host_cut), "the prefix cache comes first");
+  CHECK(std::fabs(some_room.kv_host_gib - 3) < 1e-9 && some_room.prefix_gib == 8 && finding_of(some_room, st::EngineRule::kv_host_cut),
+        "conversations in host memory are cut to the RAM left (%.3f GiB)", some_room.kv_host_gib);
+  mem::Plan parked_back;
+  CHECK(all_room.kv_host_gib == 4 && !finding_of(all_room, st::EngineRule::kv_host_cut) &&
+            std::fabs(all_room.pinned_gib() - (all_room.cold_gib + 1 + 8 + 4)) < 1e-9 && mem::from_json(mem::to_json(some_room), parked_back) &&
+            parked_back.demand.host.kv_host_gib == 4 && std::fabs(parked_back.kv_host_gib - 3) < 1e-6,
+        "conversations in host memory count as pinned and pass through the plan's JSON");
   const mem::Plan none = mem::fit(moe(), idle_cards(2, 10));
   const st::Finding *f = none.first_error();
   CHECK(f && f->rule == "memory.host-ram" && has(f->message, "cold experts") && none.prefix_gib == 0, "pinned RAM past the free RAM is an error (%s)",
@@ -303,7 +316,7 @@ void test_read_available_emulated() {
   CHECK(pair.cards.size() == 2 && pair.cards[0].idle_free_gib == kB50IdleGib && pair.cards[1].idle_free_gib == kB60IdleGib &&
             pair.tightest_free_gib() == kB50IdleGib,
         "one key per card: card 0 as a B50, card 1 as a B60, the tightest is the B50");
-  const mem::Available one = mem::read_available({.cards = 1, .first_card = 1, .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
+  const mem::Available one = mem::read_available({.cards = 1, .card_spec = "1", .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
   CHECK(one.cards.size() == 1 && one.cards[0].free_gib == kB60IdleGib, "a one-card setup on card 1 takes card 1's key");
   const mem::Available past = mem::read_available({.cards = 4, .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
   const mem::Available plain = mem::read_available({.cards = 4, .emu_card = "off", .figures = mem::CardFigures::idle});

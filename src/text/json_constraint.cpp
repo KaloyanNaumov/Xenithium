@@ -1,11 +1,13 @@
 #include "xenithium/text/json_constraint.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cctype>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 
 namespace xenithium::text {
@@ -16,7 +18,10 @@ constexpr int kMaxDepth = 24;  // frames per configuration (nesting)
 constexpr int kMaxWs = 32;  // whitespace bytes per run
 constexpr int kMaxNumDigits = 24;  // digits per number part
 constexpr int kMaxLits = 64;  // literals per enum / const set, properties per object
-constexpr size_t kMaxConfigs = 32;
+constexpr size_t kMaxAlternatives = 256;  // schemas per anyOf / oneOf
+// Live configurations of a state: one per alternative until the bytes tell them apart, so nested anyOf lists multiply
+// (20 objects x 20 names = 400). A state that needs more fails the constraint (ConfigSet::overflowed).
+constexpr size_t kMaxConfigs = 1024;
 constexpr size_t kMaxMasks = 2048;  // cached states per spec (~31 KB each at 248K tokens)
 
 // ---------------------------------------------------------------- the compiled schema
@@ -96,6 +101,9 @@ class Compiler {
     for (const char *k : {"anyOf", "oneOf"})
       if (const json::Value *a = s.get_array(k)) {
         if (a->arr.empty()) return fail(std::string(k) + " is empty");
+        if (a->arr.size() > kMaxAlternatives)
+          return fail(std::string(k) + " has " + std::to_string(a->arr.size()) + " alternatives, at most " + std::to_string(kMaxAlternatives) +
+                      " (a forced tool call has one per tool: send fewer tools)");
         Node n;
         n.k = K::union_;
         for (const auto &b : a->arr) n.branches.push_back(compile(b, depth + 1));
@@ -123,6 +131,26 @@ class Compiler {
       return add(std::move(n));
     }
     return fail("type must be a string or a list of strings");
+  }
+
+  // Refuses a schema that is its own alternative with no value in between ({"$ref": "#"}): Grammar::start_value follows
+  // unions until a value starts, and would follow this one forever.
+  void refuse_endless_unions() {
+    enum class Visit : uint8_t { none, open, closed };
+    std::vector<Visit> seen(nodes_.size(), Visit::none);
+    const auto endless = [&](const auto &self, int id) -> bool {
+      Visit &v = seen[static_cast<size_t>(id)];
+      if (v != Visit::none) return v == Visit::open;
+      v = Visit::open;
+      const bool found = std::ranges::any_of(nodes_[static_cast<size_t>(id)].branches, [&](int b) { return self(self, b); });
+      v = Visit::closed;
+      return found;
+    };
+    for (int id = 0; id < static_cast<int>(nodes_.size()); ++id)
+      if (endless(endless, id)) {
+        fail("a $ref leads back to itself without a value in between");
+        return;
+      }
   }
 
  private:
@@ -260,6 +288,16 @@ struct Config {
     if (depth != o.depth || ws != o.ws || done != o.done) return false;
     return std::memcmp(f, o.f, sizeof(Frame) * depth) == 0;
   }
+  [[nodiscard]] uint32_t hash() const {
+    constexpr uint64_t kFnvBasis = 0xcbf29ce484222325ull, kFnvPrime = 0x100000001b3ull;  // FNV-1a, over 64-bit words
+    uint64_t h = (kFnvBasis ^ (uint64_t{depth} | uint64_t{ws} << 8 | uint64_t{done} << 16)) * kFnvPrime;
+    for (const Frame &x : std::span(f, depth))
+      for (const uint64_t word : std::bit_cast<std::array<uint64_t, sizeof(Frame) / sizeof(uint64_t)>>(x)) {
+        h = (h ^ word) * kFnvPrime;
+        h ^= h >> 32;  // a product carries upwards only: bring the high bits back down
+      }
+    return static_cast<uint32_t>(h);
+  }
   void key(std::string &out) const {
     out.push_back(static_cast<char>(depth));
     out.push_back(static_cast<char>(ws));
@@ -268,18 +306,46 @@ struct Config {
   }
 };
 
+// The live configurations of a state, each once.
+class ConfigSet {
+ public:
+  void add(const Config &c) {
+    const uint32_t h = c.hash();
+    bool hash_seen = false;
+    for (const uint32_t x : hashes_) hash_seen |= x == h;  // no early exit: the compiler makes it a vector loop
+    if (hash_seen && std::ranges::any_of(configs_, [&](const Config &o) { return o.same(c); })) return;
+    if (configs_.size() == kMaxConfigs) {
+      overflowed_ = true;
+      return;
+    }
+    configs_.push_back(c);
+    hashes_.push_back(h);
+  }
+  void clear() {
+    configs_.clear();
+    hashes_.clear();
+    overflowed_ = false;
+  }
+  // A configuration found no room: the set misses continuations the schema allows.
+  [[nodiscard]] bool overflowed() const { return overflowed_; }
+  [[nodiscard]] bool empty() const { return configs_.empty(); }
+  [[nodiscard]] size_t size() const { return configs_.size(); }
+  const Config &operator[](size_t i) const { return configs_[i]; }
+  auto begin() const { return configs_.begin(); }
+  auto end() const { return configs_.end(); }
+
+ private:
+  std::vector<Config> configs_;
+  std::vector<uint32_t> hashes_;  // per configuration, side by side: the search for an equal one reads 4 bytes each
+  bool overflowed_ = false;
+};
+
 struct Grammar {
   std::vector<Node> nodes;
   int root = 0;
 
-  static void add(std::vector<Config> &out, const Config &c) {
-    for (const auto &o : out)
-      if (o.same(c)) return;
-    if (out.size() < kMaxConfigs) out.push_back(c);
-  }
-
   // A value of `node` starts with byte b at the top of c (the VAL frame there is replaced).
-  void start_value(Config c, int node, uint8_t b, std::vector<Config> &out) const {
+  void start_value(Config c, int node, uint8_t b, ConfigSet &out) const {
     const Node &n = nodes[static_cast<size_t>(node)];
     Frame &f = c.top();
     f = Frame{};
@@ -293,21 +359,21 @@ struct Grammar {
         f.t = F_OBJ;
         f.ph = O_OPEN;
         c.ws = 0;
-        add(out, c);
+        out.add(c);
         return;
       case K::array:
         if (b != '[' || c.depth >= kMaxDepth) return;
         f.t = F_ARR;
         f.ph = A_OPEN;
         c.ws = 0;
-        add(out, c);
+        out.add(c);
         return;
       case K::string:
         if (b != '"') return;
         f.t = F_STR;
         f.ph = S_NORMAL;
         c.ws = 0;
-        add(out, c);
+        out.add(c);
         return;
       case K::number:
       case K::integer:
@@ -327,12 +393,12 @@ struct Grammar {
   }
 
   // The top frame completed: pop it and let the parent advance.
-  void complete(Config c, std::vector<Config> &out) const {
+  void complete(Config c, ConfigSet &out) const {
     --c.depth;
     if (c.depth == 0) {
       c.done = 1;
       c.ws = 0;
-      add(out, c);
+      out.add(c);
       return;
     }
     Frame &p = c.top();
@@ -344,7 +410,7 @@ struct Grammar {
       if (n.min_items > 0 || n.max_items >= 0) p.a = static_cast<uint16_t>(std::min<int>(p.a + 1, 65535));
     }
     c.ws = 0;
-    add(out, c);
+    out.add(c);
   }
 
   // Candidate properties for the next key: index >= next, none required skipped.
@@ -363,7 +429,7 @@ struct Grammar {
   }
 
   // A key starts (the opening quote was read) in object frame p of c.
-  void start_key(Config c, std::vector<Config> &out) const {
+  void start_key(Config c, ConfigSet &out) const {
     const Frame p = c.top();
     const Node &n = nodes[p.node];
     const uint64_t cand = key_candidates(n, p.b);
@@ -375,7 +441,7 @@ struct Grammar {
       f.t = F_KEY;
       f.node = p.node;
       f.m = cand;
-      add(out, k);
+      out.add(k);
     }
     if (n.additional >= 0) {  // any other key: a free string
       Config k = c;
@@ -385,7 +451,7 @@ struct Grammar {
       f.t = F_STR;
       f.node = 3;
       f.b = 1;
-      add(out, k);
+      out.add(k);
     }
   }
 
@@ -412,7 +478,7 @@ struct Grammar {
   }
 
   // Feeds one byte to c; the configurations that accept it go to out.
-  void feed(Config c, uint8_t b, std::vector<Config> &out) const {
+  void feed(Config c, uint8_t b, ConfigSet &out) const {
     // No whitespace around the root value: the root rule is the value alone, so after </think> the
     // first token is the value's, not "\n\n". Whitespace inside the value is allowed.
     if (c.done) return;
@@ -420,7 +486,7 @@ struct Grammar {
     switch (f.t) {
       case F_VAL:
         if (is_ws(b)) {
-          if (c.depth > 1 && ws_ok(c)) add(out, c);
+          if (c.depth > 1 && ws_ok(c)) out.add(c);
           return;
         }
         start_value(c, static_cast<int>(f.node), b, out);
@@ -431,7 +497,7 @@ struct Grammar {
           case O_OPEN:
           case O_COMMA:
             if (is_ws(b)) {
-              if (ws_ok(c)) add(out, c);
+              if (ws_ok(c)) out.add(c);
             } else if (b == '"') {
               start_key(c, out);
             } else if (b == '}' && f.ph == O_OPEN && !required_left(n, f.b)) {
@@ -440,7 +506,7 @@ struct Grammar {
             return;
           case O_KEY_DONE:
             if (is_ws(b)) {
-              if (ws_ok(c)) add(out, c);
+              if (ws_ok(c)) out.add(c);
             } else if (b == ':' && c.depth < kMaxDepth) {
               const int vn = f.a == 0xffff ? n.additional : n.props[f.a].node;
               f.ph = O_VALUE;
@@ -449,17 +515,17 @@ struct Grammar {
               v = Frame{};
               v.t = F_VAL;
               v.node = static_cast<uint32_t>(vn);
-              add(out, c);
+              out.add(c);
             }
             return;
           case O_AFTER:
             if (is_ws(b)) {
-              if (ws_ok(c)) add(out, c);
+              if (ws_ok(c)) out.add(c);
             } else if (b == ',') {
               if (key_candidates(n, f.b) || n.additional >= 0) {
                 f.ph = O_COMMA;
                 c.ws = 0;
-                add(out, c);
+                out.add(c);
               }
             } else if (b == '}' && !required_left(n, f.b)) {
               complete(c, out);
@@ -475,7 +541,7 @@ struct Grammar {
           case A_OPEN:
           case A_COMMA:
             if (is_ws(b)) {
-              if (ws_ok(c)) add(out, c);
+              if (ws_ok(c)) out.add(c);
               return;
             }
             if (b == ']' && f.ph == A_OPEN && n.min_items <= 0) {
@@ -496,12 +562,12 @@ struct Grammar {
             return;
           case A_AFTER:
             if (is_ws(b)) {
-              if (ws_ok(c)) add(out, c);
+              if (ws_ok(c)) out.add(c);
             } else if (b == ',') {
               if (n.max_items < 0 || f.a < n.max_items) {
                 f.ph = A_COMMA;
                 c.ws = 0;
-                add(out, c);
+                out.add(c);
               }
             } else if (b == ']' && f.a >= n.min_items) {
               complete(c, out);
@@ -522,7 +588,7 @@ struct Grammar {
                 --c.depth;
                 c.top().ph = O_KEY_DONE;
                 c.ws = 0;
-                add(out, c);
+                out.add(c);
                 return;
               }
               complete(c, out);
@@ -534,18 +600,18 @@ struct Grammar {
               f.a = static_cast<uint16_t>(std::min<int>(f.a + 1, 65535));
             }
             if (b == '\\') f.ph = S_ESC;
-            add(out, c);
+            out.add(c);
             return;
           case S_ESC:
             if (b == 'u') f.ph = S_U1;
             else if (std::strchr("\"\\/bfnrt", b) && b) f.ph = S_NORMAL;
             else return;
-            add(out, c);
+            out.add(c);
             return;
           default:  // \uXXXX
             if (!std::isxdigit(b)) return;
             f.ph = f.ph == S_U4 ? S_NORMAL : static_cast<uint8_t>(f.ph + 1);
-            add(out, c);
+            out.add(c);
             return;
         }
       }
@@ -560,7 +626,7 @@ struct Grammar {
             f.a = 0;
           }
           f.ph = ph;
-          add(out, c);
+          out.add(c);
         };
         switch (f.ph) {
           case N_START:
@@ -619,7 +685,7 @@ struct Grammar {
           g.m = keep;
           ++g.a;
           k.ws = 0;
-          add(out, k);
+          out.add(k);
         }
         return;
       }
@@ -634,7 +700,7 @@ struct Grammar {
               p.a = static_cast<uint16_t>(i);
               p.b = static_cast<uint16_t>(i + 1);
               c.ws = 0;
-              add(out, c);
+              out.add(c);
               return;
             }
           return;
@@ -645,7 +711,7 @@ struct Grammar {
         if (!keep) return;
         f.m = keep;
         ++f.a;
-        add(out, c);
+        out.add(c);
         return;
       }
       default:
@@ -654,8 +720,8 @@ struct Grammar {
   }
 
   // The top frame (a number or literal) ends before byte b: pop it, then feed b to what is below.
-  void end_then(Config c, uint8_t b, std::vector<Config> &out) const {
-    std::vector<Config> tmp;
+  void end_then(Config c, uint8_t b, ConfigSet &out) const {
+    ConfigSet tmp;
     complete(c, tmp);
     for (auto &x : tmp) feed(x, b, out);
   }
@@ -771,6 +837,11 @@ namespace {
 
 class Spec;
 
+struct Mask {
+  std::vector<uint64_t> bits;
+  bool complete = true;  // false: a state behind one of the tokens overflowed, so bits may miss tokens the schema allows
+};
+
 class Constraint final : public core::TokenConstraint {
  public:
   Constraint(const Spec &s, int32_t start_after);
@@ -780,15 +851,19 @@ class Constraint final : public core::TokenConstraint {
   void forced(std::vector<int32_t> &out, int max) override;
   std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<Constraint>(*this); }
   bool failed() const override { return failed_; }
+  std::string failure() const override { return failure_; }
   bool complete() const;
   int computed = 0;
 
  private:
   const Spec &s_;
   int32_t wait_;
+  void fail_overflow();
+
   bool failed_ = false;
-  std::vector<Config> set_;
-  std::shared_ptr<const std::vector<uint64_t>> mask_;  // keeps the cached mask alive
+  std::string failure_;
+  ConfigSet set_;
+  std::shared_ptr<const Mask> mask_;  // keeps the cached mask alive
 };
 
 class Spec final : public core::ConstraintSpec {
@@ -799,7 +874,7 @@ class Spec final : public core::ConstraintSpec {
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }
 
   // The mask of a state, cached by its configurations.
-  std::shared_ptr<const std::vector<uint64_t>> mask(const std::vector<Config> &set, bool &computed) const {
+  std::shared_ptr<const Mask> mask(const ConfigSet &set, bool &computed) const {
     std::string key;
     for (const auto &c : set) c.key(key);
     {
@@ -810,29 +885,29 @@ class Spec final : public core::ConstraintSpec {
       }
     }
     computed = true;
-    auto m = std::make_shared<std::vector<uint64_t>>(compute(set));
+    auto m = std::make_shared<Mask>(compute(set));
     std::lock_guard<std::mutex> lk(mu_);
     if (cache_.size() >= kMaxMasks) cache_.clear();
     cache_.emplace(std::move(key), m);
     return m;
   }
 
-  bool can_end(const std::vector<Config> &set) const {
+  bool can_end(const ConfigSet &set) const {
     for (const auto &c : set)
       if (g_.can_end(c)) return true;
     return false;
   }
 
-  void feed_all(const std::vector<Config> &in, uint8_t b, std::vector<Config> &out) const {
+  void feed_all(const ConfigSet &in, uint8_t b, ConfigSet &out) const {
     out.clear();
     for (const auto &c : in) g_.feed(c, b, out);
   }
 
  private:
-  std::vector<uint64_t> compute(const std::vector<Config> &set) const {
+  Mask compute(const ConfigSet &set) const {
     const auto &V = vocab();
-    std::vector<uint64_t> m(static_cast<size_t>((V.vocab + 63) / 64), 0);
-    auto allow = [&](int32_t id) { m[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63); };
+    Mask m{.bits = std::vector<uint64_t>(static_cast<size_t>((V.vocab + 63) / 64), 0)};
+    auto allow = [&](int32_t id) { m.bits[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63); };
     // A plain string (no length bounds, not in an escape): every plain token keeps it; walk only the
     // tokens with a quote / backslash / control byte.
     bool plain = set.size() == 1 && !set[0].done && set[0].depth > 0;
@@ -842,10 +917,10 @@ class Spec final : public core::ConstraintSpec {
       plain = f.t == F_STR && f.ph == S_NORMAL && n.min_len == 0 && n.max_len < 0;
     }
     if (plain) {
-      m = V.plain;
-      walk(set, V.s_nodes, V.s_edges, V.s_tok_ids, allow);
+      m.bits = V.plain;
+      m.complete = walk(set, V.s_nodes, V.s_edges, V.s_tok_ids, allow);
     } else {
-      walk(set, V.nodes, V.edges, V.tok_ids, allow);
+      m.complete = walk(set, V.nodes, V.edges, V.tok_ids, allow);
     }
     if (can_end(set))
       for (int32_t e : V.eos)
@@ -853,11 +928,13 @@ class Spec final : public core::ConstraintSpec {
     return m;
   }
 
+  // false: a state on the way overflowed (Mask::complete)
   template <class Allow>
-  void walk(const std::vector<Config> &root, const std::vector<ConstraintVocab::Impl::TNode> &nodes,
+  [[nodiscard]] bool walk(const ConfigSet &root, const std::vector<ConstraintVocab::Impl::TNode> &nodes,
             const std::vector<std::pair<uint8_t, uint32_t>> &edges, const std::vector<int32_t> &ids, Allow allow) const {
-    if (nodes.empty()) return;
-    std::vector<std::vector<Config>> level(2);
+    if (nodes.empty()) return true;
+    bool complete = true;
+    std::vector<ConfigSet> level(2);
     level[0] = root;
     struct It {
       uint32_t node, e;
@@ -875,28 +952,40 @@ class Spec final : public core::ConstraintSpec {
       const size_t d = st.size();
       if (level.size() <= d) level.resize(d + 1);
       feed_all(level[d - 1], b, level[d]);
+      complete &= !level[d].overflowed();
       if (level[d].empty()) continue;
       const auto &cn = nodes[child];
       for (uint32_t k = 0; k < cn.nids; ++k) allow(ids[cn.ids + k]);
       if (cn.nchild) st.push_back({child, 0});
     }
+    return complete;
   }
 
   Grammar g_;
   std::shared_ptr<const ConstraintVocab> v_;
   int32_t start_after_;
   mutable std::mutex mu_;
-  mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<uint64_t>>> cache_;
+  mutable std::unordered_map<std::string, std::shared_ptr<const Mask>> cache_;
 };
 
-Constraint::Constraint(const Spec &s, int32_t start_after) : s_(s), wait_(start_after) { set_.push_back(s.grammar().initial()); }
+Constraint::Constraint(const Spec &s, int32_t start_after) : s_(s), wait_(start_after) { set_.add(s.grammar().initial()); }
 
 const uint64_t *Constraint::allowed() {
   if (wait_ >= 0 || failed_) return nullptr;
   bool computed = false;
   mask_ = s_.mask(set_, computed);
   if (computed) ++this->computed;
-  return mask_->data();
+  if (!mask_->complete) {
+    fail_overflow();
+    return nullptr;
+  }
+  return mask_->bits.data();
+}
+
+void Constraint::fail_overflow() {
+  failed_ = true;
+  failure_ = "the schema leaves more than " + std::to_string(kMaxConfigs) +
+             " alternatives open at one point of the output (nested anyOf / oneOf lists multiply); use fewer, or put a property that tells them apart first";
 }
 
 bool Constraint::complete() const { return wait_ < 0 && !failed_ && s_.can_end(set_); }
@@ -923,12 +1012,12 @@ void Constraint::forced(std::vector<int32_t> &out, int max) {
   constexpr size_t kMaxBytes = 64, kFew = 256;
   // the forced bytes: while the document cannot end here and every allowed token starts with the same byte
   std::string F;
-  std::vector<Config> st = set_, next;
+  ConfigSet st = set_, next;
   std::vector<int32_t> ids;
   while (F.size() < kMaxBytes && !s_.can_end(st)) {
     bool computed = false;
     const auto m = s_.mask(st, computed);
-    if (!few_allowed(*m, kFew, ids) || ids.empty()) break;  // a free string, a number, ...: not forced
+    if (!m->complete || !few_allowed(m->bits, kFew, ids) || ids.empty()) break;  // a free string, a number, ...: not forced
     int first = -1;
     bool one = true;
     for (int32_t t : ids) {
@@ -941,16 +1030,16 @@ void Constraint::forced(std::vector<int32_t> &out, int max) {
     if (!one || first < 0) break;
     s_.feed_all(st, static_cast<uint8_t>(first), next);
     if (next.empty()) break;
-    st.swap(next);
+    std::swap(st, next);
     F.push_back(static_cast<char>(first));
   }
   // the tokens: at each point the longest allowed token that lies inside F
-  std::vector<Config> cur = set_;
+  ConfigSet cur = set_;
   size_t at = 0;
   while (at < F.size() && static_cast<int>(out.size()) < max) {
     bool computed = false;
     const auto m = s_.mask(cur, computed);
-    if (!few_allowed(*m, kFew, ids)) break;
+    if (!m->complete || !few_allowed(m->bits, kFew, ids)) break;
     int32_t best = -1;
     size_t blen = 0;
     for (int32_t t : ids) {
@@ -960,7 +1049,7 @@ void Constraint::forced(std::vector<int32_t> &out, int max) {
     if (best < 0) break;
     for (unsigned char c : V.bytes[static_cast<size_t>(best)]) {
       s_.feed_all(cur, c, next);
-      cur.swap(next);
+      std::swap(cur, next);
     }
     if (cur.empty()) break;
     out.push_back(best);
@@ -980,10 +1069,14 @@ void Constraint::accept(int32_t token) {
     failed_ = true;
     return;
   }
-  std::vector<Config> next;
+  ConfigSet next;
   for (unsigned char b : V.bytes[static_cast<size_t>(token)]) {
     s_.feed_all(set_, b, next);
-    set_.swap(next);
+    if (next.overflowed()) {
+      fail_overflow();
+      return;
+    }
+    std::swap(set_, next);
     if (set_.empty()) {
       failed_ = true;
       return;
@@ -1022,6 +1115,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
   } else {
     Compiler c(schema);
     const int root = c.compile(schema, 0);
+    c.refuse_endless_unions();
     if (!c.err.empty()) {
       err = c.err;
       return nullptr;

@@ -49,13 +49,14 @@ class PagedModel final : public core::StepModel {
   std::atomic<int> step_us{0}, encode_ms{0}, taken{0}, left{0}, encoded{0};
   std::atomic<bool> bad{false}, in{false};
   double stay_s = 3600;
+  int host_pages = 0;  // pages of a host pool for parked sequences (0: none)
 
   int slots() const override { return static_cast<int>(pos_.size()); }
   int64_t capacity() const override { return kSlotPages * kPage; }
   int64_t vocab() const override { return kVocab; }
   int max_rows() const override { return 8; }
   int prefill_chunk() const override { return 256; }
-  void begin(int s) override { at(s) = 0, pages_.release(s); }
+  void begin(int s) override { at(s) = 0, pages_.release(s), host_.erase(s); }
   void prefill(int s, const int32_t *t, int n, int32_t) override {
     for (int i = 0; i < n; ++i) {
       if (t[i] >= kVocab && !done_.count(t[i])) bad = true;
@@ -84,9 +85,28 @@ class PagedModel final : public core::StepModel {
     leave();
     return pages_.reserve(s, n);
   }
-  void kv_release(int s) override { pages_.release(s); }
+  void kv_release(int s) override { pages_.release(s), host_.erase(s); }
   void kv_trim(int s, int64_t n) override { pages_.trim(s, n); }
   int64_t kv_held_tokens(int s) const override { return static_cast<int64_t>(pages_.held_pages(s)) * kPage; }
+
+  int64_t kv_host_tokens() const override { return int64_t{host_pages} * kPage; }
+  int64_t kv_host_free_tokens() const override {
+    int64_t used = 0;
+    for (const auto &[s, rows] : host_) used += static_cast<int64_t>(rows.size());
+    return kv_host_tokens() - used;
+  }
+  int64_t kv_host_held_tokens(int s) const override { return host_.count(s) ? static_cast<int64_t>(host_.at(s).size()) : 0; }
+  bool kv_move_out(int s, int64_t n) override {
+    const int64_t whole = (n + kPage - 1) / kPage * kPage;
+    if (whole > kv_host_free_tokens()) return false;
+    for (int64_t p = 0; p < whole; ++p) host_[s].push_back(row(s, p));
+    pages_.release(s);
+    return true;
+  }
+  void kv_move_in(int s, int64_t n) override {
+    for (int64_t p = 0; p < n; ++p) row(s, p) = host_.at(s).at(static_cast<size_t>(p));
+    host_.erase(s);
+  }
 
   bool prefill_inputs_begin(int, const int32_t *t, int n) override { return want(t, n), !queue_.empty(); }
   bool prefill_inputs_advance(double budget_ms) override {
@@ -165,6 +185,7 @@ class PagedModel final : public core::StepModel {
   std::vector<int32_t> queue_, promised_;
   Clock::time_point used_{};
   std::vector<int> last_;
+  std::map<int, std::vector<int32_t>> host_;
 };
 
 struct Replies final : core::EventSink {
@@ -234,6 +255,18 @@ void test_parked_and_idle() {
   expect(until([&] { return m.left == 1 && !m.in; }), "an idle engine lets it go when its time is over");
 }
 
+void test_parked_to_host() {  // with a host pool the conversation in the place waits there, it is not dropped
+  PagedModel m(4, kPlace);
+  m.host_pages = 64;
+  Server s(m);
+  s.submit(1, 1400, 8), s.replies.wait(1);
+  s.submit(2, 1400, 8), s.replies.wait(2);
+  s.submit(3, 300, 8, 2), s.replies.wait(3);
+  const core::Stats st = s.engine.stats();
+  expect(m.encoded == 2 && st.kv_host_moves_out == 1 && st.kv_host_used_tokens > 0 && st.kv_host_drops == 0 && !m.bad,
+         "a cached conversation that leaves for an image goes to host memory (" + std::to_string(st.kv_host_moves_out) + " moved out)");
+}
+
 void test_running_blocks() {
   PagedModel m(4, kPlace);
   m.step_us = 100;
@@ -288,6 +321,7 @@ void test_gives_way() {  // the encoder is in; a request needs its pages before 
 
 int main() {
   test_parked_and_idle();
+  test_parked_to_host();
   test_running_blocks();
   test_replies();
   test_gives_way();

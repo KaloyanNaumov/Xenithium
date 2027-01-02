@@ -75,6 +75,12 @@ inference engine.
    after (`skills/checking-model-output/SKILL.md`, identity).
 7. No Python at run time, no new third-party library. The engine's tools and gates are C++; goldens may be generated
    with the reference stack outside the repository and committed as data.
+8. A new arch ships with the three serving features, not a promise of them later: the prefix cache, decode step graphs
+   and the tool-call grammar. Each is implemented and gated in the PR (`references/runtime-and-serving.md`, "The three
+   serving features"). A feature the model cannot have is refused by name in its settings profile and the docs, with the
+   reason (a state that cannot be snapshotted, a step shape that changes every call, a chat format with no tool-call
+   syntax); it is never silently absent. Why: a model without them is slower to first token on every later turn, slower
+   per decode step, and its tool calls can come back malformed, so users see it as a worse engine, not a missing flag.
 
 ## Procedure
 
@@ -111,6 +117,11 @@ inference engine.
 7. **The runtime and the backend** (`references/runtime-and-serving.md`): reuse one (config fields, the arch id in its
    `serve_entry()`) or write one (model, `core::StepModel` adapter with prompt log-probs, `serve.cpp`, one line in
    `src/serve/registry.cpp`). Done when the KL gate against the reference passes on every card count the PR claims.
+7b. **The three serving features**, each after the KL gate and each with its own gate (`references/runtime-and-serving.md`,
+   "The three serving features"): the prefix cache (`snap_*`, `resume`, `kv_trim`), decode step graphs (record once
+   per step shape, replay after), and the tool-call grammar (`ChatFormat::tool_call_grammar` and
+   `calls_or_answer_grammar`). Done when a continued reply, a replayed step and a constrained tool call each equal their
+   plain counterpart, or the difference is measured and named in the setting's brief.
 8. **The settings profile** in `src/arch/<id>/settings.cpp`, then `build/xenithium-settings snapshot --write` and
    `docs --write`. Done when the snapshot lists exactly the keys the arch reads and `xenithium-settings docs --check`
    exits 0.
@@ -122,7 +133,9 @@ inference engine.
 10. **Gates and the PR** (`skills/checking-model-output/SKILL.md`). Done when the PR's `Gates` section lists: the
     build with no warning, `ctest -L host`, the new host tests and goldens, each new kernel's gate, KL and top-1
     against the reference with the reference's self-KL, alone-versus-batched identity, identity of the other models on
-    the runtime you touched, and a served smoke (a chat, a tool call, a long prompt, a long reply).
+    the runtime you touched, the three serving-feature gates (prefix cache, step graphs, tool grammar) or the named
+    refusal of each, and a served smoke (a chat, a tool call, a long prompt, a long reply, a second turn that hits the
+    cache).
 
 ## Pitfalls
 
@@ -141,5 +154,8 @@ inference engine.
 
 - `build/xenithium-inspect MODEL_DIR` exits 0; the new host test and both goldens pass; the build prints no warning.
 - The KL table against the reference (with its self-KL) and the identity results are in the PR, per card count.
+- A served second turn reports `cached_tokens` > 0; the step-graph run logs a replay and matches the ungraphed run
+  token for token; a request with `tools` and `XEN_TOOL_GRAMMAR` on returns a parseable call (or each feature's refusal
+  is printed at start and listed in the docs).
 - `xenithium-settings snapshot --check`, `docs --check` and `lint-presets` exit 0; the README and `docs/models.md`
   name the model, its checkpoints and the card counts it was tested on.
