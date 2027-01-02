@@ -35,10 +35,12 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
+#include "xenithium/server/control.hpp"
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/grammar_checker.hpp"
 #include "xenithium/server/lane_workers.hpp"
@@ -50,6 +52,7 @@
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/spec_cache.hpp"
+#include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/framed_constraint.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
@@ -803,6 +806,7 @@ struct Server::Impl final : core::EventSink {
   std::vector<SpeechHook::Audio> audio_pending;  // the speech hook's runs, under ev_mu like the engine's events
   uint64_t next_id = 0;
   std::atomic<uint64_t> rejected{0};  // 429s: the queue was full
+  std::atomic<uint64_t> cjk_masked{0};  // requests accepted under the Chinese character mask
 
   // Request spans (Config::otlp_traces_endpoint; null = off): the exporter owns a thread and a bounded queue.
   std::unique_ptr<otel::Exporter> exporter;
@@ -1820,15 +1824,15 @@ struct Server::Impl final : core::EventSink {
     return !is_admin(c, req);
   }
   // Where a request's bearer decides: with keys required, every path keys_admit guards; always, the routes whose
-  // answer depends on being an admin (requests, drain, events).
+  // answer depends on being an admin (requests, drain, events, control).
   bool bearer_decides(const http::Request& req) {
     if (keys.mode() == KeysMode::required && (req.path.starts_with("/v1/") || is_status_path(req.path))) return true;
     return is_admin_route(req.path);
   }
-  static bool is_admin_route(std::string_view p) {
+  bool is_admin_route(std::string_view p) const {
     if (!p.starts_with(kConsolePrefix)) return false;
     const std::string_view route = p.substr(kConsolePrefix.size());
-    return route == "requests" || route == "drain" || route == "events";
+    return route == "requests" || route == "drain" || route == "events" || (route == "control" && cfg.runtime_control);
   }
 
   // Who sent a request (the requests log, the events stream): its API key's name; the name the admin gives it
@@ -1843,12 +1847,13 @@ struct Server::Impl final : core::EventSink {
 
   api::ServerView view() { return {.cfg = cfg, .model = engine.model(), .state = state, .started_at_ms = started_at_ms, .keys = keys.mode()}; }
 
-  // GET /xenithium/v1/{status,config,stats,events,requests}, POST /xenithium/v1/drain.
+  // GET /xenithium/v1/{status,config,stats,events,requests}, POST /xenithium/v1/drain, GET and POST /xenithium/v1/control.
   void handle_console(Conn* c, const http::Request& req) {
     const bool ka = req.keep_alive, head = req.method == "HEAD", get = head || req.method == "GET";
     const std::string_view route = std::string_view(req.path).substr(kConsolePrefix.size());
     const ApiError wrong_method{405, "Method Not Allowed", "MethodNotAllowed"};
     if (route == "drain") return req.method == "POST" ? drain(c, req) : send_error(c, wrong_method, ka);
+    if (route == "control" && cfg.runtime_control) return get || req.method == "POST" ? controls(c, req, head) : send_error(c, wrong_method, ka);
     if (route != "status" && route != "config" && route != "stats" && route != "events" && route != "requests")
       return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
     if (!get) return send_error(c, wrong_method, ka);
@@ -1903,6 +1908,25 @@ struct Server::Impl final : core::EventSink {
       broadcast("state", api::state_body(state, false, api::unix_ms()), false);
     }
     send_json(c, 202, json::dump(api::drain_body(state, engine.stats(), drain_deadline_ms)), ka);
+  }
+
+  // GET /xenithium/v1/control (admin): what can be changed while serving, its values and its limits. POST (admin): a change,
+  // all of it or none. Judged here against limits that do not move, so this loop never waits for a step: 202 with the
+  // change's revision, and GET's applied_revision says when the engine took it.
+  void controls(Conn* c, const http::Request& req, bool head) {
+    const bool ka = req.keep_alive;
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
+    const std::optional<core::Controls> now = engine.controls();
+    if (!now) return send_error(c, {409, "This engine has nothing that can be changed while it serves.", "ConflictError"}, ka);
+    if (req.method != "POST") return send_json(c, 200, json::dump(control::state_body(*now)), ka, head);
+    Value body;
+    if (!json::parse(req.body, body)) return send_error(c, {400, "the control body is not valid JSON", "BadRequestError"}, ka);
+    const auto read = control::read_change(body, *now);
+    if (const auto* no = std::get_if<control::Refusal>(&read))
+      return send_error(c, {no->status, no->message, no->status == 409 ? "ConflictError" : "BadRequestError", no->param}, ka);
+    const uint64_t revision = engine.control(std::get<core::ControlValues>(read));
+    std::fprintf(stderr, "server: control %llu by %s: %s\n", static_cast<unsigned long long>(revision), client_of(*c, req).c_str(), json::dump(body).c_str());
+    send_json(c, 202, json::dump(control::state_body(engine.controls().value_or(*now))), ka);
   }
 
   // A generation request while draining: 503 with Retry-After (the seconds left of the drain, at least 1).
@@ -2274,6 +2298,23 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
     }
+    if (!st.wire_timeouts.empty()) {
+      const char* name = "xenithium:wire_timeouts_total";
+      s += "# HELP ";
+      s += name;
+      s += " Waits between the cards that expired, by wire: the rows of that call were thrown away.\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      for (const core::WireTimeouts& w : st.wire_timeouts) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",wire=\"";
+        s += w.wire;
+        s += "\"} " + std::to_string(w.n) + "\n";
+      }
+      metric("xenithium:wire_recomputed_requests_total", "counter", "Requests computed again because a wait between the cards expired in a call of theirs.",
+             static_cast<double>(st.wire_recomputed));
+    }
     if (st.kv_host_tokens > 0) {  // conversations in host memory
       metric("xenithium:kv_host_tokens", "gauge", "Tokens of KV the host memory for conversations holds.", static_cast<double>(st.kv_host_tokens));
       metric("xenithium:kv_host_used_tokens", "gauge", "Tokens of conversations in host memory.", static_cast<double>(st.kv_host_used_tokens));
@@ -2363,6 +2404,7 @@ struct Server::Impl final : core::EventSink {
         metric("xenithium:host_memory_total_bytes", "gauge", "Host RAM (MemTotal).", static_cast<double>(hm.total));
       }
     }
+    if (cfg.cjk_mask) metric("xenithium:cjk_mask_requests_total", "counter", "Requests read under the Chinese character mask (--cjk-mask).", static_cast<double>(cjk_masked.load()));
     metric("xenithium:requests_finished_total", "counter", "Requests finished.",
            static_cast<double>(st.requests_finished));
     metric("xenithium:server_live_requests", "gauge", "Requests the server is tracking.",
@@ -2505,6 +2547,25 @@ struct Server::Impl final : core::EventSink {
         break;
       }
     }
+    return true;
+  }
+
+  // Whether the answer may hold no Han characters: the request's cjk_mask, else the server's default. formats: what the
+  // answer is constrained to; one that holds Han could not be written under the mask.
+  bool read_cjk_mask(const Value& r, bool chat, const std::string& prompt_text, std::initializer_list<std::string_view> formats, bool& mask, ApiError& err) {
+    const Value* own = r.get("cjk_mask");
+    const bool asked = own && !own->is_null();
+    if (!read_bool(r, "cjk_mask", mask, err)) return false;
+    if (!asked) {
+      const Value* messages = chat ? r.get("messages") : nullptr;
+      mask = *cfg.cjk_mask == Config::CjkMask::on ||
+             (*cfg.cjk_mask == Config::CjkMask::automatic && !text::asks_for_han(messages ? text::last_user_text(*messages) : prompt_text));
+    }
+    if (mask && std::ranges::any_of(formats, text::has_han)) {
+      if (asked) return err = {400, "cjk_mask: true, but the output format or a tool holds Chinese characters", "BadRequestError", "cjk_mask"}, false;
+      mask = false;
+    }
+    cjk_masked += mask;
     return true;
   }
 
@@ -3011,41 +3072,7 @@ struct Server::Impl final : core::EventSink {
           constraint_schema = params_of(tools->arr[0]);
         } else {
           forced = 2;
-          Value any = Value::array(), defs = Value::object();
-          for (const Value& t : tools->arr) {
-            const Value* f = t.get_object("function");
-            const std::string* nm = f ? f->get_string("name") : nullptr;
-            if (!nm) continue;
-            Value ps = params_of(t);
-            if (const Value* d = ps.get_object("$defs")) {
-              for (const auto& [k, v] : d->obj) defs.set(k, v);
-              ps.erase("$defs");
-            }
-            Value name_s = Value::object(), en = Value::array();
-            name_s.set("type", Value::string("string"));
-            en.push(Value::string(*nm));
-            name_s.set("enum", en);
-            Value props = Value::object();
-            props.set("name", name_s);
-            props.set("parameters", ps);
-            Value req = Value::array();
-            req.push(Value::string("name"));
-            req.push(Value::string("parameters"));
-            Value br = Value::object();
-            br.set("properties", props);
-            br.set("required", req);
-            any.push(br);
-          }
-          Value items = Value::object();
-          items.set("type", Value::string("object"));
-          items.set("anyOf", any);
-          Value s = Value::object();
-          s.set("type", Value::string("array"));
-          s.set("minItems", Value::integer(1));
-          if (!parallel_calls) s.set("maxItems", Value::integer(1));
-          s.set("items", items);
-          if (!defs.obj.empty()) s.set("$defs", defs);
-          constraint_schema = s;
+          constraint_schema = text::required_calls_schema(*tools, parallel_calls);
           // Muse told to write this JSON without thinking first often fills in the first tool with placeholders. After
           // thinking it does not, and the JSON holds every rule of the schemas (its own calls: MuseForm's)
           if (frame && !thinking && text::xgrammar_available())
@@ -3109,6 +3136,10 @@ struct Server::Impl final : core::EventSink {
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
+    if (cfg.cjk_mask) {
+      const std::string schema = constrained && !xg.on ? json::dump(constraint_schema) : std::string();
+      if (!read_cjk_mask(r, chat, prompt_text, {schema, xg.source, calls_only, calls_or_answer}, sp.deny_tokens, err)) return send_error(err);
+    }
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
@@ -3398,7 +3429,8 @@ struct Server::Impl final : core::EventSink {
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;
-      const core::SamplingParams& csp = sp;
+      core::SamplingParams csp = sp;
+      if (csp.has_seed) csp.seed += static_cast<uint64_t>(i);  // every draw is a function of (seed, position): one seed gives n equal choices
       slots.emplace(ch->engine_id, std::make_pair(gp, static_cast<size_t>(i)));
       const uint64_t id = ch->engine_id;
       gp->choices.push_back(std::move(ch));

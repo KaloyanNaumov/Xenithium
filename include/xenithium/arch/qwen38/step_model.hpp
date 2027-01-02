@@ -15,7 +15,7 @@ namespace xenithium::arch::qwen38 {
 
 class StepModelAdapter final : public core::StepModel {
  public:
-  explicit StepModelAdapter(Model &m) : m_(m) {}
+  explicit StepModelAdapter(Model &m) : m_(m), long_parts_(m.cards() == kMaxCards) {}
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
@@ -61,12 +61,14 @@ class StepModelAdapter final : public core::StepModel {
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }
-  // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
-  // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
-  bool prefill_long_parts() const override { return m_.cards() == 4; }
+  // While others decode, every prompt call is a whole prefill_chunk call run in parts of whole layers (serve.cpp
+  // prefill_part_ms), long prompts too, instead of the stall budget's calls: four cards, or where --prefill-long-parts says.
+  bool prefill_long_parts() const override { return long_parts_; }
+  void set_long_parts(bool on) { long_parts_ = on; }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  std::span<const core::WireTimeouts> wire_timeouts() const override { return m_.wire_timeouts(); }
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
   bool prefill_inputs_advance(double budget_ms) override;
@@ -186,6 +188,13 @@ class StepModelAdapter final : public core::StepModel {
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
+  bool deny_tokens(std::span<const uint64_t> bits) override {
+    if (m_.token_deny()) m_.token_deny()->set(bits);
+    return m_.token_deny() != nullptr;
+  }
+  void deny_slot(int slot, bool on) override {
+    if (m_.token_deny()) m_.token_deny()->slot(slot, on);
+  }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   int32_t prefill_pick() override;
@@ -205,6 +214,8 @@ class StepModelAdapter final : public core::StepModel {
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
   bool kv_reserve(int slot, int64_t tokens) override { return m_.kv_reserve(slot, tokens); }
   void kv_release(int slot) override { m_.kv_release(slot); }
+  std::string expert_exchange_missing() const override { return m_.exchange_stats().on ? std::string() : m_.load_stats().exchange; }
+  void pause_expert_exchange(bool paused) override { m_.pause_exchange(paused); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     const int p = m_.snap_prepin(1);
     if (p) return p;
@@ -261,6 +272,7 @@ class StepModelAdapter final : public core::StepModel {
   bool dev_lp_ = true;
   bool rows_lp_ = true;
   bool kv_only_ = true;
+  bool long_parts_;  // set_long_parts
   int step_rows_ = kernels::kStepRows16;  // set_step_rows: XEN_STEP_ROWS, or the setup's default (serve.cpp)
   bool two_deep_ = false;
   // merge the two cards' records of row r (rec = [card][n][kLpRec]) into out

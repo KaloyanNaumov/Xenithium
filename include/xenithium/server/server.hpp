@@ -19,7 +19,8 @@
 // file is set (Config::api_keys_file). A client that
 // disconnects mid-generation cancels its request in the engine immediately.
 // The console's endpoints (docs/engine-endpoints.md): GET /xenithium/v1/status, /config, /stats, /events (SSE, built
-// on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin).
+// on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin), and with
+// Config::runtime_control GET / POST /xenithium/v1/control (admin).
 #pragma once
 
 #include <algorithm>
@@ -178,6 +179,10 @@ struct Config {
   // tools (ChatFormat::tool_call_grammar).
   bool constraint_in_prompt = true;
   int tool_grammar = 1;  // 0 off, 1 syntax (a call is well-formed; any name and values), 2 strict (offered tools, their types)
+  // The Chinese character mask for requests that send no cjk_mask (--cjk-mask-default); nullopt: the engine was given no
+  // set of ids to deny, and the field is not read.
+  enum class CjkMask : uint8_t { automatic, on, off };
+  std::optional<CjkMask> cjk_mask;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;
@@ -236,6 +241,7 @@ struct Config {
   std::string admin_token;
   bool loopback_admin = true;  // XEN_LOOPBACK_ADMIN: false = only the admin token makes an admin (a proxy on this machine)
   std::string api_keys_file;
+  bool runtime_control = false;  // XEN_RUNTIME_CONTROL: /xenithium/v1/control answers (admins); false = an unknown path
   // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed
   // before the load, as --plan prints it); null = none (the stub engine, a runtime without a plan).
   json::Value plan;

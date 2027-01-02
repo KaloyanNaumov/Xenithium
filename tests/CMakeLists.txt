@@ -32,15 +32,20 @@ xenithium_test(muse-cpu-kernels LIBS xenithium_pack)  # host CPU kernels: Muse p
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
+xenithium_test(pad-groups-host)  # the drafter's segment groups at the context limit
+xenithium_test(wires-host)  # qwen38: the error words of the waits between the cards, and the report of one that expired
+xenithium_test(flag-seq-host)  # qwen38: the numbers on the prompt path's flag lines, per line
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
 xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
+xenithium_test(han-mask LIBS xenithium_text)  # XENITHIUM_TOKENIZER_MODEL adds a checkpoint's vocabulary
 xenithium_test(chat LIBS xenithium_text)
 target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(shared-call-cancel LIBS xenithium_serve)  # a request cancelled inside a shared prefill call: the others keep their answers, no later prompt continues from its slot
 xenithium_test(server LIBS xenithium_serve)
 xenithium_test(inputs-room LIBS xenithium_serve)  # an image encoder in the KV pool's free pages: who waits, who leaves
 xenithium_test(frames LIBS xenithium_serve)  # the batch engine's frame models (speech): frames on the events, batched == alone, refusals
@@ -97,6 +102,7 @@ xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders 
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(prefix-disk LIBS xenithium_serve)  # the prefix cache disk tier: matching, locking, caps, max age
 xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
+xenithium_test(prefix-marks LIBS xenithium_serve)  # a snapshot store full of turn marks still keeps how far a long prompt was read
 xenithium_test(http-client TIMEOUT 120 LIBS xenithium_util Threads::Threads)  # util/http's request(): its timeout ends a connect and a send that would hang
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

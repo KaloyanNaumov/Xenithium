@@ -188,6 +188,11 @@ void BatchEngine::start(EventSink *sink) {
   {
     std::lock_guard<std::mutex> lk(mu_);
     stop_ = false;
+    ctl_ = Controls{};
+    ctl_.draft_tokens_limit = std::max(m_.draft_depth(1), m_.wide_depth());
+    ctl_.exchange_missing = m_.expert_exchange_missing();
+    ctl_.start = {.prefill_stall_ms = cfg_.prefill_stall_ms, .prefill_part_ms = cfg_.prefill_part_ms, .max_draft_tokens = ctl_.draft_tokens_limit};
+    ctl_.asked = ctl_.start;
   }
   thread_ = std::thread([this] { loop(); });
 }
@@ -219,6 +224,37 @@ void BatchEngine::cancel(uint64_t id) {
     cancels_.push_back(id);
   }
   cv_.notify_one();
+}
+
+std::optional<Controls> BatchEngine::controls() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return ctl_;
+}
+
+uint64_t BatchEngine::control(const ControlValues &next) {
+  uint64_t revision = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    ctl_.asked = next;
+    revision = ++ctl_.revision;
+  }
+  cv_.notify_one();
+  return revision;
+}
+
+void BatchEngine::take_control(const ControlValues &v) {
+  cfg_.prefill_stall_ms = v.prefill_stall_ms;
+  cfg_.prefill_part_ms = v.prefill_part_ms;
+  const int full = std::max(m_.draft_depth(1), m_.wide_depth());
+  draft_cap_ = !v.drafting ? 0 : v.max_draft_tokens >= full ? kNoDraftCap : v.max_draft_tokens;
+  auto drop = [&](Req &r) {  // drafts made before the change: a request that holds too many runs one row once
+    if (r.drafts.size() <= static_cast<size_t>(draft_cap_)) return;
+    r.drafts.clear(), r.tree.clear(), r.conf.clear();
+    r.lk_used = r.jf_used = false;
+  };
+  for (auto &r : active_) drop(*r);
+  for (auto &r : resume_) drop(*r);  // one paused in host memory keeps its drafts while it waits
+  m_.pause_expert_exchange(v.exchange_paused);
 }
 
 Stats BatchEngine::stats() const {
@@ -768,7 +804,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   if (!uneq) {
     // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
     // has (segments are the same size) and as fit in each one's capacity
-    sr = 1 + (N == 1 ? std::max(m_.draft_depth(1), m_.wide_depth()) : m_.draft_depth(N));  // a held wide block
+    sr = 1 + (N == 1 ? std::max(draft_depth(1), wide_depth()) : draft_depth(N));  // a held wide block
     for (size_t i : dec) {
       const Req &r = *active_[i];
       sr = std::min<int>(sr, 1 + static_cast<int>(r.drafts.size()));
@@ -1195,9 +1231,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // one depth for all (pick_depth); where that is no drafts and the model takes unequal segments, each going
   // request its own depth (pick_layout: some draft, the rest run one row)
   std::vector<int> req_depth;
-  int depth = going > 0 ? pick_depth(going_i, m_.draft_depth(going)) : 0;
+  int depth = going > 0 ? pick_depth(going_i, draft_depth(going)) : 0;
   // one going request that accepted wide_from() or more drafts drafts the wide block next
-  if (going == 1 && depth > 0 && m_.wide_from() > 0 && m_.wide_depth() > depth && wide_acc >= m_.wide_from()) depth = m_.wide_depth();
+  if (going == 1 && depth > 0 && m_.wide_from() > 0 && wide_depth() > depth && wide_acc >= m_.wide_from()) depth = wide_depth();
   explore_now_ = false;
   lay_steady_ = true;  // every request drafting after this step drafted after the last one too
   if (uneq && going > 0 && depth == 0) {
@@ -1224,6 +1260,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // proposals are still scored against the tokens that came (lk_yield) and the step's layout still fits the rows.
   if (cfg_.lookup_deep && cfg_.lookup > 0 && going > 0)
     lk_depth = std::max(lk_depth, std::min({kDepthMax, m_.step_rows_at(going) - 1, m_.seg_rows_max() - 1}));
+  lk_depth = std::min(lk_depth, draft_cap_);
   bool lk_step = cfg_.lookup > 0 && lk_depth > 0 && going > 0;
   std::vector<std::vector<int32_t>> lk_props(static_cast<size_t>(N));
   if (cfg_.lookup > 0)
@@ -1650,7 +1687,7 @@ void BatchEngine::pick_deep(const std::vector<size_t> &going, int d, std::vector
     for (size_t i : going) active_[i]->lay_deep = false;
   };
   if (N < 2 || N > kSeqMax || d < 1) return none();
-  const int dcap = std::min(kDepthMax, m_.deep_depth(N)), base = N * (1 + d);
+  const int dcap = std::min({kDepthMax, m_.deep_depth(N), draft_cap_}), base = N * (1 + d);
   if (dcap <= d || base >= R || m_.draft_pass_ms(N, d) <= 0) return none();
   if (cfg_.depth_explore > 0 && spec_steps_ % static_cast<uint64_t>(cfg_.depth_explore) == 0) return;  // (the classes keep their requests)
   auto pass_of = [&](int x) -> double {
@@ -1736,7 +1773,7 @@ void BatchEngine::pick_deep(const std::vector<size_t> &going, int d, std::vector
 std::vector<int> BatchEngine::pick_layout(const std::vector<size_t> &going) {
   const int N = static_cast<int>(going.size()), R = std::min(m_.step_rows_at(N), kHetRows);
   std::vector<int> out(static_cast<size_t>(N), 0);
-  const int dcap = std::min({kDepthMax, m_.layout_depth(N), R - N});  // the model's cap at N
+  const int dcap = std::min({kDepthMax, m_.layout_depth(N), R - N, draft_cap_});  // the model's cap at N
   if (N < 1 || N > kSeqMax || dcap <= 0) return out;
   explore_now_ = false;
   // under a drafting layout every depth_explore-th step runs plain: the plain verify's and the context accept's times
@@ -1841,6 +1878,48 @@ void BatchEngine::retire(size_t i, Finish f) {
   active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
 }
 
+void BatchEngine::wire_recover(const util::WireTimeoutError &x, std::vector<std::pair<size_t, Finish>> &done) {
+  if (x.prompt()) pf_pend_ = PfPending{};
+  const bool kept = kv_shared_ || pc_on_ || tiers_ > 1;  // r.out holds every token sent (finish())
+  int again = 0, failed = 0;
+  for (size_t i = 0; i < active_.size(); ++i) {
+    Req &r = *active_[i];
+    if (std::ranges::find(x.slots(), r.slot) == x.slots().end()) continue;
+    if (std::ranges::any_of(done, [i](const auto &d) { return d.first == i; })) continue;
+    if (r.preempt) continue;  // (it leaves its slot in this loop already, and starts again)
+    if (pc_on_) pc_evict(r.slot);
+    else if (kv_shared_) m_.kv_release(r.slot);
+    if (++r.wire_timeouts < kWireTimeoutsMax && (kept || r.generated == 0)) {
+      r.preempt = true;
+      ++again;
+      continue;
+    }
+    r.aborted = r.pc_dropped = true;
+    auto at = std::find_if(events_.rbegin(), events_.rend(), [&](const Event &ev) { return ev.id == r.id; });
+    if (at == events_.rend()) {
+      events_.emplace_back().id = r.id;
+      at = events_.rbegin();
+    }
+    Event &e = *at;  // (the tokens this loop made for it still go out)
+    e.finish = Finish::error;
+    e.error = r.wire_timeouts >= kWireTimeoutsMax ? "the waits between the cards expired " + std::to_string(r.wire_timeouts) + " times while this request ran"
+                                                  : "a wait between the cards expired, and this server keeps no tokens to compute the answer again from";
+    done.push_back({i, Finish::error});
+    ++failed;
+  }
+  std::fprintf(stderr, "engine: %d request(s) computed again after an expired wait between the cards, %d ended with an error\n", again, failed);
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.wire_recomputed += static_cast<uint64_t>(again);
+}
+
+void BatchEngine::recover_late(std::vector<std::pair<size_t, Finish>> &done) {
+  for (const auto &x : std::exchange(wire_late_, {})) wire_recover(x, done);
+}
+
+bool BatchEngine::lost_late(const Req &r) const {
+  return std::ranges::any_of(wire_late_, [&](const auto &x) { return std::ranges::find(x.slots(), r.slot) != x.slots().end(); });
+}
+
 void BatchEngine::kv_stats() {
   const int64_t pool = m_.kv_pool_tokens();
   std::lock_guard<std::mutex> lk(stats_mu_);
@@ -1879,7 +1958,13 @@ bool BatchEngine::pf_group_leave(uint64_t id) {
   if (it == pf_pend_.group.end()) return false;
   if (!pf_pend_.finished) {
     const auto ta = clock::now();
-    while (!m_.prefill_advance(std::max(1, m_.prefill_layers()))) {
+    try {
+      while (!m_.prefill_advance(std::max(1, m_.prefill_layers()))) {
+      }
+    } catch (const util::WireTimeoutError &x) {  // the call is over; the members that stay are seen to in the loop
+      wire_late_.push_back(x);
+      pf_pend_ = PfPending{};
+      return true;
     }
     pf_pend_.ms += std::chrono::duration<double, std::milli>(clock::now() - ta).count();
     ++pf_pend_.parts;
@@ -1964,7 +2049,7 @@ bool BatchEngine::host_could_hold(const Req &r) const {
 
 bool BatchEngine::pause_to_host(size_t i) {
   Req &r = *active_[i];
-  if (!pc_on_ || in_prefill_call(r) || r.pos <= 0) return false;
+  if (!pc_on_ || in_prefill_call(r) || lost_late(r) || r.pos <= 0) return false;
   pc_[static_cast<size_t>(r.slot)].tick = ++pc_tick_;  // in use now: every parked sequence yields its host pages to it
   if (!pc_host_room(r.slot, r.pos, -1, -1) || !m_.kv_move_out(r.slot, r.pos)) return false;
   inputs_drop(r.id);
@@ -2275,8 +2360,14 @@ void BatchEngine::pc_park(Req &r, Finish f) {
 // whose removal leaves the smallest gap relative to its distance from the newest (so snapshots thin out geometrically
 // away from where the sequence is: an edit near its end recomputes little, one near its start up to about its distance).
 size_t BatchEngine::pc_victim(const SlotCache &c) const {
+  const size_t k = pc_spare(c);
+  return k < c.snaps.size() ? k : 0;  // every one kept: the oldest
+}
+
+// The same, or c.snaps.size() when every one is kept.
+size_t BatchEngine::pc_spare(const SlotCache &c) const {
   const size_t n = c.snaps.size();
-  if (n <= 1) return 0;
+  if (n <= 1) return n;
   std::vector<bool> keep(n, false);
   keep[n - 1] = true;
   for (size_t i = n, marks = 0; i-- > 0 && marks < 2;)
@@ -2290,7 +2381,7 @@ size_t BatchEngine::pc_victim(const SlotCache &c) const {
     const double v = (hi - lo) / (tip - lo + 1.0);
     if (v < cost) cost = v, best = i;
   }
-  return best < n ? best : 0;  // every one kept: the oldest
+  return best;
 }
 
 // A running slot: all of them. A parked one: those its last prompt's rows are behind (a drafter: a state at p continues
@@ -2371,7 +2462,26 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
       return true;
     }
   }
-  if (!mark) return false;
+  if (!mark) {
+    // every one held is a mark: a plain snapshot takes the place of one that thinning would drop next (pc_spare: none of a slot's newest two
+    // marks, nor its newest), of the least recently used slot. Else a store full of old turns refuses every chunk's snapshot, and a prompt
+    // that is cancelled while it is read starts over from its last turn. The next chunk's snapshot then takes this one's place (above), so a
+    // full store keeps how far the prompt is, not every chunk of it.
+    int vs = -1;
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      const SlotCache &c = pc_[static_cast<size_t>(s)];
+      const size_t k = pc_spare(c);
+      if (k >= c.snaps.size() || pc_reserved(s, k, current)) continue;
+      if (vs < 0 || (s != current && (vs == current || c.tick < pc_[static_cast<size_t>(vs)].tick))) vs = s;
+    }
+    if (vs < 0) return false;
+    SlotCache &c = pc_[static_cast<size_t>(vs)];
+    const size_t k = pc_spare(c);
+    m_.snap_free(c.snaps[k].id);
+    c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
+    --pc_count_;
+    return true;
+  }
   // the snapshot slot s gives up (pc_victim; with prefix_slot_reserve the oldest unreserved one when that is reserved);
   // n = none it may give
   auto pick = [&](int s) {
@@ -2897,6 +3007,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
 void BatchEngine::loop() {
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
+  std::optional<ControlValues> change;
   log_at_ = clock::now();
   while (true) {
     const bool idle = active_.empty() && waiting_.empty() && resume_.empty();
@@ -2915,7 +3026,7 @@ void BatchEngine::loop() {
             n = m_.idle_work(kIdleBudget);
             const bool dw = disk_idle_work();
             std::lock_guard<std::mutex> l2(mu_);
-            if (stop_ || !submits_.empty() || !cancels_.empty()) break;
+            if (stop_ || !submits_.empty() || !cancels_.empty() || control_waits()) break;
             if (n <= 0 && !dw) break;
           } while (true);
           double w = lend_park_wait_s();
@@ -2925,7 +3036,7 @@ void BatchEngine::loop() {
             if (de >= 0.0 && (w < 0.0 || de < w)) w = de;
           }
           lk.lock();
-          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
+          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || control_waits(); };
           if (w < 0) {
             cv_.wait(lk, wake);
             more = false;
@@ -2937,6 +3048,13 @@ void BatchEngine::loop() {
       if (stop_) return;
       submits.swap(submits_);
       cancels.swap(cancels_);
+      if (control_waits()) change = ctl_.asked;
+    }
+    if (change) {
+      take_control(*change);
+      std::lock_guard<std::mutex> lk(mu_);
+      if (ctl_.asked == *change) ctl_.applied_revision = ctl_.revision;  // else another was asked meanwhile: the next loop's
+      change.reset();
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
     events_.clear();
@@ -2958,6 +3076,7 @@ void BatchEngine::loop() {
           if (active_[i]->id == id) {
             inputs_drop(id);
             if (pf_group_leave(id)) {
+              active_[i]->aborted = true;  // the call moved its slot on by rows the request does not count: no live state to continue
             } else if (pf_pend_.active && pf_pend_.id == id) {  // its split prefill call ends here
               m_.prefill_abort();
               pf_pend_.active = false;
@@ -3049,6 +3168,7 @@ void BatchEngine::loop() {
       r.tier = tier;
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
+      m_.deny_slot(slot, r.params.deny_tokens);
       m_.steer_begin(slot, r.id, r.params, r.resumed ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
       m_.frame_begin(slot, r.params);
       if (!r.resumed) r.cached = static_cast<size_t>(start);  // preempted inside its prompt: its first token comes from this prefill
@@ -3160,6 +3280,7 @@ void BatchEngine::loop() {
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
       }
       r->slot = slot;
+      m_.deny_slot(slot, r->params.deny_tokens);
       m_.steer_begin(slot, r->id, r->params, {});
       m_.frame_begin(slot, r->params);
       r->tier = tier;
@@ -3185,6 +3306,11 @@ void BatchEngine::loop() {
     StepHistogram step_add;
     uint64_t prompt_add = 0, gen_add = 0, computed_add = 0;
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
+    // Before a prompt call or a step can run on the slots of a shared call that was lost as a cancelled member left it.
+    recover_late(done);
+    const auto leaves = [&](size_t i) {  // it gives its slot back at the end of this loop: no further call for it
+      return active_[i]->preempt || std::ranges::any_of(done, [i](const auto &d) { return d.first == i; });
+    };
 
     // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
     //    admitted); sized to the stall budget while other requests decode
@@ -3194,6 +3320,7 @@ void BatchEngine::loop() {
       bool decoding = false;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
+        if (leaves(i)) continue;
         if (r.prefilled == r.prompt.size()) {
           decoding |= r.next >= 0;
           continue;
@@ -3278,7 +3405,7 @@ void BatchEngine::loop() {
             const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
             m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
             m_.want_draft_cands(r.slot, wants_draft_cands(r));
-            r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
+            r.drafts = m_.first_drafts(r.slot, pk[0].tok, draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
             drafts_in_vocab(r);
@@ -3331,6 +3458,7 @@ void BatchEngine::loop() {
       // a prompt's input work runs in parts of about part_ms while others decode, else whole
       const double part_ms = prefill_part_budget_ms();
       const double inputs_budget_ms = decoding ? part_ms : 0;
+      try {  // (util::WireTimeoutError: this call's requests are computed again; body not re-indented)
       if (pf_hold) {
       } else if (in_pend_) {
         inputs_part(inputs_budget_ms);  // the next part of a prompt's input work (the call starts in a later loop)
@@ -3428,7 +3556,7 @@ void BatchEngine::loop() {
           if (whole(r, n)) {
             std::vector<size_t> cand;
             for (size_t k = 0; k < active_.size(); ++k)
-              if (k != i && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
+              if (k != i && !leaves(k) && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
             std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
               const Req &x = *active_[a], &y = *active_[b];
               const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
@@ -3559,18 +3687,21 @@ void BatchEngine::loop() {
         complete(i, n, depth, rows_lp, fit, t0, dsec(clock::now() - t0).count() * 1e3, 1);
         }
       }
+      } catch (const util::WireTimeoutError &x) {
+        wire_recover(x, done);
+      }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;
     }
 
     // 4. one decode step over every request with a token to feed
-    {
+    try {  // (util::WireTimeoutError: the step's requests are computed again)
       std::vector<size_t> dec;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         const bool finished = std::any_of(done.begin(), done.end(), [&](const auto &d) { return d.first == i; });
         // a request whose prompt completed above joins this step: its first token went out
         // early and its first drafts were made for this step.
-        if (!finished && r.prefilled == r.prompt.size() && r.next >= 0 &&
+        if (!finished && !r.preempt && r.prefilled == r.prompt.size() && r.next >= 0 &&
             !std::any_of(events_.begin(), events_.end(), [&](const Event &e) { return e.id == r.id; }))
           dec.push_back(i);
       }
@@ -3707,7 +3838,10 @@ void BatchEngine::loop() {
         }
         publish_early(now);
       }
+    } catch (const util::WireTimeoutError &x) {
+      wire_recover(x, done);
     }
+    recover_late(done);  // (a preempted member's call)
 
     // 5. retire (highest index first so the others stay valid), stats, hand off; the preempted requests leave
     //    their slots for resume_ (the same pass, so every index stays valid)
@@ -3762,8 +3896,10 @@ void BatchEngine::loop() {
     }
     if (kv_shared_) kv_stats();
     if (pc_on_) pc_stats();
+    const auto wire_timeouts = m_.wire_timeouts();
     {
       std::lock_guard<std::mutex> lk(stats_mu_);
+      stats_.wire_timeouts.assign(wire_timeouts.begin(), wire_timeouts.end());
       ++stats_.steps;
       stats_.prompt_tokens += prompt_add;
       stats_.prompt_tokens_computed += computed_add;

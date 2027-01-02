@@ -133,7 +133,7 @@ Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
     for (void *p : {(void *)k.res, (void *)k.xn, (void *)k.logits, (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step,
-                    (void *)k.wire.error, k.sel_scratch, (void *)k.tiles})
+                    ext_words_ ? nullptr : (void *)k.wire.error, k.sel_scratch, (void *)k.tiles})
       if (p) fab_.release(p);
   for (const bf16 *one : embed_one_)
     if (one) fab_.release(const_cast<bf16 *>(one));
@@ -186,7 +186,7 @@ void Head::set_mode(HeadMode m, int tiles) {
   tiles_ = tiles;
 }
 
-void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits) {
+void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits, TokenDeny *deny) {
   auto &q = fab_.compute(c);
   Events &e = ev_[c];
   if (mode_ == HeadMode::int8 && !lm8_.empty()) e.lm = kernels::dense_gemm(q, rows, x, lm8_[c], logits);
@@ -194,16 +194,18 @@ void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits) {
   e.selmax = e.sel = e.rescore = e.lm;
   if (mode_ == HeadMode::rescore) {
     Card &k = cards_[c];
+    if (deny) deny->apply(c, logits, rows);  // a denied id must not take a tile
     e.sel = kernels::head_select_tiles(q, logits, vpc_, rows, vpc_, tiles_, k.sel_scratch, k.tiles, &e.selmax);
     e.rescore = kernels::dense_gemm_tiles(q, rows, x, lm8_[c], logits, k.tiles, tiles_ * kernels::head_select_parts(vpc_));
   }
   // after every GEMM (including the rescore patch) and before the pick
   if (soft_cap_ > 0.f || soft_mult_ != 1.f) e.soft = softcap(q, logits, rows * vpc_, soft_cap_, soft_mult_);
+  if (deny) deny->apply(c, logits, rows);  // after the rescore (its int8 rows rewrote the tiles) and the cap (it maps -inf to -cap)
 }
 
 void Head::lm_pick(int rows) {
   const size_t C = cards_.size();
-  for (size_t c = 0; c < C; ++c) lm_run(c, rows, cards_[c].xn, cards_[c].logits);
+  for (size_t c = 0; c < C; ++c) lm_run(c, rows, cards_[c].xn, cards_[c].logits, deny_);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);
@@ -235,6 +237,19 @@ uint32_t Head::wire_error(int c) {
   uint32_t e = 0;
   if (cards_[static_cast<size_t>(c)].wire.error) fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
   return e;
+}
+
+void Head::set_wires(int c, uint32_t *word, WireBufs &bufs) {
+  const size_t i = static_cast<size_t>(c);
+  if (cards_.size() < 2) return;
+  ext_words_ = true;
+  Card &k = cards_[i];
+  if (k.wire.error) fab_.release(k.wire.error);
+  k.wire.error = word;
+  bufs.mailbox(i, k.wire.inbox, kPickWireInboxBytes);
+  bufs.zero(i, k.wire.step, sizeof(int32_t));
+  bufs.zero(i, k.res, static_cast<size_t>(rows_) * static_cast<size_t>(hidden_) * 2);
+  bufs.zero(i, k.xn, static_cast<size_t>(rows_) * static_cast<size_t>(hidden_) * 2);
 }
 
 }  // namespace xenithium::arch::qwen35

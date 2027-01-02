@@ -71,6 +71,7 @@ struct Options {
   int prefill_chunk = 0;  // 0 = the arch's
   double prefill_stall_ms = 100;
   double prefill_part_ms = -1;  // -1 = the arch's
+  std::string prefill_long_parts = "auto";  // qwen38: long prompts beside decoding in whole chunks run in parts (auto | on | off; auto = four cards)
   int prefill_merge = 16;  // qwen35: the waiting prompts one prefill call may carry; 1 = one each
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8
@@ -198,6 +199,8 @@ struct Options {
   int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
   int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
   std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
+  int cjk_mask = 0;  // requests can be held to answers without Han characters (text/han_mask.hpp): builds the set of those token ids
+  std::string cjk_mask_default = "auto";  // server::Config::cjk_mask, for requests that send no cjk_mask: auto | on | off
   // The most ms a request's grammar may take to match per generated token (core::BatchConfig::grammar_match) and per mask
   // in the grammar check (server::Config::grammar_match); 0 = no bound. The default is of the order of a decode step on
   // the cards (13-17 ms measured on Qwen3.8 Flash-Next, four B70, 1-4 streams), which a grammar past it adds again to
@@ -239,6 +242,7 @@ struct Options {
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
   std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback callers only
+  bool runtime_control = false;  // GET / POST /xenithium/v1/control: an admin changes the engine while it serves
   bool loopback_admin = true;  // a program of this machine is an admin without the token; false = the token only (a proxy here)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none

@@ -17,6 +17,7 @@ namespace {
 constexpr int kMaxDepth = 24;  // frames per configuration (nesting)
 constexpr int kMaxWs = 32;  // whitespace bytes per run
 constexpr int kMaxNumDigits = 24;  // digits per number part
+constexpr size_t kMaxNodes = 50000;  // compiled nodes per schema
 constexpr int kMaxLits = 64;  // literals per enum / const set, properties per object
 constexpr size_t kMaxAlternatives = 256;  // schemas per anyOf / oneOf
 // Live configurations of a state: one per alternative until the bytes tell them apart, so nested anyOf lists multiply
@@ -72,6 +73,7 @@ class Compiler {
   std::string err;
 
   int add(Node n) {
+    if (nodes_.size() >= kMaxNodes) return fail("the schema is too large (an object's properties count once per anyOf / oneOf alternative beside them)");
     nodes_.push_back(std::move(n));
     return static_cast<int>(nodes_.size()) - 1;
   }
@@ -106,7 +108,8 @@ class Compiler {
                       " (a forced tool call has one per tool: send fewer tools)");
         Node n;
         n.k = K::union_;
-        for (const auto &b : a->arr) n.branches.push_back(compile(b, depth + 1));
+        const bool object_rules = s.get("properties") || s.get("required") || s.get("additionalProperties");
+        for (const auto &b : a->arr) n.branches.push_back(object_rules ? compile(with_branch(s, k, b), depth + 1) : compile(b, depth + 1));
         return add(std::move(n));
       }
     if (const json::Value *a = s.get_array("allOf")) {
@@ -162,17 +165,45 @@ class Compiler {
     return 0;
   }
 
-  int compile_ref(const std::string &ref, int depth) {
-    if (const auto it = refs_.find(ref); it != refs_.end()) return it->second;
-    const json::Value *v = nullptr;
-    for (const char *pre : {"#/$defs/", "#/definitions/"}) {
-      const std::string p = pre;
-      if (ref.rfind(p, 0) == 0) {
-        const json::Value *defs = root_.get_object(p.substr(2, p.size() - 3));
-        v = defs ? defs->get(ref.substr(p.size())) : nullptr;
+  // An object schema with anyOf / oneOf beside its own properties, for one branch: both hold, so the branch's properties
+  // and required names join the schema's. A property both describe takes the branch's description (a variant's tag).
+  json::Value with_branch(const json::Value &s, const std::string &keyword, const json::Value &branch) {
+    const json::Value *b = &branch;
+    for (int hops = 0; b && b->is_object() && b->get_string("$ref"); ++hops) b = hops < kMaxDepth ? resolve(*b->get_string("$ref")) : nullptr;
+    json::Value out = s;
+    out.erase(keyword);
+    if (b && b->is_bool() && b->b) return out;
+    if (!b || !b->is_object()) return fail(keyword + " next to properties: a branch is not an object schema"), out;
+    for (const auto &[key, rule] : b->obj) {
+      json::Value *had = out.get(key);
+      if (key == "properties" && had && had->is_object() && rule.is_object()) {
+        for (const auto &[name, sub] : rule.obj) had->set(name, sub);
+      } else if (key == "required" && had && had->is_array() && rule.is_array()) {
+        for (const auto &x : rule.arr)
+          if (std::none_of(had->arr.begin(), had->arr.end(), [&](const json::Value &h) { return h.str == x.str; })) had->push(x);
+      } else if (key == "additionalProperties" && had && had->is_bool() && !had->b) {
+        // stays false
+      } else if (had && key != "title" && key != "description" && !(key == "additionalProperties" && rule.is_bool() && !rule.b) && json::dump(*had) != json::dump(rule)) {
+        return fail(keyword + " next to properties: a branch has another '" + key + "'"), out;
+      } else {
+        out.set(key, rule);
       }
     }
-    if (ref == "#") v = &root_;
+    return out;
+  }
+
+  // What a "$ref" names, or null.
+  const json::Value *resolve(const std::string &ref) const {
+    if (ref == "#") return &root_;
+    for (const std::string defs : {"$defs", "definitions"})
+      if (const std::string head = "#/" + defs + "/"; ref.rfind(head, 0) == 0)
+        if (const json::Value *d = root_.get_object(defs)) return d->get(ref.substr(head.size()));
+    return nullptr;
+  }
+
+  int compile_ref(const std::string &ref, int depth) {
+    if (const auto it = refs_.find(ref); it != refs_.end()) return it->second;
+    const json::Value *v = resolve(ref);
     if (!v) return fail("$ref '" + ref + "' does not resolve (only #, #/$defs/X and #/definitions/X)");
     // a placeholder first, so a recursive reference resolves to this node
     const int id = add(Node{});
@@ -275,8 +306,8 @@ struct Frame {
   uint16_t a = 0;  // obj: chosen property (O_KEY_DONE / O_VALUE), 0xffff = an additional key; arr: items; str: chars; num: digits; lit / key: position
   uint16_t b = 0;  // obj: next property index (ordered); str: 1 = a key string of the object below
   uint16_t pad = 0;
-  uint32_t pad2 = 0;  // no implicit padding: frames are compared and hashed as bytes
-  uint64_t m = 0;  // lit / key: candidate mask
+  uint32_t at = 0;  // a free key: its bytes so far (no implicit padding: frames are compared and hashed as bytes)
+  uint64_t m = 0;  // lit / key: candidate mask; a free key: the declared names it may still become
 };
 static_assert(sizeof(Frame) == 24, "Frame has no padding bytes");
 
@@ -407,7 +438,10 @@ struct Grammar {
     } else if (p.t == F_ARR) {
       const Node &n = nodes[p.node];
       p.ph = A_AFTER;
-      if (n.min_items > 0 || n.max_items >= 0) p.a = static_cast<uint16_t>(std::min<int>(p.a + 1, 65535));
+      if (n.min_items > 0 || n.max_items >= 0) {
+        // without maxItems a count past minItems changes nothing: kept there, so later items meet the states of earlier ones
+        p.a = static_cast<uint16_t>(std::min<int64_t>(p.a + 1, n.max_items >= 0 ? 65535 : n.min_items));
+      }
     }
     c.ws = 0;
     out.add(c);
@@ -451,6 +485,8 @@ struct Grammar {
       f.t = F_STR;
       f.node = 3;
       f.b = 1;
+      // never a declared name: its value would escape the name's own schema, and a required one would still be due
+      f.m = n.props.size() >= 64 ? ~0ull : (1ull << n.props.size()) - 1;
       out.add(k);
     }
   }
@@ -585,6 +621,9 @@ struct Grammar {
             if (b == '"') {
               if (bounded && f.a < n.min_len) return;
               if (f.b == 1) {  // a free key: the object below takes it
+                const Node &o = nodes[c.f[c.depth - 2].node];
+                for (size_t i = 0; i < o.props.size(); ++i)
+                  if (((f.m >> i) & 1) && o.props[i].name.size() == f.at) return;
                 --c.depth;
                 c.top().ph = O_KEY_DONE;
                 c.ws = 0;
@@ -597,7 +636,16 @@ struct Grammar {
             if (b < 0x20) return;
             if (bounded && (b & 0xC0) != 0x80) {  // a new character
               if (n.max_len >= 0 && f.a >= n.max_len) return;
-              f.a = static_cast<uint16_t>(std::min<int>(f.a + 1, 65535));
+              // without maxLength a length past minLength changes nothing: kept there (one state, one mask)
+              f.a = static_cast<uint16_t>(std::min<int64_t>(f.a + 1, n.max_len >= 0 ? 65535 : n.min_len));
+            }
+            if (f.m) {  // a free key that is still the start of a declared name
+              const Node &o = nodes[c.f[c.depth - 2].node];
+              uint64_t keep = 0;
+              for (size_t i = 0; b != '\\' && i < o.props.size(); ++i)
+                if (((f.m >> i) & 1) && o.props[i].name.size() > f.at && static_cast<uint8_t>(o.props[i].name[f.at]) == b) keep |= 1ull << i;
+              f.m = keep;
+              f.at = keep ? f.at + 1 : 0;
             }
             if (b == '\\') f.ph = S_ESC;
             out.add(c);
@@ -754,6 +802,8 @@ struct ConstraintVocab::Impl {
   // the tokens without a quote, backslash or control byte (free inside a plain string), as a mask,
   // and the trie of the others
   std::vector<uint64_t> plain;
+  std::vector<uint16_t> chars;  // per id: the characters it adds to a string (its bytes that are no UTF-8 continuation)
+  int longest = 0;  // the most of them
   std::vector<TNode> s_nodes;
   std::vector<std::pair<uint8_t, uint32_t>> s_edges;
   std::vector<int32_t> s_tok_ids;
@@ -809,6 +859,7 @@ std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &t
   m.eos = eos;
   m.bytes.assign(static_cast<size_t>(model_vocab), {});
   m.plain.assign(static_cast<size_t>((model_vocab + 63) / 64), 0);
+  m.chars.assign(static_cast<size_t>(model_vocab), 0);
   std::vector<std::pair<std::string, int32_t>> all, special;
   const int32_t n = std::min<int64_t>(tok.vocab_size(), model_vocab);
   for (int32_t id = 0; id < n; ++id) {
@@ -817,7 +868,10 @@ std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &t
     tok.decode_piece(id, s, false);
     if (s.empty()) continue;
     bool plain = true;
-    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20;
+    int chars = 0;
+    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20, chars += (ch & 0xC0) != 0x80;
+    m.chars[static_cast<size_t>(id)] = static_cast<uint16_t>(std::min(chars, 65535));
+    m.longest = std::max(m.longest, chars);
     if (plain) m.plain[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63);
     else special.push_back({s, id});
     all.push_back({s, id});
@@ -874,7 +928,14 @@ class Spec final : public core::ConstraintSpec {
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }
 
   // The mask of a state, cached by its configurations.
-  std::shared_ptr<const Mask> mask(const ConfigSet &set, bool &computed) const {
+  std::shared_ptr<const Mask> mask(const ConfigSet &state, bool &computed) const {
+    ConfigSet shorter;
+    if (std::ranges::any_of(state, [&](const Config &c) { return same_length(c) >= 0; }))
+      for (Config c : state) {
+        if (const int n = same_length(c); n >= 0) c.top().a = static_cast<uint16_t>(n);
+        shorter.add(c);
+      }
+    const ConfigSet &set = shorter.empty() ? state : shorter;
     std::string key;
     for (const auto &c : set) c.key(key);
     {
@@ -904,20 +965,39 @@ class Spec final : public core::ConstraintSpec {
   }
 
  private:
+  // A string's length where no token can tell it from a shorter one: the shortest such length, so that a long string
+  // with maxLength meets one mask and not one per character. -1: the length stays.
+  int same_length(const Config &c) const {
+    if (c.done || c.depth == 0) return -1;
+    const Frame &f = c.f[c.depth - 1];
+    if (f.t != F_STR) return -1;
+    const Node &n = g_.nodes[f.node];
+    const int64_t reach = vocab().longest;
+    if (n.max_len < 0 || n.max_len - f.a < reach) return -1;  // (without maxLength Grammar::feed keeps the count at minLength)
+    const int same = f.a >= n.min_len ? static_cast<int>(n.min_len) : n.min_len - f.a > reach ? 0 : f.a;
+    return same == f.a ? -1 : same;
+  }
+
   Mask compute(const ConfigSet &set) const {
     const auto &V = vocab();
     Mask m{.bits = std::vector<uint64_t>(static_cast<size_t>((V.vocab + 63) / 64), 0)};
     auto allow = [&](int32_t id) { m.bits[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63); };
-    // A plain string (no length bounds, not in an escape): every plain token keeps it; walk only the
-    // tokens with a quote / backslash / control byte.
+    // Inside a string (not in an escape) every plain token that fits its maxLength keeps it; walk only the tokens with a
+    // quote / backslash / control byte.
+    int64_t room = -1;  // the characters the string still takes
     bool plain = set.size() == 1 && !set[0].done && set[0].depth > 0;
     if (plain) {
       const Frame &f = set[0].f[set[0].depth - 1];
       const Node &n = g_.nodes[f.node];
-      plain = f.t == F_STR && f.ph == S_NORMAL && n.min_len == 0 && n.max_len < 0;
+      plain = f.t == F_STR && f.ph == S_NORMAL;
+      room = n.max_len < 0 ? INT64_MAX : n.max_len - f.a;
     }
     if (plain) {
-      m.bits = V.plain;
+      if (room >= V.longest) m.bits = V.plain;
+      else
+        for (size_t w = 0; w < V.plain.size(); ++w)
+          for (uint64_t b = V.plain[w]; b; b &= b - 1)
+            if (const size_t id = w * 64 + static_cast<size_t>(std::countr_zero(b)); V.chars[id] <= room) m.bits[w] |= b & -b;
       m.complete = walk(set, V.s_nodes, V.s_edges, V.s_tok_ids, allow);
     } else {
       m.complete = walk(set, V.nodes, V.edges, V.tok_ids, allow);
