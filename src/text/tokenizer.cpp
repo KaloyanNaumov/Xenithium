@@ -306,35 +306,11 @@ bool decode_base64(std::string_view s, std::string &out) {
   return true;
 }
 
-// End of the alternatives ' ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+' at c[i] inside the piece [i, hi), or 0 (the tail of
-// kFlintWords and kJoyaiWords).
-size_t match_punct_space(const char32_t *c, size_t hi, size_t i) {
-  const char32_t x = c[i];
-  // ' ?[\p{P}\p{S}]+[\r\n]*'
-  {
-    size_t j = hi + 1;
-    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
-    else if (uni::is_punct_symbol(x)) j = i;
-    if (j <= hi) {
-      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
-      while (j < hi && is_nl(c[j])) ++j;
-      return j;
-    }
-  }
-  if (!uni::is_space(x)) return 0;
-  // \s*[\r\n]+ | \s+(?!\S) | \s+
-  size_t k = i;
-  while (k < hi && uni::is_space(c[k])) ++k;
-  for (size_t q = k; q > i; --q)
-    if (is_nl(c[q - 1])) return q;
-  if (k == hi || k - 1 == i) return k;
-  return k - 1;
-}
-
-// End of kFlintWords' match at c[i] inside the piece [i, hi) (the regex sees only the piece), or 0 when nothing matches
-// there (every alternative consumes at least one code point, so 0 is never a real end). Alternatives in order, each with
-// the backtracking its quantifiers imply (leftmost-first, as a backtracking regex engine matches).
-size_t match_cased_words(const char32_t *c, size_t hi, size_t i) {
+// End of kFlintWords' (or, muse=true, kMuseSplitPattern's) match at c[i] inside the piece [i, hi) (the regex sees only
+// the piece), or 0 when nothing matches there (every alternative consumes at least one code point, so 0 is never a real
+// end). Alternatives in order, each with the backtracking its quantifiers imply (leftmost-first, as a backtracking
+// regex engine matches).
+size_t match_flint(const char32_t *c, size_t hi, size_t i, bool muse = false) {
   auto A = [&](size_t k) { return k < hi && uni::is_case_lead(c[k]); };
   auto B = [&](size_t k) { return k < hi && uni::is_case_tail(c[k]); };
   // (?i:'s|'t|'re|'ve|'m|'ll|'d)? after a word ending at e
@@ -380,42 +356,32 @@ size_t match_cased_words(const char32_t *c, size_t hi, size_t i) {
   if (lead && i + 1 < hi)
     if (size_t e = word2(i + 1)) return e;
   if (size_t e = word2(i)) return e;
-  return 0;
-}
-size_t match_flint(const char32_t *c, size_t hi, size_t i) {
-  if (const size_t e = match_cased_words(c, hi, i)) return e;
-  return match_punct_space(c, hi, i);
-}
-
-// ---- Muse Glimmer's pre-tokenizer (llama.cpp pre-type GPT4O): OpenAI's o200k expression, its alternatives
-// tried in order at each position:
-//   the two cased-word alternatives of kFlintWords (match_cased_words)
-//   \p{N}{1,3}
-//    ?[^\s\p{L}\p{N}]+[\r\n/]*
-//   \s*[\r\n]+ | \s+(?!\S) | \s+
-// End of the match at c[i] in c[0, n). A code point that no alternative takes is a piece of its own.
-size_t match_o200k(const char32_t *c, size_t n, size_t i) {
-  if (const size_t e = match_cased_words(c, n, i)) return e;
-  const char32_t x = c[i];
-  if (uni::is_number(x)) {
-    size_t e = i + 1;
-    while (e < n && e < i + 3 && uni::is_number(c[e])) ++e;
+  if (muse && uni::is_number(x)) {  // Muse: \p{N}{1,3}
+    size_t e = i;
+    while (e < hi && e < i + 3 && uni::is_number(c[e])) ++e;
     return e;
   }
-  auto other = [&](size_t k) { return k < n && !uni::is_space(c[k]) && !uni::is_letter(c[k]) && !uni::is_number(c[k]); };
-  const size_t lead = x == U' ' && other(i + 1) ? 1 : 0;
-  if (other(i + lead)) {
-    size_t e = i + lead;
-    while (other(e)) ++e;
-    while (e < n && (is_nl(c[e]) || c[e] == U'/')) ++e;
-    return e;
+  // Flint: ' ?[\p{P}\p{S}]+[\r\n]*'; Muse: ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+  {
+    size_t j = hi + 1;
+    auto other = [&](char32_t ch) {
+      return muse ? (!uni::is_space(ch) && !uni::is_letter(ch) && !uni::is_number(ch)) : uni::is_punct_symbol(ch);
+    };
+    if (x == U' ' && i + 1 < hi && other(c[i + 1])) j = i + 1;
+    else if (other(x)) j = i;
+    if (j <= hi) {
+      while (j < hi && other(c[j])) ++j;
+      while (j < hi && (is_nl(c[j]) || (muse && c[j] == U'/'))) ++j;
+      return j;
+    }
   }
-  if (!uni::is_space(x)) return i + 1;
+  if (!uni::is_space(x)) return 0;
+  // \s*[\r\n]+ | \s+(?!\S) | \s+
   size_t k = i;
-  while (k < n && uni::is_space(c[k])) ++k;
+  while (k < hi && uni::is_space(c[k])) ++k;
   for (size_t q = k; q > i; --q)
     if (is_nl(c[q - 1])) return q;
-  if (k == n || k - 1 == i) return k;
+  if (k == hi || k - 1 == i) return k;
   return k - 1;
 }
 
@@ -424,6 +390,30 @@ size_t match_o200k(const char32_t *c, size_t n, size_t i) {
 // escapes \r \n are accepted too).
 constexpr std::string_view kJoyaiWords =
     R"x([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)x";
+
+// End of the alternatives ' ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+' at c[i] inside the piece [i, hi), or 0 (kJoyaiWords' tail).
+size_t match_punct_space(const char32_t *c, size_t hi, size_t i) {
+  const char32_t x = c[i];
+  // ' ?[\p{P}\p{S}]+[\r\n]*'
+  {
+    size_t j = hi + 1;
+    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
+    else if (uni::is_punct_symbol(x)) j = i;
+    if (j <= hi) {
+      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
+      while (j < hi && is_nl(c[j])) ++j;
+      return j;
+    }
+  }
+  if (!uni::is_space(x)) return 0;
+  // \s*[\r\n]+ | \s+(?!\S) | \s+
+  size_t k = i;
+  while (k < hi && uni::is_space(c[k])) ++k;
+  for (size_t q = k; q > i; --q)
+    if (is_nl(c[q - 1])) return q;
+  if (k == hi || k - 1 == i) return k;
+  return k - 1;
+}
 
 // End of kJoyaiWords' match at c[i] inside the piece [i, hi), or 0 (as match_flint).
 size_t match_joyai(const char32_t *c, size_t hi, size_t i) {
@@ -447,13 +437,13 @@ size_t match_joyai(const char32_t *c, size_t hi, size_t i) {
   return match_punct_space(c, hi, i);
 }
 
-// Piece ends of the Flint (or joyai-llm: words = match_joyai) pre-tokenizer over c[0, n), in order.
-void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends, size_t (*match_words)(const char32_t *, size_t, size_t) = match_flint) {
+// Piece ends of the Flint (or the joyai-llm) pre-tokenizer over c[0, n), in order.
+void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends, bool joyai = false) {
   // Split 3 over one piece [lo, hi): matches, and the gaps between them as pieces of their own.
   auto words = [&](size_t lo, size_t hi) {
     size_t gap = lo;
     for (size_t i = lo; i < hi;) {
-      const size_t e = match_words(c, hi, i);
+      const size_t e = joyai ? match_joyai(c, hi, i) : match_flint(c, hi, i);
       if (!e) {
         ++i;
         continue;
@@ -1185,7 +1175,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
   }
   if (flint) {
     std::vector<size_t> ends;
-    flint_pieces(cps.data(), cps.size(), ends, joyai ? match_joyai : match_flint);
+    flint_pieces(cps.data(), cps.size(), ends, joyai);
     size_t i = 0;
     for (size_t j : ends) {
       if (ascii) {
@@ -1201,7 +1191,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
   }
   if (muse) {  // one Split over the whole text (Muse Glimmer), not the Flint three-stage sequence
     for (size_t i = 0; i < cps.size();) {
-      size_t j = match_o200k(cps.data(), cps.size(), i)  /* Muse's split is the o200k expression */;
+      size_t j = match_flint(cps.data(), cps.size(), i, true);
       if (j <= i) j = i + 1;  // defensive: every alternative consumes at least one code point
       if (ascii) {
         bpe(text.substr(i, j - i), out);
