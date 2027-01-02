@@ -797,6 +797,8 @@ class BatchEngine final : public Engine {
   void wire_recover(const util::WireTimeoutError &x, std::vector<std::pair<size_t, Finish>> &done);
   static constexpr int kWireTimeoutsMax = 8;  // 1 to 4 s each
   std::vector<util::WireTimeoutError> wire_late_;  // thrown where no stage of the loop handles it (a request left a shared call)
+  void recover_late(std::vector<std::pair<size_t, Finish>> &done);  // wire_recover for each of them
+  [[nodiscard]] bool lost_late(const Req &r) const;  // r's slot was in such a call: its state must not be kept
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). While a prefill call of the
   // youngest is under way and host memory could take it, the request that needs the pages sits the step out instead: the
@@ -804,8 +806,8 @@ class BatchEngine final : public Engine {
   // serve ends with length (appended to done). Returns the requests that decode this step.
   std::vector<size_t> kv_ensure(const std::vector<size_t> &cand, std::vector<std::pair<size_t, Finish>> &done);
   void preempt_now(size_t i);  // mark + release the pages (+ abort its split prefill)
-  // preempt_now, but the pages go to host memory; false (nothing changed): no room there, or a prefill call of its is
-  // under way.
+  // preempt_now, but the pages go to host memory; false (nothing changed): no room there, a prefill call of its is
+  // under way, or one was lost (lost_late).
   [[nodiscard]] bool pause_to_host(size_t i);
   [[nodiscard]] bool in_prefill_call(const Req &r) const;  // a call of its runs in parts now: its pages cannot move
   // Host memory has room for r's whole prompt, the parked sequences there given up for it.

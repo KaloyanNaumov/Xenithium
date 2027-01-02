@@ -1,7 +1,8 @@
 // Xenithium · a wait between the cards expired in a model call (no SYCL).
 //
 // The sums of that call may hold rows that never arrived, so nothing it produced counts. The model throws this after it
-// has readied its wires again and marked the slots: the batch engine ends the requests on `slots` and goes on with the rest.
+// has readied its wires again and marked the slots: the batch engine computes the requests on `slots` again
+// and goes on with the rest.
 #pragma once
 
 #include <stdexcept>

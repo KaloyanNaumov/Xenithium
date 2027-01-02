@@ -1875,6 +1875,14 @@ void BatchEngine::wire_recover(const util::WireTimeoutError &x, std::vector<std:
   stats_.wire_recomputed += static_cast<uint64_t>(again);
 }
 
+void BatchEngine::recover_late(std::vector<std::pair<size_t, Finish>> &done) {
+  for (const auto &x : std::exchange(wire_late_, {})) wire_recover(x, done);
+}
+
+bool BatchEngine::lost_late(const Req &r) const {
+  return std::ranges::any_of(wire_late_, [&](const auto &x) { return std::ranges::find(x.slots(), r.slot) != x.slots().end(); });
+}
+
 void BatchEngine::kv_stats() {
   const int64_t pool = m_.kv_pool_tokens();
   std::lock_guard<std::mutex> lk(stats_mu_);
@@ -1992,7 +2000,7 @@ bool BatchEngine::host_could_hold(const Req &r) const {
 
 bool BatchEngine::pause_to_host(size_t i) {
   Req &r = *active_[i];
-  if (!pc_on_ || in_prefill_call(r) || r.pos <= 0) return false;
+  if (!pc_on_ || in_prefill_call(r) || lost_late(r) || r.pos <= 0) return false;
   pc_[static_cast<size_t>(r.slot)].tick = ++pc_tick_;  // in use now: every parked sequence yields its host pages to it
   if (!pc_host_room(r.slot, r.pos, -1, -1) || !m_.kv_move_out(r.slot, r.pos)) return false;
   inputs_drop(r.id);
@@ -3214,6 +3222,11 @@ void BatchEngine::loop() {
     StepHistogram step_add;
     uint64_t prompt_add = 0, gen_add = 0, computed_add = 0;
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
+    // Before a prompt call or a step can run on the slots of a shared call that was lost as a cancelled member left it.
+    recover_late(done);
+    const auto leaves = [&](size_t i) {  // it gives its slot back at the end of this loop: no further call for it
+      return active_[i]->preempt || std::ranges::any_of(done, [i](const auto &d) { return d.first == i; });
+    };
 
     // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
     //    admitted); sized to the stall budget while other requests decode
@@ -3223,6 +3236,7 @@ void BatchEngine::loop() {
       bool decoding = false;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
+        if (leaves(i)) continue;
         if (r.prefilled == r.prompt.size()) {
           decoding |= r.next >= 0;
           continue;
@@ -3458,7 +3472,7 @@ void BatchEngine::loop() {
           if (whole(r, n)) {
             std::vector<size_t> cand;
             for (size_t k = 0; k < active_.size(); ++k)
-              if (k != i && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
+              if (k != i && !leaves(k) && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
             std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
               const Req &x = *active_[a], &y = *active_[b];
               const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
@@ -3743,7 +3757,7 @@ void BatchEngine::loop() {
     } catch (const util::WireTimeoutError &x) {
       wire_recover(x, done);
     }
-    for (const auto &x : std::exchange(wire_late_, {})) wire_recover(x, done);
+    recover_late(done);  // (a preempted member's call)
 
     // 5. retire (highest index first so the others stay valid), stats, hand off; the preempted requests leave
     //    their slots for resume_ (the same pass, so every index stays valid)

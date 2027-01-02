@@ -959,6 +959,7 @@ class FakeModel final : public core::StepModel {
   // call's parts, steps and verifies each count); fault_all: every one.
   std::set<int> faults;
   std::atomic<bool> fault_all{false};
+  bool fault_rushed = false;  // the next shared call run to its end mid-call (a member left it) is hit
   int calls = 0;
   std::array<core::WireTimeouts, 1> wire_counts{{{"fake", 0}}};
   std::span<const core::WireTimeouts> wire_timeouts() const override { return wire_counts; }
@@ -1040,7 +1041,10 @@ class FakeModel final : public core::StepModel {
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
-    if (!many_.empty() && pend_done_ > 0 && layers >= split_layers) ++merge_rushed;  // run to its end mid-call
+    if (!many_.empty() && pend_done_ > 0 && layers >= split_layers) {  // run to its end mid-call
+      ++merge_rushed;
+      if (std::exchange(fault_rushed, false)) faults.insert(calls + 1);
+    }
     pend_steps_ = steps;
     pend_done_ += layers;
     if (part_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(part_us));
@@ -8557,6 +8561,60 @@ void test_wire_timeouts() {
       const Out many = run(u, {2, 9, 30, 31, 47});
       expect(complete(many) && many.toks == ref.toks, tag + "five calls hit, two in a row: every output is the same");
     }
+  for (const int depth : {0, 3}) {  // a member of a shared call is cancelled, the call runs to its end for the others, and a wait expires there
+    FakeModel fm(5, 1024, 256, V);
+    fm.pool_pages = 512;
+    fm.depth = depth;
+    fm.split_layers = 64;
+    fm.merge_max = 8;
+    fm.fault_rushed = true;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_merge = 8;
+    bc.prefill_part_ms = 1e-6;  // every call beside decoding in parts of one layer
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 900;
+    e.submit(1, prompt_of(0, 6), p);
+    fm.step_hold.arm();
+    bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
+    p.max_tokens = 10;
+    for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+    fm.part_hold.arm();
+    fm.step_hold.release();
+    held = held && fm.part_hold.wait_held(std::chrono::seconds(10));
+    e.cancel(3);
+    fm.part_hold.release();
+    {
+      std::unique_lock<std::mutex> lk(c.mu);
+      c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return c.fin.count(2) && c.fin.count(4); });
+    }
+    const core::Stats st = e.stats();
+    e.cancel(1);
+    e.stop();
+    const auto alone = [&](int seed, int len) {
+      FakeModel f1(1, 1024, 256, V);
+      core::BatchConfig b1;
+      b1.eos_ids = {0};
+      b1.log_interval_s = 0;
+      core::BatchEngine e1(f1, b1);
+      Collect c1;
+      e1.start(&c1);
+      e1.submit(1, prompt_of(seed, len), p);
+      c1.wait(1);
+      e1.stop();
+      return c1.toks[1];
+    };
+    const bool same = c.toks[2] == alone(30, 60) && c.toks[4] == alone(32, 100);
+    expect(held && fm.merge_rushed == 1 && fm.errors == 0 && st.wire_recomputed == 2 && same,
+           "expired waits: in a shared call that ends early for a cancelled member (depth " + std::to_string(depth) + "): the others are computed again before their next call (" +
+               std::to_string(st.wire_recomputed) + " requests, " + std::to_string(fm.errors) + " calls on a lost slot, tokens " + (same ? "equal" : "differ") + ")");
+  }
   {  // only the failed call's requests: one prompt call beside three running answers
     FakeModel fm(4, 256, 64, V);
     fm.pool_pages = 128;
