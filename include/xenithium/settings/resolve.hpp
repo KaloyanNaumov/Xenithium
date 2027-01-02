@@ -60,6 +60,15 @@ struct Resolved {
 
 [[nodiscard]] Resolved resolve(const ResolveInput &in);
 
+// The max context of a start where no layer and no flag set it, when the catalog's default is past the model's limit
+// (a speech model's talker positions): the limit, and the line the start prints. nullopt = the default stands. The
+// resolver and the server's flags-only start both apply it.
+struct ContextFit {
+  int64_t context = 0;
+  std::string note{};
+};
+[[nodiscard]] std::optional<ContextFit> context_for_unset(const Profile &p);
+
 // The calling process's environment, as ResolveInput::environment.
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> process_environment();
 

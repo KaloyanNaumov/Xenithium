@@ -700,6 +700,7 @@ class FakeModel final : public core::StepModel {
     return id;
   }
   int snap_save(int s) override {
+    if (!snap_savable(s)) ++snap_errors, ++errors;
     if (hist_.at(static_cast<size_t>(s)).size() % static_cast<size_t>(align) != 0) ++snap_errors, ++errors;
     int used = 0, id = -1;
     for (size_t i = 0; i < fsnaps.size(); ++i) {
@@ -712,17 +713,96 @@ class FakeModel final : public core::StepModel {
     ++saves;
     return id;
   }
+  // prefill_saves_only: a state decode steps wrote cannot be saved (StepModel::snap_savable)
+  bool prefill_saves_only = false;
+  std::map<int, size_t> prefill_end_;  // the slot's positions behind its last prefill call, restore or import
+  bool snap_savable(int s) const override {
+    const auto end = prefill_end_.find(s);
+    return !prefill_saves_only || (end != prefill_end_.end() && end->second == hist_.at(static_cast<size_t>(s)).size());
+  }
+  // Disk checkpoints (StepModel::snap_disk_*): the snapshot's tokens, then the drafter's rows behind them.
+  bool disk_snaps = false, disk_import_fails = false;
+  std::string snap_disk_key() const override { return disk_snaps ? "fake" : ""; }
+  size_t snap_disk_bytes(int, int64_t pos) const override { return static_cast<size_t>(pos) * 2 * sizeof(int32_t); }
+  bool snap_disk_export(int s, int id, int64_t pos, uint8_t *dst, size_t bytes) override {
+    const FSnap &f = fsnaps.at(static_cast<size_t>(id));
+    if (!f.used || f.slot != s || static_cast<int64_t>(f.hist.size()) != pos || bytes != snap_disk_bytes(s, pos) || !rows_match(s, f.hist)) ++errors, ++snap_errors;
+    std::vector<int32_t> drows = in_host(s) ? host_[static_cast<size_t>(s)].drows : drows_of(s);
+    drows.resize(f.hist.size(), -1);
+    std::memcpy(dst, f.hist.data(), bytes / 2);
+    std::memcpy(dst + bytes / 2, drows.data(), bytes / 2);
+    return true;
+  }
+  bool snap_disk_import(int s, int64_t pos, const uint8_t *src, size_t bytes) override {
+    if (disk_import_fails) return false;
+    if (bytes != snap_disk_bytes(s, pos) || (pool_pages > 0 && kv_held_tokens(s) < pos)) ++errors, ++snap_errors;
+    std::vector<int32_t> &h = hist_.at(static_cast<size_t>(s)), &d = drows_of(s);
+    h.resize(static_cast<size_t>(pos));
+    d.resize(static_cast<size_t>(pos));
+    std::memcpy(h.data(), src, bytes / 2);
+    std::memcpy(d.data(), src + bytes / 2, bytes / 2);
+    rows_of(s) = h;
+    begun_[static_cast<size_t>(s)] = true;
+    clean(s);
+    chk_.resize(hist_.size(), -1);
+    chk_[static_cast<size_t>(s)] = pos;
+    prefill_end_[s] = h.size();
+    return true;
+  }
   void snap_free(int id) override {
     if (id < 0 || id >= static_cast<int>(fsnaps.size()) || !fsnaps[static_cast<size_t>(id)].used) ++errors;
     else fsnaps[static_cast<size_t>(id)].used = false;
   }
   bool rows_match(int s, const std::vector<int32_t> &h) {
-    const auto &r = rows_of(s);
+    const HostSeq *moved = in_host(s) ? &host_[static_cast<size_t>(s)] : nullptr;
+    const auto &r = moved ? moved->rows : rows_of(s);
     if (r.size() < h.size()) return false;
     for (size_t p = 0; p < h.size(); ++p)
       if (r[p] != h[p]) return false;
     held_pages_.resize(hist_.size(), 0);
-    return pool_pages <= 0 || static_cast<size_t>(held_pages_[static_cast<size_t>(s)]) * kPage >= h.size();
+    const int held = moved ? moved->pages : held_pages_[static_cast<size_t>(s)];
+    return pool_pages <= 0 || static_cast<size_t>(held) * kPage >= h.size();
+  }
+  // Parked sequences in host memory (StepModel::kv_host_tokens): host_pages > 0 = pages of kPage tokens there. A move
+  // out takes the slot's rows with it, so a continuation without the move in finds none (an error).
+  struct HostSeq {
+    std::vector<int32_t> rows, drows;
+    int pages = 0;  // 0: not in host memory
+  };
+  int host_pages = 0, moves_out = 0, moves_in = 0;
+  std::vector<HostSeq> host_;
+  bool in_host(int s) const { return static_cast<size_t>(s) < host_.size() && host_[static_cast<size_t>(s)].pages > 0; }
+  int64_t kv_host_tokens() const override { return static_cast<int64_t>(host_pages) * kPage; }
+  int64_t kv_host_free_tokens() const override {
+    int held = 0;
+    for (const HostSeq &h : host_) held += h.pages;
+    return static_cast<int64_t>(host_pages - held) * kPage;
+  }
+  int64_t kv_host_held_tokens(int s) const override { return in_host(s) ? static_cast<int64_t>(host_[static_cast<size_t>(s)].pages) * kPage : 0; }
+  bool kv_move_out(int s, int64_t tokens) override {
+    host_.resize(hist_.size());
+    const int n = static_cast<int>((tokens + kPage - 1) / kPage);
+    if (in_host(s) || kv_held_tokens(s) < tokens || static_cast<int64_t>(rows_of(s).size()) < tokens) ++errors;
+    if (static_cast<int64_t>(n) * kPage > kv_host_free_tokens()) return false;
+    HostSeq moved{.rows = rows_of(s), .drows = drows_of(s), .pages = n};
+    moved.rows.resize(static_cast<size_t>(tokens));
+    moved.drows.resize(static_cast<size_t>(tokens), -1);
+    kv_release(s);
+    rows_of(s).clear();
+    drows_of(s).clear();
+    host_[static_cast<size_t>(s)] = std::move(moved);
+    ++moves_out;
+    return true;
+  }
+  void kv_move_in(int s, int64_t tokens) override {
+    if (!in_host(s) || kv_held_tokens(s) < tokens || static_cast<int64_t>(host_[static_cast<size_t>(s)].rows.size()) < tokens) {
+      ++errors;
+      return;
+    }
+    const HostSeq moved = std::exchange(host_[static_cast<size_t>(s)], {});
+    rows_of(s).assign(moved.rows.begin(), moved.rows.begin() + static_cast<std::ptrdiff_t>(tokens));
+    drows_of(s).assign(moved.drows.begin(), moved.drows.begin() + static_cast<std::ptrdiff_t>(tokens));
+    ++moves_in;
   }
   void snap_restore(int s, int id) override {
     const FSnap &f = fsnaps.at(static_cast<size_t>(id));
@@ -732,6 +812,7 @@ class FakeModel final : public core::StepModel {
     begun_[static_cast<size_t>(s)] = true;
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(s)] = static_cast<int64_t>(f.hist.size());
+    prefill_end_[s] = f.hist.size();
     clean(s);
     ++restores;
   }
@@ -748,18 +829,22 @@ class FakeModel final : public core::StepModel {
     const bool dst_pages = pool_pages <= 0 || static_cast<size_t>(held_pages_[static_cast<size_t>(dst)]) * kPage >= f.hist.size();
     if (!f.used || f.slot != src || dst == src || !rows_match(src, f.hist) || !dst_pages) ++errors, ++snap_errors;
     if (!tier_limits.empty() && tier_of(dst) != f.tier) ++errors, ++tier_misses;  // the engine set dst's tier at begin
-    rows_of(dst).assign(rows_of(src).begin(), rows_of(src).begin() + static_cast<std::ptrdiff_t>(std::min(rows_of(src).size(), f.hist.size())));
-    drows_of(dst).assign(drows_of(src).begin(), drows_of(src).begin() + static_cast<std::ptrdiff_t>(std::min(drows_of(src).size(), f.hist.size())));
+    const auto &src_rows = in_host(src) ? host_[static_cast<size_t>(src)].rows : rows_of(src);
+    const auto &src_drows = in_host(src) ? host_[static_cast<size_t>(src)].drows : drows_of(src);
+    rows_of(dst).assign(src_rows.begin(), src_rows.begin() + static_cast<std::ptrdiff_t>(std::min(src_rows.size(), f.hist.size())));
+    drows_of(dst).assign(src_drows.begin(), src_drows.begin() + static_cast<std::ptrdiff_t>(std::min(src_drows.size(), f.hist.size())));
     hist_.at(static_cast<size_t>(dst)) = f.hist;
     begun_[static_cast<size_t>(dst)] = true;
     clean(dst);
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(dst)] = static_cast<int64_t>(f.hist.size());
+    prefill_end_[dst] = f.hist.size();
     ++forks;
   }
   bool snap_live(int s) const override { return live_ok && !dirty(s); }
   void resume(int s) override {
     if (!live_ok || dirty(s)) ++errors, ++snap_errors;
+    if (in_host(s) || (pool_pages > 0 && rows_of(s).size() < hist_.at(static_cast<size_t>(s)).size())) ++errors, ++snap_errors;  // its KV is elsewhere
     begun_[static_cast<size_t>(s)] = true;
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(s)] = static_cast<int64_t>(hist_.at(static_cast<size_t>(s)).size());
@@ -839,6 +924,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void kv_release(int s) override {
+    if (static_cast<size_t>(s) < host_.size()) host_[static_cast<size_t>(s)] = {};
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
     held_pages_.at(static_cast<size_t>(s)) = 0;
@@ -862,6 +948,7 @@ class FakeModel final : public core::StepModel {
     return 0;
   }
   void kv_check(int s, size_t positions) {
+    if (in_host(s)) ++errors, ++kv_misses;  // a call or step on a sequence whose KV is in host memory
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
     if (positions > static_cast<size_t>(held_pages_.at(static_cast<size_t>(s))) * kPage) ++errors, ++kv_misses;
@@ -879,6 +966,7 @@ class FakeModel final : public core::StepModel {
       write_drow(s, h.size() + static_cast<size_t>(j), j + 1 < n ? t[j + 1] : next);
     }
     h.insert(h.end(), t, t + n);
+    prefill_end_[s] = h.size();
     if (inside) capture_inside(s, p0);
     if (static_cast<int64_t>(h.size()) > cap_) ++errors;
     kv_check(s, h.size());
@@ -913,6 +1001,8 @@ class FakeModel final : public core::StepModel {
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
   LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
+  bool long_parts = false;  // StepModel::prefill_long_parts: a long prompt's calls run in parts too
+  bool prefill_long_parts() const override { return long_parts; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0 || in_pend_) ++errors;
     pend_ = true;
@@ -1598,7 +1688,8 @@ void test_cands() {
     float presence = 0;
   };
   const std::vector<Cfg> cfgs = {{0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.95f, 0.0f, 32}, {1.3f, 0.9f, 0.05f, 5}, {0.5f, 1.0f, 0.0f, 1},
-                                 {1.0f, 0.8f, 0.0f, 0},  {0.8f, 1.0f, 0.0f, 20, 3}, {0.9f, 1.0f, 0.0f, 20, -1, 0.5f}};
+                                 {1.0f, 0.8f, 0.0f, 0},  {0.8f, 1.0f, 0.0f, 20, 3}, {0.9f, 1.0f, 0.0f, 20, -1, 0.5f},
+                                 {1.0f, 1.0f, 0.0f, 33}, {1.0f, 0.95f, 0.0f, 64}};
   for (int depth : {0, 3}) {
     std::vector<std::map<uint64_t, std::vector<int32_t>>> out(2);
     std::vector<int> calls(2), full(2);
@@ -1606,7 +1697,7 @@ void test_cands() {
       FakeModel fm(1, 4096, 16, V);
       fm.rich = true;
       fm.depth = depth;
-      fm.cand_T = v ? 32 : 0;
+      fm.cand_T = v ? 64 : 0;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
@@ -1636,8 +1727,8 @@ void test_cands() {
       full[static_cast<size_t>(v)] = fm.logits_calls;
       expect(fm.errors == 0, "cands: no model misuse (depth " + std::to_string(depth) + (v ? ", candidates)" : ", full rows)"));
     }
-    expect(out[0].size() == 21 && out[0] == out[1],
-           "cands: 21 seeded sampled requests (top_k 1-32, top_p, min_p, nothing-finite rows) == the full-row path, depth " + std::to_string(depth));
+    expect(out[0].size() == 27 && out[0] == out[1],
+           "cands: 27 seeded sampled requests (top_k 1-64, top_p, min_p, nothing-finite rows) == the full-row path, depth " + std::to_string(depth));
     expect(calls[0] == 0 && calls[1] > 0 && full[1] < full[0],
            "cands: the candidate path served the eligible steps (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
                std::to_string(full[1]) + "), depth " + std::to_string(depth));
@@ -1752,10 +1843,10 @@ int cands_of(const std::vector<float> &row, int V, int T, std::vector<int32_t> &
 // engine with a constraint on candidate rows == on full rows (greedy and sampled, plain and speculative steps, a
 // constraint that waits for a token first), and serves those steps from the candidates.
 void test_masked_cands() {
-  const int V = 4096, T = 32;
-  {
+  const int V = 4096;
+  for (const int T : {32, 64}) {
     std::mt19937_64 rng(42);
-    int exact = 0, total = 0, wrong = 0, exact_sel = 0;
+    int exact = 0, total = 0, wrong = 0, exact_sel = 0, undecided = 0;
     std::string first;
     std::vector<float> row(static_cast<size_t>(V));
     std::vector<int32_t> ids, fid;
@@ -1781,7 +1872,7 @@ void test_masked_cands() {
       core::SamplingParams p;
       const int sk = (it / 24) % 5;
       p.temperature = sk == 0 ? 0.0f : sk == 1 ? 0.7f : 1.1f;
-      p.top_k = sk == 0 ? 0 : sk == 2 ? 1 : sk == 3 ? 32 : 20;
+      p.top_k = sk == 0 ? 0 : sk == 2 ? 1 : sk == 3 ? T : 20;
       p.top_p = sk == 4 ? 0.8f : 1.0f;
       p.min_p = sk == 1 ? 0.05f : 0.0f;
       p.has_seed = true;
@@ -1805,6 +1896,8 @@ void test_masked_cands() {
               if (first.empty()) first = "selected: row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
             }
           }
+        } else {
+          ++undecided;
         }
       }
       const int n = cands_of(row, V, T, ids, vals);
@@ -1818,15 +1911,15 @@ void test_masked_cands() {
         if (first.empty()) first = "row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
       }
     }
-    expect(wrong == 0 && exact > total / 5 && exact_sel > exact,
-           "masked cands: every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
-               " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
+    expect(wrong == 0 && exact > total / 5 && exact_sel > exact && undecided == 0,
+           "masked cands (T " + std::to_string(T) + "): every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
+               " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact, " + std::to_string(undecided) + " undecided; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
   }
   struct Cfg {
     float t, top_p, min_p;
     int top_k;
   };
-  const std::vector<Cfg> cfgs = {{0.0f, 1.0f, 0.0f, 0}, {0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.9f, 0.0f, 32}, {0.6f, 1.0f, 0.05f, 1}};
+  const std::vector<Cfg> cfgs = {{0.0f, 1.0f, 0.0f, 0}, {0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.9f, 0.0f, 32}, {0.6f, 1.0f, 0.05f, 1}, {1.0f, 0.95f, 0.0f, 64}};
   const std::vector<int> densities = {500, 30, 0};
   for (int depth : {0, 3}) {
     // the token the waiting constraints wait for: the 8th of an unconstrained run of the first request
@@ -1856,7 +1949,7 @@ void test_masked_cands() {
       FakeModel fm(1, 4096, 16, V);
       fm.rich = true;
       fm.depth = depth;
-      fm.cand_T = v ? T : 0;
+      fm.cand_T = v ? 64 : 0;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
@@ -4392,6 +4485,65 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     std::string err;
     expect(!text::compile_json_constraint(s, false, cv, -1, err) && err.find("pattern") != std::string::npos, label + ": pattern is refused with a reason");
   }
+  // one anyOf branch per tool (the schema of tool_choice "required"): every branch is offered, or the list is refused
+  for (const int tools : {32, 33, 256, 257}) {
+    std::string branches;
+    for (int i = 0; i < tools; ++i)
+      branches += std::string(i ? "," : "") + R"({"properties":{"name":{"type":"string","enum":["tool_)" + std::to_string(i) + R"("]}},"required":["name"]})";
+    json::Value s;
+    json::parse(R"({"type":"array","items":{"type":"object","anyOf":[)" + branches + "]}}", s);
+    std::string err;
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    if (tools > 256) {
+      expect(!spec && err.find("anyOf") != std::string::npos, label + ": anyOf with " + std::to_string(tools) + " alternatives is refused with a reason");
+      continue;
+    }
+    int offered = 0;
+    for (int i = 0; spec && i < tools; ++i) {
+      const auto r = text::walk_constraint(*spec, tok.encode(R"([{"name":"tool_)" + std::to_string(i) + R"("}])"));
+      offered += r.first_rejected < 0 && r.complete;
+    }
+    expect(offered == tools, label + ": every one of " + std::to_string(tools) + " anyOf alternatives is offered (" + std::to_string(offered) + ")" + (spec ? "" : ": " + err));
+  }
+  // nested lists multiply: n objects, each with a name of n constants under a common prefix, keep n x n alternatives open.
+  // All are offered, or the constraint fails with the reason; none is dropped unsaid
+  for (const int n : {20, 32, 33}) {
+    std::string outer;
+    for (int i = 0; i < n; ++i) {
+      std::string names;
+      for (int j = 0; j < n; ++j) names += std::string(j ? "," : "") + R"({"const":"tool_)" + std::to_string(i) + "_" + std::to_string(j) + "\"}";
+      outer += std::string(i ? "," : "") + R"({"type":"object","properties":{"name":{"anyOf":[)" + names + R"(]}},"required":["name"]})";
+    }
+    json::Value s;
+    json::parse("{\"anyOf\":[" + outer + "]}", s);
+    std::string err;
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    const std::string what = label + ": nested anyOf, " + std::to_string(n) + " x " + std::to_string(n);
+    expect(spec != nullptr, what + " compiles " + err);
+    if (!spec) continue;
+    if (n * n > 1024) {
+      auto c = spec->start();
+      for (const int32_t id : tok.encode(R"({"name":"tool_)")) c->accept(id);
+      const bool unconstrained = !c->allowed();
+      expect(unconstrained && c->failed() && c->failure().find("1024") != std::string::npos, what + ": too many open at once, the constraint fails naming the limit");
+      continue;
+    }
+    int offered = 0;
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j) {
+        const auto r = text::walk_constraint(*spec, tok.encode(R"({"name":"tool_)" + std::to_string(i) + "_" + std::to_string(j) + R"("})"));
+        offered += r.first_rejected < 0 && r.complete;
+      }
+    expect(offered == n * n, what + ": every name is offered (" + std::to_string(offered) + ")");
+  }
+  // a $ref that reaches itself before any value starts would be followed forever
+  for (const char *text : {R"({"$ref":"#"})", R"({"anyOf":[{"$ref":"#"},{"type":"null"}]})",
+                           R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"type":"array","items":{"$ref":"#/$defs/a"}})"}) {
+    json::Value s;
+    json::parse(text, s);
+    std::string err;
+    expect(!text::compile_json_constraint(s, false, cv, -1, err) && err.find("$ref") != std::string::npos, label + ": refused with a reason: " + text);
+  }
   {  // whitespace runs are capped (a greedy model cannot stall on spaces)
     json::Value s;
     json::parse(R"({"type":"object"})", s);
@@ -6906,6 +7058,60 @@ void test_chat_special_markup() {
   });
 }
 
+// Muse's template states a reasoning effort in every prompt, xhigh when none is given. With thinking off the prompt states
+// the lowest, whatever switched it off and whatever effort came along, unless the request has tools; with thinking on the
+// request's effort stands.
+void test_muse_effort_thinking_off() {
+  const std::string tokdir = write_tokenizer_dir(true);
+  std::ofstream(std::filesystem::path(tokdir) / "chat_template.jinja")
+      << "{{ reasoning_effort | default('xhigh', true) }}|{% for m in messages %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}";
+  text::Tokenizer tok;
+  std::string err, note;
+  const bool loaded = tok.load(tokdir, err);
+  const auto chat = text::open_chat_format("muse_glimmer", tokdir, "jinja", &note);
+  std::filesystem::remove_all(tokdir);
+  expect(loaded && chat != nullptr, "server: Muse effort: tokenizer and template (" + err + note + ")");
+  if (!loaded || !chat) return;
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.arch = "muse_glimmer"; });
+  const struct {
+    const char *fields, *effort;
+  } cases[] = {
+      {"", "xhigh"},
+      {",\"reasoning_effort\":\"high\"", "high"},
+      {",\"enable_thinking\":false", "low"},
+      {",\"thinking\":{\"type\":\"disabled\"}", "low"},
+      {",\"chat_template_kwargs\":{\"enable_thinking\":false}", "low"},
+      {",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"none\"}", "low"},
+      {",\"reasoning_effort\":\"none\"", "low"},
+      {",\"enable_thinking\":false,\"tools\":null", "low"},
+      {",\"enable_thinking\":false,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"now\",\"parameters\":{\"type\":\"object\"}}}]", "xhigh"},
+  };
+  for (const auto &cs : cases) {
+    int status = 0;
+    post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":4" + std::string(cs.fields) + "}", &status);
+    std::string prompt;
+    {
+      std::lock_guard<std::mutex> lk(rec.mu);
+      if (!rec.got.empty())
+        for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+    }
+    expect(status == 200 && prompt.starts_with(std::string(cs.effort) + "|"),
+           "server: Muse, request {" + std::string(cs.fields) + " } states effort " + cs.effort + " (status " + std::to_string(status) + ", prompt \"" +
+               prompt.substr(0, 40) + "\")");
+  }
+}
+
 // --thinking: a chat request that chooses neither enable_thinking nor reasoning_effort (absent or null) gets the
 // launch's default; one that chooses either keeps its own choice, so on qwen4 an effort never meets a conflicting
 // default. Each case's prompt equals the prompt of a request that states the expected choice itself.
@@ -8017,6 +8223,307 @@ void test_kv_lend_park() {
   expect(lru.ok && lru.st.lend_pressure_drops == 1 && lru.held_a < kv.held_a && lru.errors == 0, "kv lend pressure lru: the parked sequence is dropped first");
   expect(idle.ok && idle.st.lend_pressure_drops == 0 && idle0.ok && idle0.st.lend_pressure_drops == 1,
          "kv lend pressure idle: only a sequence parked past the grace is dropped");
+}
+
+// Parked sequences in host memory (StepModel::kv_move_out / kv_move_in): six chats take turns over a pool that holds
+// about two of them. With room in host memory every turn continues its own chat as over a pool that holds them all;
+// without it the evicted chats are read again; the replies are the same everywhere.
+void test_kv_host_pool() {
+  constexpr int kChats = 6, kTurns = 4, kWholePool = 1024, kSmallPool = 96;  // pages of FakeModel::kPage tokens
+  struct Run {
+    std::vector<std::vector<int32_t>> replies;
+    core::Stats st;
+    int errors = 0, moves_out = 0, moves_in = 0;
+    bool ok = true;
+  };
+  auto run = [&](int pool_pages, int host_pages, bool live, int depth) {
+    FakeModel fm(kChats + 2, 2048, 16, kVocab);
+    fm.rows_max = kChats + 2;  // the engine runs no more slots than a step has rows: a slot per chat and two spare
+    fm.pool_pages = pool_pages, fm.host_pages = host_pages, fm.snap_cap = 64, fm.depth = depth;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_live = live;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 20;
+    Run r;
+    std::vector<std::vector<int32_t>> chats;
+    for (int k = 0; k < kChats; ++k) chats.push_back(prompt_of(k, 200));
+    uint64_t id = 0;
+    auto ask = [&](const std::vector<int32_t> &prompt) {
+      e.submit(++id, prompt, p);
+      r.ok &= c.wait(static_cast<size_t>(id), 30);
+      std::lock_guard<std::mutex> lk(c.mu);
+      r.replies.push_back(c.toks[id]);
+      return r.replies.back();
+    };
+    for (int turn = 0; turn < kTurns; ++turn) {
+      for (int k = 0; k < kChats; ++k) {
+        std::vector<int32_t> &chat = chats[static_cast<size_t>(k)];
+        const std::vector<int32_t> reply = ask(chat);
+        chat.insert(chat.end(), reply.begin(), reply.end());
+        const std::vector<int32_t> next = prompt_of(100 + kChats * turn + k, 17);
+        chat.insert(chat.end(), next.begin(), next.end());
+      }
+      if (turn > 0) continue;
+      // another chat from the head of chat 0, which is in host memory by now: a copy into another slot
+      std::vector<int32_t> branch = prompt_of(0, 100);
+      const std::vector<int32_t> tail = prompt_of(77, 60);
+      branch.insert(branch.end(), tail.begin(), tail.end());
+      ask(branch);
+    }
+    r.st = e.stats();
+    e.stop();
+    r.errors = fm.errors, r.moves_out = fm.moves_out, r.moves_in = fm.moves_in;
+    return r;
+  };
+  for (const bool live : {false, true})
+    for (const int depth : {0, 3}) {
+      const std::string name = std::string("kv host pool, ") + (live ? "live resumes" : "snapshots") + ", depth " + std::to_string(depth) + ": ";
+      const Run whole = run(kWholePool, 0, live, depth), dropped = run(kSmallPool, 0, live, depth), moved = run(kSmallPool, kWholePool, live, depth),
+                tight = run(kSmallPool, kSmallPool, live, depth);
+      expect(whole.ok && dropped.ok && moved.ok && tight.ok && whole.errors + dropped.errors + moved.errors + tight.errors == 0,
+             name + "every request ends, no model misuse");
+      expect(dropped.replies == whole.replies && moved.replies == whole.replies && tight.replies == whole.replies, name + "the replies are the same");
+      expect(moved.st.prefix_hits == whole.st.prefix_hits && dropped.st.prefix_hits < whole.st.prefix_hits,
+             name + "every turn continues as over a pool that holds them all (" + std::to_string(moved.st.prefix_hits) + " prompt tokens; dropped: " +
+                 std::to_string(dropped.st.prefix_hits) + ")");
+      expect(moved.moves_out > 0 && moved.moves_in > 0 && moved.st.kv_host_moves_out == static_cast<uint64_t>(moved.moves_out) && moved.st.kv_host_drops == 0,
+             name + "moved out and back, none dropped");
+      expect(moved.st.prefix_forks > 0 && moved.st.kv_host_moves_in > static_cast<uint64_t>(moved.moves_in), name + "a fork reads its source in host memory");
+      expect(tight.st.kv_host_drops > 0 && tight.st.kv_host_used_tokens <= tight.st.kv_host_tokens, name + "a full host pool drops its oldest sequences");
+      expect(dropped.st.kv_host_moves_out == 0 && dropped.st.kv_host_tokens == 0, name + "no host pool, no moves");
+    }
+}
+
+// What `body` writes to stderr (the engine's log).
+template <class Body>
+std::string stderr_of(Body &&body) {
+  std::FILE *file = std::tmpfile();
+  if (!file) return {};
+  std::fflush(stderr);
+  const int saved = ::dup(STDERR_FILENO);
+  ::dup2(::fileno(file), STDERR_FILENO);
+  body();
+  std::fflush(stderr);
+  ::dup2(saved, STDERR_FILENO);
+  ::close(saved);
+  std::rewind(file);
+  std::string text;
+  for (int ch = 0; (ch = std::fgetc(file)) != EOF;) text.push_back(static_cast<char>(ch));
+  std::fclose(file);
+  return text;
+}
+
+// Disk checkpoints (BatchConfig::prefix_disk_dir) across a restart: a second engine over a fresh model continues what the
+// first one wrote, and every reply is the one of a run without a cache.
+void test_prefix_disk_tier() {
+  namespace fs = std::filesystem;
+  constexpr int kPrompt = 100;  // tokens
+  const fs::path base = fs::temp_directory_path() / ("xen-test-prefix-disk-tier-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  using Prompts = std::vector<std::vector<int32_t>>;
+  struct Run {
+    Prompts replies;
+    core::Stats st;
+    bool ok = true;
+  };
+  // the prompts one after the other on a fresh engine; its checkpoints are on disk when this returns
+  auto run = [&](FakeModel &fm, const std::string &dir, const Prompts &prompts, bool live, std::optional<double> cap_gib = std::nullopt) {
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_disk_gib = cap_gib;
+    bc.prefix_cache = !dir.empty();
+    bc.prefix_live = live;
+    bc.prefix_disk_dir = dir;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 12;
+    Run r;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      e.submit(i + 1, prompts[i], p);
+      r.ok &= c.wait(i + 1, 30);
+      std::lock_guard<std::mutex> lk(c.mu);
+      r.replies.push_back(c.toks[i + 1]);
+    }
+    r.st = e.stats();
+    e.stop();
+    return r;
+  };
+  auto model = [](bool disk) {
+    auto fm = std::make_unique<FakeModel>(1, 2048, 16, kVocab);
+    fm->snap_cap = 16, fm->disk_snaps = disk;
+    return fm;
+  };
+  auto cold = [&](const Prompts &prompts) { return run(*model(false), "", prompts, false).replies; };
+  auto then = [](std::vector<int32_t> a, const std::vector<int32_t> &b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+  };
+  auto files = [](const fs::path &dir) { return std::ranges::count_if(fs::directory_iterator(dir), [](const auto &f) { return f.path().extension() == ".bin"; }); };
+  const std::vector<int32_t> first = prompt_of(0, kPrompt), more = prompt_of(5, 30);
+
+  {
+    const std::string dir = (base / "restart").string();
+    const auto before = model(true), after = model(true);
+    const Run wrote = run(*before, dir, {first}, false);
+    const Prompts next = {then(then(first, wrote.replies[0]), more)};
+    const Run read = run(*after, dir, next, false);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 1 && read.st.prefix_hits == kPrompt && read.replies == cold(next),
+           "prefix disk tier: after a restart the next turn continues from disk (" + std::to_string(read.st.prefix_hits) + " tokens), the same reply");
+  }
+  {  // a checkpoint over the cap is not written, and the log says so without a debug switch
+    const std::string dir = (base / "small-cap").string();
+    constexpr double kCapGib = 200.0 / (1ull << 30);  // 200 bytes: under the 800 of the prompt's state
+    const auto fm = model(true);
+    Run r;
+    const std::string log = stderr_of([&] { r = run(*fm, dir, {first}, false, kCapGib); });
+    expect(r.ok && files(dir) == 0 && log.find("a prompt of 100 tokens is not kept") != std::string::npos && log.find("XEN_PREFIX_CACHE_DISK_GIB") != std::string::npos,
+           "prefix disk tier: a checkpoint over the cap is refused, and the log names the prompt and the setting");
+  }
+  {  // image ids are numbered anew by every server: the same ids name another image after a restart
+    const std::string dir = (base / "images").string();
+    std::vector<int32_t> with_image = first;
+    for (int i = 20; i < 30; ++i) with_image[static_cast<size_t>(i)] = kVocab + i;
+    const auto before = model(true), after = model(true);
+    const Run wrote = run(*before, dir, {with_image}, false), read = run(*after, dir, {then(with_image, more)}, false);
+    expect(wrote.ok && read.ok && files(dir) == 0 && read.st.prefix_disk_restores == 0, "prefix disk tier: a prompt with an image is not kept on disk");
+  }
+  for (const bool prefill_only : {false, true}) {  // the finished reply's state, where the model can save it
+    const std::string dir = (base / ("live-" + std::to_string(prefill_only))).string(), name = std::string("prefix disk tier, live resumes, ") +
+                            (prefill_only ? "saves only behind a prefill: " : "saves after any step: ");
+    const auto before = model(true), after = model(true);
+    before->prefill_saves_only = after->prefill_saves_only = prefill_only;
+    const Run wrote = run(*before, dir, {first}, true);
+    const Run read = run(*after, dir, {then(then(first, wrote.replies[0]), more)}, true);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 1 && (read.st.prefix_hits > kPrompt) == !prefill_only,
+           name + std::to_string(read.st.prefix_hits) + " tokens from disk, no model misuse");
+  }
+  {  // the only slot holds a shorter prefix in RAM; restoring the longer one from disk fails after the slot was cleared
+    const std::string dir = (base / "unreadable").string();
+    const auto before = model(true), after = model(true);
+    after->disk_import_fails = true;
+    std::vector<int32_t> shorter(first.begin(), first.begin() + 60);
+    shorter.push_back(first[60] + 1);
+    const Prompts next = {shorter, then(first, more)};
+    const Run wrote = run(*before, dir, {first}, false), read = run(*after, dir, next, false);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 0 && read.replies == cold(next),
+           "prefix disk tier: a checkpoint that does not restore leaves the request to the other slots or a full read");
+  }
+  fs::remove_all(base);
+}
+
+// Preempted requests in host memory: a pool too small for the running requests moves the youngest one's KV out, and it
+// continues on its slot where it stopped. Every output == the request alone, and with room for all of them no prompt or
+// output token is computed twice; a small host pool pauses some and recomputes the others.
+void test_kv_preempt_to_host() {
+  constexpr int kRequests = 8, kSlots = 4, kSmallPool = 40, kRoomyHost = 256, kTightHost = 20;  // pages of FakeModel::kPage tokens
+  constexpr int kPromptTokens[kRequests] = {5, 40, 17, 90, 3, 61, 120, 33};
+  struct Setup {
+    int slots = kSlots, pool_pages = kSmallPool, host_pages = 0, depth = 0, split_layers = 0;
+    bool sampled = false;
+  };
+  struct Run {
+    std::map<uint64_t, std::vector<int32_t>> replies;
+    core::Stats st;
+    int errors = 0, moves_out = 0, moves_in = 0, aborts = 0;
+    bool ok = false;
+  };
+  auto run = [&](const Setup &u) {
+    FakeModel fm(u.slots, 256, 16, kVocab);
+    fm.pool_pages = u.pool_pages, fm.host_pages = u.host_pages, fm.snap_cap = 64, fm.depth = u.depth, fm.split_layers = u.split_layers;
+    fm.long_parts = u.split_layers > 0;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    if (u.split_layers > 0) bc.prefill_part_ms = 0.001;  // every prompt call beside a decode step runs in parts
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < kRequests; ++i) {
+      core::SamplingParams p;
+      p.temperature = u.sampled ? 0.8f : 0.0f;
+      p.has_seed = u.sampled;
+      p.seed = 7 + static_cast<uint64_t>(i);
+      p.ignore_eos = true;
+      p.max_tokens = 60 + 11 * i;
+      e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, kPromptTokens[i]), p);
+    }
+    Run r;
+    r.ok = c.wait(kRequests, 60);
+    e.stop();
+    r.replies = c.toks, r.st = e.stats();
+    r.errors = fm.errors, r.moves_out = fm.moves_out, r.moves_in = fm.moves_in, r.aborts = fm.split_aborts;
+    return r;
+  };
+  const Setup setups[] = {{}, {.sampled = true}, {.depth = 3}, {.split_layers = 4}, {.depth = 3, .split_layers = 4}};
+  int split_aborts = 0;
+  for (const Setup &u : setups) {
+    const std::string name = "kv preempt to host (depth " + std::to_string(u.depth) + (u.sampled ? ", sampled" : "") + (u.split_layers > 0 ? ", split calls" : "") + "): ";
+    auto with = [&](int slots, int pool_pages, int host_pages) {
+      Setup v = u;
+      v.slots = slots, v.pool_pages = pool_pages, v.host_pages = host_pages;
+      return run(v);
+    };
+    const Run alone = with(1, 0, 0), recomputed = with(kSlots, kSmallPool, 0), paused = with(kSlots, kSmallPool, kRoomyHost), tight = with(kSlots, kSmallPool, kTightHost);
+    expect(alone.ok && recomputed.ok && paused.ok && tight.ok && alone.errors + recomputed.errors + paused.errors + tight.errors == 0,
+           name + "every request ends, no step on a sequence in host memory");
+    expect(recomputed.replies == alone.replies && paused.replies == alone.replies && tight.replies == alone.replies, name + "every output == the request alone");
+    expect(paused.st.preemptions_paused > 0 && recomputed.st.preemptions > 0 && recomputed.st.preemptions_paused == 0,
+           name + std::to_string(paused.st.preemptions_paused) + " of " + std::to_string(paused.st.preemptions) + " preemptions paused; without a host pool none of " +
+               std::to_string(recomputed.st.preemptions));
+    if (u.split_layers > 0) split_aborts += recomputed.aborts;
+    // (a request preempted before its first prompt row has nothing to move: it is admitted again)
+    expect(paused.aborts == 0 && paused.st.prompt_tokens_computed == alone.st.prompt_tokens_computed &&
+               recomputed.st.prompt_tokens_computed > alone.st.prompt_tokens_computed,
+           name + "nothing is computed twice (" + std::to_string(paused.st.prompt_tokens_computed) + " prompt rows; recomputed: " +
+               std::to_string(recomputed.st.prompt_tokens_computed) + "), no prefill call dropped");
+    expect(paused.st.kv_host_moves_out == static_cast<uint64_t>(paused.moves_out) && paused.moves_in > 0 && paused.st.prompt_tokens == alone.st.prompt_tokens &&
+               paused.st.ttft.count == kRequests && paused.st.running == 0 && paused.st.waiting == 0,
+           name + "stats: the moves, one prompt and one TTFT sample per request, nothing left");
+  }
+  expect(split_aborts > 0, "kv preempt to host: the split cases preempt inside a prefill call (without a host pool " + std::to_string(split_aborts) + " calls dropped)");
+}
+
+// Cancels of running and paused requests: each ends once, and a paused one's slot and host pages serve later requests.
+void test_kv_preempt_to_host_cancel() {
+  constexpr int kRequests = 6;
+  FakeModel fm(4, 256, 16, kVocab);
+  fm.pool_pages = 40, fm.host_pages = 256, fm.snap_cap = 64, fm.step_us = 200;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.ignore_eos = true;
+  p.max_tokens = 1000;
+  for (int i = 0; i < kRequests; ++i) e.submit(static_cast<uint64_t>(50 + i), prompt_of(i, 30), p);
+  for (int ms = 0; ms < 5000 && e.stats().preemptions_paused == 0; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const uint64_t paused = e.stats().preemptions_paused;
+  for (int i = 0; i < kRequests; ++i) e.cancel(static_cast<uint64_t>(50 + i));
+  const bool ended = c.wait(kRequests, 20);
+  p.max_tokens = 20;
+  for (int i = 0; i < kRequests; ++i) e.submit(static_cast<uint64_t>(80 + i), prompt_of(20 + i, 100), p);
+  const bool served = c.wait(2 * kRequests, 20);
+  e.stop();
+  const core::Stats st = e.stats();
+  expect(paused > 0 && ended && served && fm.errors == 0 && st.running == 0 && st.waiting == 0,
+         "kv preempt to host: cancels end running and paused requests (" + std::to_string(paused) + " paused), the slots serve the next ones");
 }
 
 void test_kv_pool() {
@@ -10283,6 +10790,10 @@ int main() {
   test_prefill_merge();
   test_kv_pool();
   test_kv_lend_park();
+  test_kv_host_pool();
+  test_prefix_disk_tier();
+  test_kv_preempt_to_host();
+  test_kv_preempt_to_host_cancel();
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
@@ -10316,6 +10827,7 @@ int main() {
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();
+  test_muse_effort_thinking_off();
   test_steering(dir);
   test_cached_usage(dir);
   test_prepare(dir);

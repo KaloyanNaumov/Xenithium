@@ -1,5 +1,6 @@
 #include "xenithium/util/http.hpp"
 
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -38,6 +39,48 @@ void wait_ready(int fd, short ev, std::chrono::steady_clock::time_point deadline
   }
 }
 
+// connect() held to the request's deadline: started non-blocking, waited for, and the socket set back to the blocking
+// mode the rest of the request expects. false = `why` says what went wrong.
+bool connect_by(int fd, const addrinfo &a, std::chrono::steady_clock::time_point deadline, std::string &why) {
+  const int flags = ::fcntl(fd, F_GETFL);
+  if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    why = std::strerror(errno);
+    return false;
+  }
+  if (::connect(fd, a.ai_addr, a.ai_addrlen) != 0) {
+    if (errno != EINPROGRESS && errno != EINTR) {
+      why = std::strerror(errno);
+      return false;
+    }
+    pollfd p{fd, POLLOUT, 0};
+    for (;;) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+      const int r = left > 0 ? ::poll(&p, 1, static_cast<int>(std::min<long long>(left, 1 << 30))) : 0;
+      if (r > 0) break;
+      if (r == 0) {
+        why = "timeout";
+        return false;
+      }
+      if (errno != EINTR) {
+        why = std::strerror(errno);
+        return false;
+      }
+    }
+    int err = 0;
+    socklen_t len = sizeof err;
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) err = errno;
+    if (err != 0) {
+      why = std::strerror(err);
+      return false;
+    }
+  }
+  if (::fcntl(fd, F_SETFL, flags) != 0) {
+    why = std::strerror(errno);
+    return false;
+  }
+  return true;
+}
+
 std::string dechunk(const std::string &b) {
   std::string out;
   size_t p = 0;
@@ -55,7 +98,8 @@ std::string dechunk(const std::string &b) {
 
 }  // namespace
 
-Response request(const std::string &method, const std::string &url, const std::string &body, double timeout_s) {
+Response request(const std::string &method, const std::string &url, const std::string &body, double timeout_s,
+                 const std::string &content_type) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
   if (url.rfind("http://", 0) != 0) fail("only http:// URLs: " + url);
   const size_t hs = 7, ps = url.find('/', hs);
@@ -73,8 +117,7 @@ Response request(const std::string &method, const std::string &url, const std::s
   for (addrinfo *a = res; a; a = a->ai_next) {
     s.fd = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
     if (s.fd < 0) continue;
-    if (::connect(s.fd, a->ai_addr, a->ai_addrlen) == 0) break;
-    last = std::strerror(errno);
+    if (connect_by(s.fd, *a, deadline, last)) break;
     ::close(s.fd);
     s.fd = -1;
   }
@@ -82,12 +125,13 @@ Response request(const std::string &method, const std::string &url, const std::s
   if (s.fd < 0) fail("connect " + hostport + ": " + last);
 
   std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + hostport + "\r\nConnection: close\r\nAccept: application/json\r\n";
-  if (!body.empty()) req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  if (!body.empty()) req += "Content-Type: " + content_type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
   req += "\r\n" + body;
   for (size_t off = 0; off < req.size();) {
     wait_ready(s.fd, POLLOUT, deadline);
-    const ssize_t n = ::send(s.fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
-    if (n < 0 && errno != EINTR) fail(std::string("send: ") + std::strerror(errno));
+    // MSG_DONTWAIT: a blocking send of a large body would wait past the deadline on a peer that does not read
+    const ssize_t n = ::send(s.fd, req.data() + off, req.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) fail(std::string("send: ") + std::strerror(errno));
     if (n > 0) off += static_cast<size_t>(n);
   }
   std::string raw;

@@ -26,7 +26,7 @@ class HeadCands {
   HeadCands &operator=(const HeadCands &) = delete;
   ~HeadCands();
 
-  // The most tiles per card a call takes (kernels::kHeadTilesMax).
+  // The most tiles per card a call takes (kernels::kHeadCandTilesMax).
   static int max_tiles();
   // logits[c]: card c's device rows [rows][vpc] (stride vpc). Submits on each card's compute queue (after the step that
   // wrote them), waits, and fills ids / vals [rows][n] with n = cards x P x T x 16 per row (global ids, bf16-rounded values;
@@ -43,8 +43,8 @@ class HeadCands {
   std::vector<void *> scratch_;
   std::vector<int32_t *> tiles_;
   std::vector<float *> vals_;
-  int32_t *host_tiles_ = nullptr;  // pinned [cards][rows][kHeadTilesMax]
-  float *host_vals_ = nullptr;     // pinned [cards][rows][kHeadTilesMax][16]
+  int32_t *host_tiles_ = nullptr;  // pinned [cards][rows][kHeadCandTilesMax]
+  float *host_vals_ = nullptr;     // pinned [cards][rows][kHeadCandTilesMax][16]
   std::vector<uint16_t *> masks_;  // per card [rows][vpc / 16]: each tile's allowed columns
   uint16_t *host_masks_ = nullptr;  // pinned [cards][rows][vpc / 16]
 };
