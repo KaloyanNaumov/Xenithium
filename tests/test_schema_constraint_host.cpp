@@ -58,14 +58,8 @@ void reference_cases(const text::Tokenizer &tok, const Vocab &cv) {
   for (const char *s : {R"({"$ref":"#"})", R"({"$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}},"$ref":"#/$defs/A"})",
                         R"({"type":"object","properties":{"x":{"anyOf":[{"$ref":"#/$defs/A"}]}},"$defs":{"A":{"$ref":"#/$defs/A"}}})"})
     expect(!compile(cv, s, err) && err.find("itself") != std::string::npos, std::string("a $ref that leads only to itself is refused: ") + s + " (" + err + ")");
-  {  // alternatives beside the loop still describe values
-    const Spec spec = compile(cv, R"({"anyOf":[{"$ref":"#"},{"type":"string"}]})", err);
-    expect(spec != nullptr, "anyOf of itself and a string compiles: " + err);
-    if (spec) {
-      const auto good = text::walk_constraint(*spec, tok.encode(R"("ab")")), bad = text::walk_constraint(*spec, tok.encode("1"));
-      expect(good.first_rejected < 0 && good.complete && bad.first_rejected == 0, "... and stands for the string");
-    }
-  }
+  expect(!compile(cv, R"({"anyOf":[{"$ref":"#"},{"type":"string"}]})", err) && err.find("itself") != std::string::npos,
+         "an anyOf that is its own alternative is refused, whatever stands beside it: " + err);
   {  // ordinary recursion, through a property
     const Spec spec = compile(cv, R"({"$defs":{"n":{"type":"object","properties":{"v":{"type":"integer"},"next":{"anyOf":[{"$ref":"#/$defs/n"},{"type":"null"}]}},"required":["v","next"]}},"$ref":"#/$defs/n"})", err);
     expect(spec && text::walk_constraint(*spec, tok.encode(R"({"v":1,"next":{"v":2,"next":null}})")).complete, "a recursive object still matches: " + err);

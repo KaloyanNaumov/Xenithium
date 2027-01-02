@@ -12782,6 +12782,56 @@ void test_runtime_control_verbs(const std::string &tokdir) {
 
 // ---- the engine's part: BatchEngine over FakeModel
 
+// The two runtime controls write one state: what runtime_set and spec_set change shows in controls(), and a later control(),
+// which asks for the whole set, keeps it; what control() changes shows in runtime_params() and the stats.
+void test_controls_one_state() {
+  using core::CtlValue;
+  FakeModel fm(4, 4096, 16, kVocab);
+  fm.depth = 7;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefill_stall_ms = 100;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  core::CtlArgs stall;
+  stall.emplace_back("prefill_stall_ms", CtlValue::real(40));
+  const bool set = e.runtime_set("sched.set", stall).ok;
+  core::Engine::SpecAsk three;
+  three.tokens = 3;
+  const bool capped = e.spec_set(three).ok;
+  core::Controls now = *e.controls();
+  expect(set && capped && now.asked.prefill_stall_ms == 40 && now.asked.max_draft_tokens == 3 && now.asked.drafting && now.revision == 2 && now.applied_revision == now.revision,
+         "one state: sched.set and spec.set show in controls(), as taken");
+  core::ControlValues v = now.asked;
+  v.exchange_paused = true;
+  e.control(v);
+  for (int ms = 0; ms < 5000 && e.controls()->applied_revision != e.controls()->revision; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.ignore_eos = true;
+  p.max_tokens = 60;
+  e.submit(1, prompt_of(1, 20), p);
+  const bool ran = c.wait(1);
+  const core::Stats st = e.stats();
+  double stall_now = -1;
+  for (const core::CtlParam &x : e.runtime_params())
+    if (x.name == "sched.prefill_stall_ms") stall_now = x.value.num();
+  expect(ran && fm.exchange_paused && stall_now == 40 && st.spec_drafts > 0 && st.spec_draft_tokens <= 3 * st.spec_drafts,
+         "one state: a later control() for the exchange keeps the stall and the drafting cap (" + std::to_string(st.spec_draft_tokens) + " drafts in " + std::to_string(st.spec_drafts) + " steps)");
+  v.drafting = false;
+  e.control(v);
+  for (int ms = 0; ms < 5000 && e.controls()->applied_revision != e.controls()->revision; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  core::Engine::SpecAsk on;
+  on.enabled = true;
+  const core::Engine::SpecResult back = e.spec_set(on);
+  now = *e.controls();
+  e.stop();
+  expect(back.ok && back.tokens_before == 0 && back.tokens_after == 7 && now.asked.drafting && now.asked.max_draft_tokens == 7 && now.asked.exchange_paused,
+         "one state: drafting switched off by control() is on again through spec.set, and both say so");
+}
+
 void test_ctl_engine() {
   namespace dbg = ::xenithium::util::dbg;
   using core::CtlValue;
@@ -13664,6 +13714,7 @@ int main() {
   test_runtime_control_verbs(dir);
   test_cjk_default_control(dir);
   test_ctl_engine();
+  test_controls_one_state();
   test_stop_wait();
   test_loopback_admin(dir);
   test_runtime_control_admin(dir);
