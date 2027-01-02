@@ -19,7 +19,7 @@
 
 namespace xenithium::settings {
 
-enum class Kind : uint8_t { integer, real, toggle, choice, path, text, int_list, choice_list };
+enum class Kind : uint8_t { integer, duration, real, toggle, choice, path, text, int_list, choice_list };
 
 // Display order of the front ends.
 enum class Group : uint8_t { model_network, capacity, speculative, prompt, numerics, trained_select, sampling, queue, runtime, diagnostics, adapters };
@@ -35,7 +35,7 @@ enum class Delivery : uint8_t { flag, environment, front_end };
 enum class FileScope : uint8_t { setup, model };
 
 // Which picker a front end opens for a path and what "exists" means for it.
-enum class PathRole : uint8_t { none, directory, file, program, checkpoint, mtp, block_drafter, select_bank, ranking };
+enum class PathRole : uint8_t { none, directory, created_directory, file, program, checkpoint, mtp, block_drafter, select_bank, ranking };
 
 // What a runtime has that a setting may need. A capability names a feature, never a model; it exists when it gates
 // two settings or more, or two archs or more have it. `arch_listed`: no runtime has it; a setting that needs it applies
@@ -151,6 +151,36 @@ template <class T>
   }
 }
 
+// Duration text for a seconds field: a whole number of seconds, or an integer with s / m / h / d
+// (24h = 86400). Rejects signs, fractions, unknown suffixes and overflow.
+[[nodiscard]] inline bool parse_duration_seconds(std::string_view s, int64_t &out) {
+  if (s.empty()) return false;
+  size_t i = 0;
+  uint64_t n = 0;
+  constexpr uint64_t kMax = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+    const uint64_t d = static_cast<uint64_t>(s[i] - '0');
+    if (n > (kMax - d) / 10) return false;
+    n = n * 10 + d;
+    ++i;
+  }
+  if (i == 0) return false;
+  uint64_t mult = 1;
+  if (i < s.size()) {
+    const char c = s[i++];
+    if (i != s.size()) return false;
+    if (c == 's') mult = 1;
+    else if (c == 'm') mult = 60;
+    else if (c == 'h') mult = 3600;
+    else if (c == 'd') mult = 86400;
+    else return false;
+  }
+  if (n > kMax / mult) return false;
+  out = static_cast<int64_t>(n * mult);
+  return true;
+}
+
+
 template <class T>
 [[nodiscard]] std::string format_value(const T &v) {
   if constexpr (std::is_same_v<T, std::string>) {
@@ -198,9 +228,9 @@ constexpr Binding bind() {
           .type = detail::field_type<T>()};
 }
 
-// An integer member whose sentinel `Sentinel` is spelled "auto" (XEN_KV_POOL_TOKENS: -1 = auto).
+// A number member whose sentinel `Sentinel` is spelled "auto" (XEN_KV_POOL_TOKENS: -1 = auto).
 template <auto Member, auto Sentinel>
-  requires std::is_member_object_pointer_v<decltype(Member)> && std::is_integral_v<typename detail::member_of<decltype(Member)>::type>
+  requires std::is_member_object_pointer_v<decltype(Member)> && std::is_arithmetic_v<typename detail::member_of<decltype(Member)>::type>
 constexpr Binding bind_auto() {
   using T = typename detail::member_of<decltype(Member)>::type;
   return {.get = [](const serve::Options &o) { return o.*Member == Sentinel ? std::string("auto") : format_value(o.*Member); },
@@ -208,6 +238,17 @@ constexpr Binding bind_auto() {
             if (s == "auto") return o.*Member = Sentinel, true;
             return parse_value(s, o.*Member);
           },
+          .field = [](const serve::Options &o) -> const void * { return &(o.*Member); },
+          .type = detail::field_type<T>()};
+}
+
+// A seconds field that also accepts duration suffixes (s, m, h, d).
+template <auto Member>
+  requires std::is_member_object_pointer_v<decltype(Member)> && std::is_integral_v<typename detail::member_of<decltype(Member)>::type>
+constexpr Binding bind_duration() {
+  using T = typename detail::member_of<decltype(Member)>::type;
+  return {.get = [](const serve::Options &o) { return format_value(o.*Member); },
+          .set = [](serve::Options &o, std::string_view s) { return parse_duration_seconds(s, o.*Member); },
           .field = [](const serve::Options &o) -> const void * { return &(o.*Member); },
           .type = detail::field_type<T>()};
 }

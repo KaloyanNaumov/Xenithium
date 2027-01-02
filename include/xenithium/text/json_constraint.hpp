@@ -13,7 +13,10 @@
 // most 32 bytes per run (a greedy model would otherwise emit whitespace until max_tokens), and not
 // before or after the root value. Not supported (400 at compile):
 // pattern, patternProperties, prefixItems, not, if/then/else, enum/const sets over 64 values,
-// more than 64 properties in one object, property names that need JSON escapes, nesting over 24.
+// more than 64 properties in one object, property names that need JSON escapes, nesting over 24, an anyOf / oneOf of over
+// 256 schemas, a $ref that leads back to itself without a value in between.
+// The alternatives open at one point of the output are bounded too (nested lists multiply): past 1024 the
+// constraint fails (TokenConstraint::failed) with the reason, as how many stay open depends on the text written.
 #pragma once
 
 #include <cstdint>

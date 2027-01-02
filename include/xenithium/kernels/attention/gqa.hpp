@@ -439,6 +439,16 @@ sycl::event gqa_lora_qkv(sycl::queue &q, int m, const gqa_bf16 *x, const GqaWeig
 // no attention. Slot 0, positions pos0 + r (pos4: gqa_rows' words). Returns the qkv and prep events.
 GqaEvents gqa_kv_rows(sycl::queue &q, const GqaShape &s, int m, const gqa_bf16 *x, const GqaWeights &w, const GqaCache &c, const gqa_bf16 *rope,
                       const int32_t *pos4, int pos0, const GqaRowsScratch &sc);
+// What each launch refuses (std::invalid_argument), apart from the launch: gqa_rows and gqa_decode run the checks of what a
+// call needs before its first launch. A launch does not wait for the card and a freed buffer does not wait for its readers, so a
+// refusal behind a launch would leave kernels reading memory the caller has already freed.
+void gqa_select_check(const GqaShape &s, const GqaCache &c, int budget, int pos_bound, const GqaScratch &sc);
+void gqa_select_rows_check(const GqaShape &s, int m, int pos0, int block_rows, const GqaCache &c, const GqaRowsSelect &select, const GqaPageSets &sets);
+void gqa_attn_rows_check(const GqaShape &s);
+void gqa_attn_staged_check(const GqaShape &s, const GqaCache &c, int rows_per_group);
+void gqa_attn_fa_check(const GqaShape &s, int m, const GqaCache &c, int rows_per_group, bool p_lo, int qk, bool sinks, const GqaPageSets *page_sets);
+void gqa_attn_fa_trained_check(const GqaShape &s, const GqaCache &c, const GqaTrainedPrefill &plan);
+void gqa_attn_sdpa_check(const GqaShape &s, int m, int pos0, const GqaCache &c, const GqaRowsScratch &sc);
 // The block attention (gqa_rows.cpp, 256 GRF): one work-group per (8 rows, kv head) for grp 6 (4 rows for grp 12) reads
 // every K / V tile once for its rows x grp pairs; the decode attention's per-tile arithmetic, a causal mask per row, no
 // context splits, the gate fused: attn [m][hq x 256] = bf16(bf16(o / l) bf16(sigmoid(bf16(gate)))). q [m][hq][256]

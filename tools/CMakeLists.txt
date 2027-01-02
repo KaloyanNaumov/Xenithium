@@ -21,6 +21,9 @@ add_dependencies(xenithium-server xenithium-grammar-check)
 # Checkpoint catalog, arch validation and the byte budget.
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
 
+# Speech from text on the host through the Qwen3-TTS host references (greedy codes, WAV out): no card needed.
+xenithium_tool(xenithium-tts-ref HOST SOURCES tts_ref/main.cpp LIBS xenithium_model xenithium_serve)
+
 # The settings catalog's generators and gates (docs tables, the snapshot, the preset lint; docs/server-env.md).
 xenithium_tool(xenithium-settings HOST SOURCES settings/main.cpp LIBS xenithium_model)
 
@@ -156,5 +159,6 @@ target_compile_options(xenithium-lookahead PRIVATE -O3)
 xenithium_tool(xenithium-probe
   SOURCES probe/main.cpp probe/flags.cpp probe/moe.cpp probe/gdn.cpp probe/qsa.cpp probe/ple.cpp probe/model.cpp probe/pf_graphs.cpp probe/mtp.cpp probe/seqs.cpp probe/serve.cpp
           probe/prefix.cpp probe/qwen35.cpp probe/qwen35_mlp_split.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
-          probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp
+          probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp probe/slot_attn.cpp
+          probe/qwen3_tts.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)

@@ -7,6 +7,7 @@ namespace xenithium::settings {
 std::string_view kind_name(Kind k) {
   switch (k) {
     case Kind::integer: return "integer";
+    case Kind::duration: return "duration";
     case Kind::real: return "real";
     case Kind::toggle: return "toggle";
     case Kind::choice: return "choice";
@@ -40,6 +41,7 @@ std::string_view path_role_name(PathRole p) {
   switch (p) {
     case PathRole::none: return "none";
     case PathRole::directory: return "directory";
+    case PathRole::created_directory: return "created_directory";
     case PathRole::file: return "file";
     case PathRole::program: return "program";
     case PathRole::checkpoint: return "checkpoint";

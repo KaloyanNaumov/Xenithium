@@ -77,6 +77,14 @@ class StepModelAdapter final : public core::StepModel {
   void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
   void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
   void snap_free(int id) override { m_.snap_free(id); }
+  std::string snap_disk_key() const override { return m_.snap_disk_key(); }
+  size_t snap_disk_bytes(int slot, int64_t pos) const override { return m_.snap_disk_bytes(slot, pos); }
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes) override {
+    return m_.snap_disk_export(slot, snap_id, pos, dst, bytes);
+  }
+  bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes) override {
+    return m_.snap_disk_import(slot, pos, src, bytes);
+  }
   bool snap_live(int slot) const override { return m_.snap_live(slot); }
   void resume(int slot) override { m_.resume(slot); }
   int snap_align() const override { return 1; }
