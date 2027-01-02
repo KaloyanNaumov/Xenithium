@@ -15,19 +15,19 @@ namespace xenithium::arch::qwen38::wires {
 inline constexpr int kLanes = 4;
 enum Wire : int {
   kDecodeSum, kDecodeShare, kDecodeExperts, kDecodeKvPair, kPick, kDrafterSum, kDrafterTopk, kNgramRows,
-  kDrafterContext, kPromptRows, kPromptExperts, kPromptKvPair,
+  kIndexLists, kDrafterContext, kPromptRows, kPromptExperts, kPromptKvPair,
   kLaneSum, kLaneShare = kLaneSum + kLanes, kLaneSelect = kLaneShare + kLanes, kWires = kLaneSelect + kLanes
 };
 static_assert(kWires <= WireWords::kWiresMax);
 constexpr uint32_t bits(int first, int count = 1) { return ((1u << count) - 1u) << first; }
-// A decode step's; the prompt calls'; the token pick, which both use; the drafter's own passes, whose errors cost guesses
-// only (the verify takes none but the model's own tokens); the drafter's context pass behind a prompt call, which runs
-// on the prompt's wire.
-inline constexpr uint32_t kStep = bits(kDecodeSum, 4) | bits(kNgramRows), kPrompt = bits(kPromptRows, kWires - kPromptRows), kPicks = bits(kPick),
-                          kDrafter = bits(kDrafterSum, 2), kContext = bits(kDrafterContext);
+// A decode step's; the prompt calls'; the token pick and the exchange of the index lists (XEN_INDEX_SPLIT), which both
+// use; the drafter's own passes, whose errors cost guesses only (the verify takes none but the model's own tokens); the
+// drafter's context pass behind a prompt call, which runs on the prompt's wire.
+inline constexpr uint32_t kStep = bits(kDecodeSum, 4) | bits(kNgramRows), kPrompt = bits(kPromptRows, kWires - kPromptRows),
+                          kPicks = bits(kPick), kLists = bits(kIndexLists), kDrafter = bits(kDrafterSum, 2), kContext = bits(kDrafterContext);
 
 // The kinds a counter tells apart (the lanes together), and their names (the metric's label).
-inline constexpr std::array<const char *, 15> kKinds{"decode_sum", "decode_share", "decode_experts", "decode_kv_pair", "pick", "drafter_sum", "drafter_topk", "ngram_rows",
+inline constexpr std::array<const char *, 16> kKinds{"decode_sum", "decode_share", "decode_experts", "decode_kv_pair", "pick", "drafter_sum", "drafter_topk", "ngram_rows", "index_lists",
                                                      "drafter_context", "prompt_rows", "prompt_experts", "prompt_kv_pair", "lane_sum", "lane_share", "lane_select"};
 constexpr int kind_of(int wire) { return wire < kLaneSum ? wire : kLaneSum + (wire - kLaneSum) / kLanes; }
 constexpr bool has_lane(int wire) { return wire >= kLaneSum; }

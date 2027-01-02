@@ -224,10 +224,25 @@ class StepModelAdapter final : public core::StepModel {
   void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
   void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
   void snap_free(int id) override { m_.snap_free(id); }
+  std::string snap_disk_key() const override { return m_.snap_disk_key(); }
+  size_t snap_disk_bytes(int slot, int64_t pos) const override { return m_.snap_disk_bytes(slot, pos); }
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes) override {
+    return m_.snap_disk_export(slot, snap_id, pos, dst, bytes);
+  }
+  bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes) override {
+    return m_.snap_disk_import(slot, pos, src, bytes);
+  }
+  bool snap_savable(int slot) const override { return m_.snap_savable(slot); }
   bool snap_live(int slot) const override { return m_.live_ok(slot); }
   void resume(int slot) override { m_.use_slot(slot); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }
+  // Parked sequences in host memory (ModelOptions::kv_host_gib)
+  int64_t kv_host_tokens() const override { return m_.kv_host_tokens(); }
+  int64_t kv_host_free_tokens() const override { return m_.kv_host_free_tokens(); }
+  int64_t kv_host_held_tokens(int slot) const override { return m_.kv_host_held_tokens(slot); }
+  bool kv_move_out(int slot, int64_t tokens) override { return m_.kv_move_out(slot, tokens); }
+  void kv_move_in(int slot, int64_t tokens) override { m_.kv_move_in(slot, tokens); }
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated
   // by probe prefix part 0); a call under 64 rows does not.
   int snap_align() const override { return 64; }

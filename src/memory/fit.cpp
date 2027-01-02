@@ -208,7 +208,13 @@ void fit_host(const Demand &d, Plan &p) {
   const HostMemory &host = p.available.host;
   const double room = p.host_room_gib(), held = p.cold_gib + h.embed_gib;
   p.prefix_gib = host.ok ? std::clamp(room + h.load_peak_gib - held, 0.0, h.prefix_gib) : h.prefix_gib;  // (the peak is over before it)
+  p.kv_host_gib = host.ok ? std::clamp(room + h.load_peak_gib - held - p.prefix_gib, 0.0, h.kv_host_gib) : h.kv_host_gib;
   if (!host.ok) return;
+  if (p.kv_host_gib < h.kv_host_gib)
+    p.findings.push_back(finding(st::EngineRule::kv_host_cut, st::Severity::warning,
+                                 std::format("only ~{} of the {} GiB for conversations in host memory fit the host RAM left after the pinned weights and the "
+                                             "prefix cache; the load cuts it to that",
+                                             gib_text(p.kv_host_gib), gib_text(h.kv_host_gib))));
   if (held > room) {
     const std::string fix = d.experts ? "hold more experts in VRAM: fewer slots, a shorter context or a smaller KV pool leave room for them" + std::string(d.experts->pinned_hot ? ", or raise XEN_HOT" : "")
                                       : "free host RAM, or run on more cards";
@@ -305,7 +311,7 @@ double Plan::vram_used_gib_on(int card) const {
   return card_demand(card).weights_gib + kv_gib + card_demand(card).state_gib + runtime_gib_on(card) + hot_gib_on(card);
 }
 
-double Plan::pinned_gib() const { return cold_gib + demand.host.embed_gib + prefix_gib; }
+double Plan::pinned_gib() const { return cold_gib + demand.host.embed_gib + prefix_gib + kv_host_gib; }
 
 CardParts card_parts(const Plan &p) { return card_parts(p, p.tight_card); }
 

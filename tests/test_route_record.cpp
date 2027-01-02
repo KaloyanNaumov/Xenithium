@@ -1,13 +1,15 @@
 // Xenithium · gate route-record: the hot-expert ranking recorded while serving (model/route_record.hpp).
 // Written for this engine. Host only: no file before the first save, one read per expert per step, the fold and its
 // decay per active period, the file written atomically and read back by the next record, idle periods neither decay nor
-// write, a file of another shape neither read nor overwritten.
+// write, a file of another shape neither read nor overwritten; an empty, zeroed or cut file (a power loss) set aside and
+// recorded anew, a file of another format kept.
 #include <unistd.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -85,6 +87,32 @@ int main() {
     const int32_t a[] = {1};
     r.add_step(0, a, 1);
     CHECK(!r.save() && fs::file_size(file) == before, "and never overwritten");
+  }
+  {  // what a power loss leaves (empty, zeroed, cut short) is no state: set aside, and recording goes on
+    const std::string torn = (dir / "torn" / "hot-rank.xrc").string();
+    fs::create_directories(dir / "torn");
+    const auto put = [&](const std::string &bytes) { std::ofstream(torn, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size())); };
+    xenithium::model::write_route_counts(torn, L, E, std::vector<double>(static_cast<size_t>(L) * E, 1.0));
+    const auto whole = fs::file_size(torn);
+    const std::string header("XRC1\x03\0\0\0\x08\0\0\0", 12);
+    const std::pair<const char *, std::string> cases[] = {{"empty", ""}, {"zeroed", std::string(whole, '\0')}, {"cut in the header", header.substr(0, 7)},
+                                                          {"cut in the body", header + std::string(20, '\1')}};
+    for (const auto &[name, bytes] : cases) {
+      put(bytes);
+      RouteRecord r(L, E, torn, 0);
+      CHECK(r.ok() && !r.loaded(), "%s: no state, not refused (%s)", name, r.status().c_str());
+      CHECK(fs::exists(torn + ".damaged") && fs::file_size(torn + ".damaged") == bytes.size(), "%s: kept aside", name);
+      const int32_t a[] = {3};
+      r.add_step(1, a, 1);
+      CHECK(r.save() && fs::exists(torn) && fs::file_size(torn) == whole && !fs::exists(torn + ".tmp"), "%s: the next save writes a whole file (%s)", name, r.status().c_str());
+      RouteRecord again(L, E, torn, 0);
+      CHECK(again.loaded(), "%s: and the next start loads it", name);
+      fs::remove(torn + ".damaged");
+    }
+    const std::string other = "not a ranking file at all";
+    put(other);
+    RouteRecord r(L, E, torn, 0);
+    CHECK(!r.ok() && fs::file_size(torn) == other.size() && !fs::exists(torn + ".damaged"), "another format: refused and left where it is");
   }
   {  // no path: kept in memory
     RouteRecord r(L, E, "", 0);

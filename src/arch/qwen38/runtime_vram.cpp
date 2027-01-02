@@ -132,7 +132,7 @@ ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, cons
                    .router_n = moe_router_n(cfg),
                    .gdn = gdn_shape(cfg, cards),
                    .gdn_qkvz_n = gdn_qkvz_n(cfg, cards),
-                   .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split),
+                   .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split, opt.index_split),
                    .ple = ple_shape(cfg),
                    .ple_kv_n = ple_kv_n(cfg),
                    .expert_table_entries = moe.per_card(),
@@ -194,7 +194,7 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
   z.qsa_q = R8 * static_cast<size_t>(qsh.attn_hq()) * k::kQsaDim * 2;
   z.qsa_iq = R8 * k::kQsaIdxHeads * k::kQsaIdxDim * 2;
   z.qsa_nblk = R8 * 4;
-  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity), d.buf_rows) * 4;
+  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity), d.buf_rows, qsh.idx_ways()) * 4;
   z.qsa_cand_key = R8 * kQsaSelectChunks * k::kQsaTopBlocks * 4;
   z.qsa_cand_id = R8 * kQsaSelectChunks * k::kQsaTopBlocks * 4;
   z.qsa_cand_n = R8 * kQsaSelectChunks * 4;
@@ -208,6 +208,15 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
     z.kv_pair_region_words = k::qsa_pair_words(d.buf_rows, qsh.hq());
     z.qsa_pend = k::qsa_pair_floats(d.buf_rows, qsh.hq()) * 4;
     z.qsa_pair_inbox = z.kv_pair_region_words * static_cast<size_t>(z.kv_pair_regions) * 4;
+  }
+  if (qsh.idx_ways() > 1) {  // the index keys split by blocks
+    z.index_rows = std::max(d.buf_rows, k::kQsaRowsBatch);
+    const size_t rows = static_cast<size_t>(z.index_rows);
+    z.index_nblk = R8 * 4;
+    z.index_sel = R8 * k::kQsaTopBlocks * 4;
+    z.index_sel_n = R8 * 4;
+    z.index_lists = static_cast<size_t>(qsh.idx_ways()) * rows * k::kQsaListWords * 4;
+    z.index_inbox = k::qsa_index_mail_words(qsh.idx_ways(), z.index_rows) * 4;
   }
   if (opt.kv_v_mean) z.qsa_v_mean = static_cast<size_t>(d.qsa_layers) * static_cast<size_t>(qsh.hkv()) * k::kQsaDim * 4;
   // PLE
@@ -241,6 +250,7 @@ size_t DecodeBytes::scratch_bytes() const {
   sum += buf(qsa_y) + buf(qsa_yi) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_cand_key) + buf(qsa_cand_id) + buf(qsa_cand_n) + buf(qsa_sel) +
          buf(qsa_sel_n) + buf(qsa_part) + buf(qsa_attn) + buf(qsa_partial);
   if (kv_pair_regions > 0) sum += buf(qsa_pend) + qsa_pair_inbox;
+  if (index_rows > 0) sum += buf(index_nblk) + buf(index_sel) + buf(index_sel_n) + buf(index_lists) + index_inbox;
   if (qsa_v_mean > 0) sum += kVMeanBuffers * buf(qsa_v_mean);
   sum += buf(ple_emb) + buf(ple_kv) + buf(ple_gated);
   return sum + expert_table;
@@ -346,7 +356,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.qsa_nblk = rr * 4;
   z.qsa_sel = rr * k::kQsaTopBlocks * 4;
   z.qsa_sel_n = rr * 4;
-  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity)) / k::kQsaRows * B * 4;
+  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity), k::kQsaRowsBatch, qsh.idx_ways()) * 4;
   // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): simd, its partials at the
   // 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head); xmx ends a row in its work-group (no
   // partials at that tiling), q's codes for the batch instead; both, 64 rows' at the decode's tiling

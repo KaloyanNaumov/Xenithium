@@ -20,6 +20,7 @@
 #include <thread>
 #include <utility>
 
+#include "kv_tier.hpp"
 #include "model_internal.hpp"
 #include "xenithium/arch/qwen38/wires.hpp"
 #include "xenithium/rt/launch_profile.hpp"
@@ -48,6 +49,7 @@ void Model::wires_taint(uint64_t slots) {
 
 void Model::wires_reset(bool step, bool prompt) {
   try {
+    if (kv_tier_) kv_tier_->settle();  // the block copies of the steps before
     for (int c = 0; c < nc_; ++c) {
       fab_.compute(c).wait_and_throw();
       if (auto &side = cards_[static_cast<size_t>(c)]->pf.side) side->wait_and_throw();
@@ -99,7 +101,7 @@ void Model::wires_note_draft(int slot) { draft_slots_ |= bit(slot); }
 void Model::wires_check_step(const std::vector<SeqRows> &segs, std::chrono::steady_clock::time_point t0) {
   ++wire_steps_;
   const bool idle = !pf_run_;  // no prompt call between its parts: its wires are idle too
-  const uint32_t mask = wires::kStep | wires::kPicks | wires::kDrafter | (idle ? wires::kContext : 0u);
+  const uint32_t mask = wires::kStep | wires::kPicks | wires::kLists | wires::kDrafter | (idle ? wires::kContext : 0u);
   const uint64_t drafted = draft_slots_ | (idle ? ctx_slots_ : 0);
   draft_slots_ = 0;
   if (idle) ctx_slots_ = 0;
@@ -113,7 +115,7 @@ void Model::wires_check_step(const std::vector<SeqRows> &segs, std::chrono::stea
   }
   wires_count(r.hits);
   const auto in = [&](uint32_t m) { return std::ranges::any_of(r.hits, [m](const WireWords::Hit &h) { return (m >> h.wire & 1) != 0; }); };
-  const bool bad = in(wires::kStep | wires::kPicks);
+  const bool bad = in(wires::kStep | wires::kPicks | wires::kLists);
   if (!bad) r.detail = "the drafter's guesses only: the answers go on, no state is kept from its slots";
   const std::string what = wires::text(r);
   std::fprintf(stderr, "%s\n", what.c_str());
@@ -126,7 +128,7 @@ void Model::wires_check_step(const std::vector<SeqRows> &segs, std::chrono::stea
 
 void Model::wires_check_prompt(bool end) {
   PfRun &R = *pf_run_;
-  const uint32_t mask = wires::kPrompt | wires::kContext | (end ? wires::kPicks | wires::kDrafter : 0u);
+  const uint32_t mask = wires::kPrompt | wires::kLists | wires::kContext | (end ? wires::kPicks | wires::kDrafter : 0u);
   if (!wires_.any(mask)) {
     ctx_slots_ = 0;
     return;

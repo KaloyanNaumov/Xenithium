@@ -295,6 +295,10 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
 
   if (sc.x8.ready && (w4q || !sc.x8.row || sc.qkvz_ready)) throw std::invalid_argument("gdn_rows: owner-quantised x is for the int8 qkvz on W8A8 per row");
   if (sc.ab_in && sc.ab_ld < ldab) throw std::invalid_argument("gdn_rows: the owners' a | b rows' stride");
+  const bool fold = st.pos >= 0 && gdn_scan_max_chunks(m) > 0;  // the chunked scan runs (step 5)
+  if (st.snap_pos >= 0 && (!fold || st.snap_pos % kGdnChunk || st.snap_pos <= st.pos || st.snap_pos >= st.pos + m || !st.snap_S || !st.snap_win))
+    throw std::invalid_argument("gdn_rows: a snapshot at a multiple of 64 inside a call on the chunked scan");
+  if (st.snap_pos >= 0 && st.rec) throw std::invalid_argument("gdn_rows: a snapshot takes the host's position and state (no rec)");
   // 1 qkvz (raw fp32)
   if (!sc.qkvz_ready)
     ev.qkvz = traced(GdnStage::projections, w4q ? w4a16_gemm_pf(q, m, x, H, w.qkvz4.w, w.qkvz4.scales, sc.yq, ldy, w.qkvz4.n, H)
@@ -480,15 +484,11 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   // On the scan the gated norm (step 6) of the scan's rows runs inside the scan (GdnScanNorm,
   // the same expression), so their o rows never reach memory; step 6 then norms only the row core's lead /
   // trail rows (< 64 each, found on the device).
-  const bool fold = st.pos >= 0 && gdn_scan_max_chunks(m) > 0;
   // One card's int8 out projection on W8A8 per row takes its codes from norm_quant_rows: the scan then stores o and leaves
   // the norm off its serial chunk chain (the norm's reduction and sigmoid ran once per output tile there), and y never
   // goes through memory. Not with out_later (another call's GEMM would reuse the a8 scratch before the out GEMM).
   const bool w4o = w.out4.w != nullptr;
   const bool norm_quant = fold && !wire && !sc.out_later && !w4o && sc.a8.q && sc.a8.row && w.out.kind == DenseKind::i8 && norm_quant_heads(vh);
-  if (st.snap_pos >= 0 && (!fold || st.snap_pos % kGdnChunk || st.snap_pos <= st.pos || st.snap_pos >= st.pos + m || !st.snap_S || !st.snap_win))
-    throw std::invalid_argument("gdn_rows: a snapshot at a multiple of 64 inside a call on the chunked scan");
-  if (st.snap_pos >= 0 && st.rec) throw std::invalid_argument("gdn_rows: a snapshot takes the host's position and state (no rec)");
   if (fold) {
     traced(GdnStage::state, launch_row_core<kRcLead>(q, s, m, st.pos, st, sc));
     GdnScanNorm nm{sc.yq + CC, ldy, w.norm, eps, norm_quant ? nullptr : sc.y, s.swish};

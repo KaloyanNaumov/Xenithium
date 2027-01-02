@@ -67,6 +67,7 @@ struct ExpertDemand {
 struct HostDemand {
   double embed_gib = 0;      // the pinned embedding table
   double prefix_gib = 0;     // the prefix cache asked for: pinned at start, cut by the load to the RAM left
+  double kv_host_gib = 0;    // the parked conversations' KV asked for: pinned at start, cut to what the prefix cache leaves
   double process_gib = 0;    // the process's RAM besides the pinned set (heap, runtime, driver)
   double keep_gib = 0;       // RAM the load leaves to the system
   double load_peak_gib = 0;  // taken only while the load runs, on top of what stays (read-ahead buffers)

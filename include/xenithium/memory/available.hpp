@@ -48,14 +48,15 @@ struct Available {
 enum class CardFigures : uint8_t { measured, idle };
 
 struct ReadOptions {
-  int cards = 2;       // the setup's card count (TP1 / TP2 / TP4)
-  int first_card = 0;  // TP1: the card it runs on (--card)
+  int cards = 2;  // the setup's card count (TP1 / TP2 / TP4)
+  std::string_view card_spec{};  // XEN_CARD's value: the cards it names, expanded for `cards` (util::card_plan)
   std::string_view emu_card{};  // XEN_EMU_CARD's value: the memory each card has as the card it is emulated as
   CardFigures figures = CardFigures::measured;
 };
 
-// The setup's cards and the host RAM. A card sysman cannot read (no driver stack, fewer cards visible than the setup
-// names) takes the card table's idle figure, marked so.
+// The setup's cards and the host RAM. The cards are the server's: indices into the Level Zero loader's device list
+// (ZE_AFFINITY_MASK applied), each read from sysman by its PCI address. A card sysman cannot read (no driver stack,
+// fewer cards visible than the setup names) takes the card table's idle figure, marked so.
 [[nodiscard]] Available read_available(const ReadOptions &opt);
 
 // The host's RAM now (/proc/meminfo).
