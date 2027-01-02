@@ -407,7 +407,10 @@ struct Grammar {
     } else if (p.t == F_ARR) {
       const Node &n = nodes[p.node];
       p.ph = A_AFTER;
-      if (n.min_items > 0 || n.max_items >= 0) p.a = static_cast<uint16_t>(std::min<int>(p.a + 1, 65535));
+      if (n.min_items > 0 || n.max_items >= 0) {
+        // without maxItems a count past minItems changes nothing: kept there, so later items meet the states of earlier ones
+        p.a = static_cast<uint16_t>(std::min<int64_t>(p.a + 1, n.max_items >= 0 ? 65535 : n.min_items));
+      }
     }
     c.ws = 0;
     out.add(c);
@@ -597,7 +600,8 @@ struct Grammar {
             if (b < 0x20) return;
             if (bounded && (b & 0xC0) != 0x80) {  // a new character
               if (n.max_len >= 0 && f.a >= n.max_len) return;
-              f.a = static_cast<uint16_t>(std::min<int>(f.a + 1, 65535));
+              // without maxLength a length past minLength changes nothing: kept there (one state, one mask)
+              f.a = static_cast<uint16_t>(std::min<int64_t>(f.a + 1, n.max_len >= 0 ? 65535 : n.min_len));
             }
             if (b == '\\') f.ph = S_ESC;
             out.add(c);
@@ -754,6 +758,8 @@ struct ConstraintVocab::Impl {
   // the tokens without a quote, backslash or control byte (free inside a plain string), as a mask,
   // and the trie of the others
   std::vector<uint64_t> plain;
+  std::vector<uint16_t> chars;  // per id: the characters it adds to a string (its bytes that are no UTF-8 continuation)
+  int longest = 0;  // the most of them
   std::vector<TNode> s_nodes;
   std::vector<std::pair<uint8_t, uint32_t>> s_edges;
   std::vector<int32_t> s_tok_ids;
@@ -809,6 +815,7 @@ std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &t
   m.eos = eos;
   m.bytes.assign(static_cast<size_t>(model_vocab), {});
   m.plain.assign(static_cast<size_t>((model_vocab + 63) / 64), 0);
+  m.chars.assign(static_cast<size_t>(model_vocab), 0);
   std::vector<std::pair<std::string, int32_t>> all, special;
   const int32_t n = std::min<int64_t>(tok.vocab_size(), model_vocab);
   for (int32_t id = 0; id < n; ++id) {
@@ -817,7 +824,10 @@ std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &t
     tok.decode_piece(id, s, false);
     if (s.empty()) continue;
     bool plain = true;
-    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20;
+    int chars = 0;
+    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20, chars += (ch & 0xC0) != 0x80;
+    m.chars[static_cast<size_t>(id)] = static_cast<uint16_t>(std::min(chars, 65535));
+    m.longest = std::max(m.longest, chars);
     if (plain) m.plain[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63);
     else special.push_back({s, id});
     all.push_back({s, id});
@@ -874,7 +884,14 @@ class Spec final : public core::ConstraintSpec {
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }
 
   // The mask of a state, cached by its configurations.
-  std::shared_ptr<const Mask> mask(const ConfigSet &set, bool &computed) const {
+  std::shared_ptr<const Mask> mask(const ConfigSet &state, bool &computed) const {
+    ConfigSet shorter;
+    if (std::ranges::any_of(state, [&](const Config &c) { return same_length(c) >= 0; }))
+      for (Config c : state) {
+        if (const int n = same_length(c); n >= 0) c.top().a = static_cast<uint16_t>(n);
+        shorter.add(c);
+      }
+    const ConfigSet &set = shorter.empty() ? state : shorter;
     std::string key;
     for (const auto &c : set) c.key(key);
     {
@@ -904,20 +921,39 @@ class Spec final : public core::ConstraintSpec {
   }
 
  private:
+  // A string's length where no token can tell it from a shorter one: the shortest such length, so that a long string
+  // with maxLength meets one mask and not one per character. -1: the length stays.
+  int same_length(const Config &c) const {
+    if (c.done || c.depth == 0) return -1;
+    const Frame &f = c.f[c.depth - 1];
+    if (f.t != F_STR) return -1;
+    const Node &n = g_.nodes[f.node];
+    const int64_t reach = vocab().longest;
+    if (n.max_len < 0 || n.max_len - f.a < reach) return -1;  // (without maxLength Grammar::feed keeps the count at minLength)
+    const int same = f.a >= n.min_len ? static_cast<int>(n.min_len) : n.min_len - f.a > reach ? 0 : f.a;
+    return same == f.a ? -1 : same;
+  }
+
   Mask compute(const ConfigSet &set) const {
     const auto &V = vocab();
     Mask m{.bits = std::vector<uint64_t>(static_cast<size_t>((V.vocab + 63) / 64), 0)};
     auto allow = [&](int32_t id) { m.bits[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63); };
-    // A plain string (no length bounds, not in an escape): every plain token keeps it; walk only the
-    // tokens with a quote / backslash / control byte.
+    // Inside a string (not in an escape) every plain token that fits its maxLength keeps it; walk only the tokens with a
+    // quote / backslash / control byte.
+    int64_t room = -1;  // the characters the string still takes
     bool plain = set.size() == 1 && !set[0].done && set[0].depth > 0;
     if (plain) {
       const Frame &f = set[0].f[set[0].depth - 1];
       const Node &n = g_.nodes[f.node];
-      plain = f.t == F_STR && f.ph == S_NORMAL && n.min_len == 0 && n.max_len < 0;
+      plain = f.t == F_STR && f.ph == S_NORMAL;
+      room = n.max_len < 0 ? INT64_MAX : n.max_len - f.a;
     }
     if (plain) {
-      m.bits = V.plain;
+      if (room >= V.longest) m.bits = V.plain;
+      else
+        for (size_t w = 0; w < V.plain.size(); ++w)
+          for (uint64_t b = V.plain[w]; b; b &= b - 1)
+            if (const size_t id = w * 64 + static_cast<size_t>(std::countr_zero(b)); V.chars[id] <= room) m.bits[w] |= b & -b;
       m.complete = walk(set, V.s_nodes, V.s_edges, V.s_tok_ids, allow);
     } else {
       m.complete = walk(set, V.nodes, V.edges, V.tok_ids, allow);
