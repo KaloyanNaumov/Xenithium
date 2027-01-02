@@ -216,8 +216,10 @@ class Qwen3Parser final : public text::OutputParser {
         if (quote(k, t)) return;
         if (k == kFuncEnd) return end_call(), void(s2_ = kBetween);
         if (k == kToolEnd && !in_param_) return end_call(), void(s2_ = kContent), void(line_start_ = false);
-        if (k == kParamStart) in_param_ = true;
-        else if (k == kParamEnd && (!qwen4_ || args_.ends_with('\n'))) in_param_ = false;
+        if (k == kParamStart) in_param_ = true, after_close_ = false;
+        else if (k == kParamEnd && (!qwen4_ || args_.ends_with('\n'))) in_param_ = after_close_ = false;
+        // text after a "</parameter>" line may be the value's (qwen4_value_end): a call quoted there is text, a "</tool_call>" ends the call
+        else if (qwen4_ && !in_param_ && !all_space(t)) after_close_ = true;
         args_ += t;
         return;
       case kBetween:
@@ -236,7 +238,7 @@ class Qwen3Parser final : public text::OutputParser {
   // dealt with.
   bool quote(Lit k, std::string_view t) {
     if (logging_) log_.emplace_back(k, t);
-    if (quotes_off_ || (depth_ == 0 && !in_param_)) return false;
+    if (quotes_off_ || (depth_ == 0 && !in_param_ && !after_close_)) return false;
     bool opened = false;
     if (k == kToolStart) {
       watching_ = true;
@@ -317,7 +319,7 @@ class Qwen3Parser final : public text::OutputParser {
   void begin_call(S2 next) {
     reset_quotes();
     tool_seen_ = open_ = true;
-    in_param_ = false;
+    in_param_ = after_close_ = false;
     name_.clear();
     args_.clear();
     pre_.clear();
@@ -486,7 +488,7 @@ class Qwen3Parser final : public text::OutputParser {
   std::string name_, args_, pre_;  // the open call (pre_: its preamble, a JSON call's body)
   std::vector<std::string> names_;  // the request's tool names
   std::string hold_;  // content held while it may be a prefix-less call's `=NAME>` line
-  bool gt_ = false, line_start_ = true, in_param_ = false, probing_ = false;  // probing_: pass 1 holds `<function=NAME` in probe_
+  bool gt_ = false, line_start_ = true, in_param_ = false, after_close_ = false, probing_ = false;  // probing_: pass 1 holds `<function=NAME` in probe_
   bool open_ = false, tool_seen_ = false, named_ = false, called_ = false, emitted_ = false;
   static constexpr std::string_view kMasked = "\xEF\xB7\x90";  // U+FDD0, not a character: no text holds it
   std::vector<std::pair<Lit, std::string>> log_;  // logging_: what came since the argument's first quote opened

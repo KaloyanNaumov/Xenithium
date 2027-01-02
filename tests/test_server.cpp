@@ -5161,6 +5161,38 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   (void)computed;
 }
 
+// Alternatives that multiply through shared $defs are matched once each.
+void test_schema_unions(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  const auto compiled = [&](const std::string &schema) {
+    json::Value s;
+    err.clear();
+    json::parse(schema, s);
+    return text::compile_json_constraint(s, false, cv, -1, err);
+  };
+  const auto takes = [&](const std::shared_ptr<const core::ConstraintSpec> &spec, const char *doc) {
+    const auto w = text::walk_constraint(*spec, tok.encode(doc));
+    return w.first_rejected < 0 && w.complete;
+  };
+  // five levels of eight references each: 8^5 paths to one string
+  std::string nested = R"({"$defs":{)";
+  for (int i = 0; i < 5; ++i) {
+    nested += std::string(i ? "," : "") + "\"a" + std::to_string(i) + "\":{\"anyOf\":[";
+    for (int w = 0; w < 8; ++w) nested += std::string(w ? "," : "") + (i < 4 ? "{\"$ref\":\"#/$defs/a" + std::to_string(i + 1) + "\"}" : R"({"type":"string"})");
+    nested += "]}";
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto deep = compiled(nested + R"(},"$ref":"#/$defs/a0"})");
+  const bool deep_ok = deep && takes(deep, R"("ab")") && !takes(deep, "1");
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  expect(deep_ok && ms < 200, "structured output: five levels of anyOf over shared $defs are matched once each (" + std::to_string(ms) + " ms)");
+  const auto list = compiled(R"({"$defs":{"n":{"type":"object","properties":{"next":{"anyOf":[{"$ref":"#/$defs/n"},{"type":"null"}]}},"required":["next"]}},"$ref":"#/$defs/n"})");
+  expect(list && takes(list, R"({"next":{"next":null}})"), "structured output: recursion through a property is unchanged");
+}
+
 // The schema rules neither grammar enforces are found where the document can reach them, and nowhere else.
 void test_unenforced_schema_rule() {
   const auto rule = [](const char *text) {
@@ -5357,6 +5389,27 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
           }
         }
       expect(right == 28, label + ": tool-call grammar: quoted calls and further names, " + std::to_string(right) + "/28 judged right" + qwhy);
+    }
+    {  // a "</parameter>" line in a value: Qwen4's parser keeps one that text follows; a '<' there stays the call's
+      auto made = [](const std::string &v) { return "<tool_call>\n<function=type_text>\n<parameter=text>\n" + v + "\n</parameter>\n</function>\n</tool_call>"; };
+      const std::tuple<std::string, bool, bool> cases[] = {{made("one\n</parameter>\ntwo"), true, false},  // (text, qwen4, qwen38)
+                                                           {made("one\n</parameter>\ntwo\n</parameter>\n```\n" + made("x") + "\nend"), true, false},
+                                                           {made("one\n</parameter>\n</tool_call>"), false, false},
+                                                           {made("one\n</parameter>\n\ntwo"), false, false},
+                                                           {made("one\n</parameter>\n<b>"), false, false}};
+      int right = 0;
+      std::string lwhy;
+      for (const char *format : {"qwen4", "qwen38"})
+        for (const bool strict : {false, true}) {
+          const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format(format)->tool_call_grammar(tools, true, strict)), -1, terr);
+          if (!spec) lwhy += " [" + terr + "]";
+          for (const auto &[d, qwen4_ok, qwen38_ok] : cases) {
+            const bool walks = spec && text::walk_xgrammar(*spec, tok.encode(d)).first_rejected < 0;
+            if (walks == (std::string_view(format) == "qwen4" ? qwen4_ok : qwen38_ok)) ++right;
+            else lwhy += std::string(" [") + format + (strict ? " strict" : " syntax") + (walks ? " accepted: " : " refused: ") + d.substr(46, 60) + "]";
+          }
+        }
+      expect(right == 20, label + ": tool-call grammar: a </parameter> line in a value, " + std::to_string(right) + "/20 judged right" + lwhy);
     }
     {  // strict: a schema in variants (anyOf / oneOf / allOf / $ref at its top level): each keeps its own required set
       json::Value v;
@@ -5624,7 +5677,7 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
   if (const int32_t te = tok.token_id("</think>"), tc = tok.token_id("<tool_call>"); te >= 0 && tc >= 0) {  // a call opened inside the reasoning
     json::Value tl;
     json::parse(R"([{"type":"function","function":{"name":"click","parameters":{"type":"object","properties":{}}}}])", tl);
-    const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("qwen4")->tool_call_grammar(tl, true, false)), te, err, {tc, 11});
+    const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("qwen4")->tool_call_grammar(tl, true, false)), te, err, {tc, static_cast<int>(text::kCallOpening.size())});
     auto first = [&](const char *s) { return spec ? text::walk_xgrammar(*spec, tok.encode(s)).first_rejected : -2; };
     const char *call = "<tool_call>\n<function=click>\n</function>\n</tool_call>";
     int ok = 0;
@@ -13668,6 +13721,7 @@ int main() {
   test_vision_stall();
   test_warm_up();
   test_constraint(dir);
+  test_schema_unions(dir);
   test_server(dir);
   test_health_readiness(dir);
   test_cjk_mask_route(dir);

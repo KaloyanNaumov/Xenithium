@@ -131,7 +131,7 @@ constexpr Setting kEntries[] = {
          "`on`  in whole chunks (`XEN_PREFILL_CHUNK`), each split into parts of whole layers (`XEN_PREFILL_PART_MS`) with a generation step for the "
          "other streams after every part. `XEN_PREFILL_STALL_MS` is not used\n"
          "`off`  in short calls of about `XEN_PREFILL_STALL_MS`, one generation step after each\n"
-         "`auto`  on with four cards, off with one or two\n"
+         "`auto`  on with four cards, and with two for Qwen3.8-Flash-Next; off otherwise\n"
          "\n"
          "Gives (on): + speed of the running streams while a prompt is read, and + prompt reading speed where a short call costs nearly as much as a "
          "long one (many experts in host memory).\n"

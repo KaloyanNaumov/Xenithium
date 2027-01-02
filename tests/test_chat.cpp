@@ -719,6 +719,47 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
           check(got == c.a && parser->tool_calls() == static_cast<int>(c.a.size()), std::string(format) + " parser: " + c.what + " (pieces of " + std::to_string(step) + "): " + all);
         }
   }
+  {  // qwen4: a value with a "</parameter>" line of its own. It ends at the one the rest of the call follows
+    auto json_args = [](std::initializer_list<std::pair<const char *, std::string>> args) {
+      json::Value v = json::Value::object();
+      for (const auto &[name, value] : args) v.set(name, json::Value::string(value));
+      return json::dump(v, json::Style::python);
+    };
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}}}])", tools);
+    auto value = [](const std::string &name, const std::string &v) { return "<parameter=" + name + ">\n" + v + "\n</parameter>\n"; };
+    auto call = [](const std::string &values) { return "<tool_call>\n<function=w>\n" + values + "</function>\n</tool_call>"; };
+    const std::string b = value("b", "x"), line = "one\n</parameter>\ntwo", example = "Use:\n```\n" + value("path", "foo") + "```\nend",
+                      two = "```\n" + value("a", "1") + value("b", "2") + "```\nend", quote = "one\n</parameter>\nthen\n" + call(b) + "\nend", open = "one\n<parameter=foo>\ntwo";
+    struct Case { const char *what; std::string reply; std::vector<std::string> args; };
+    const Case cases[] = {
+        {"a line", call(value("a", line)), {json_args({{"a", line}})}},
+        {"a line, then a parameter", call(value("a", line) + b), {json_args({{"a", line}, {"b", "x"}})}},
+        {"a line, then a second call", call(value("a", line)) + "\n" + call(b), {json_args({{"a", line}}), json_args({{"b", "x"}})}},
+        {"an example", call(value("a", example)), {json_args({{"a", example}})}},
+        {"an example, then a parameter", call(value("a", example) + b), {json_args({{"a", example}, {"b", "x"}})}},
+        {"an example with the tool's own names", call(value("a", two)), {json_args({{"a", two}})}},
+        {"a line, then a whole call", call(value("a", quote)), {json_args({{"a", quote}})}},
+        {"an opening line alone", call(value("a", open) + b), {json_args({{"a", open}, {"b", "x"}})}},
+        {"a parameter the tool does not have", call(value("a", "1y") + value("c", "z")), {json_args({{"a", "1y"}, {"c", "z"}})}},
+        {"closed twice", call(value("a", "1y\n</parameter>") + b), {json_args({{"a", "1y"}, {"b", "x"}})}},
+        {"text after the last value", call(value("a", "1y") + "stray\n"), {json_args({{"a", "1y"}})}},
+        {"text between two parameters", call(value("a", "1y") + ",\n" + b), {json_args({{"a", "1y"}, {"b", "x"}})}},
+        {"a misspelt next parameter", call(value("a", "1y") + "<parameter name=\"b\">\nx\n</parameter>\n"), {json_args({{"a", "1y"}})}},
+        {"text for </function>, then a second call", "<tool_call>\n<function=w>\n" + value("a", "1y") + "Done.\n</tool_call>\n" + call(b), {json_args({{"a", "1y"}}), json_args({{"b", "x"}})}}};
+    for (const Case &c : cases)
+      for (const size_t step : {size_t{1}, size_t{9}, c.reply.size()}) {
+        auto parser = text::open_chat_format("qwen4")->parser(false, &tools);
+        std::vector<text::Delta> d;
+        for (size_t i = 0; i < c.reply.size(); i += step) parser->feed(std::string_view(c.reply).substr(i, step), d);
+        parser->finish(d);
+        std::vector<std::string> got;
+        std::string all;
+        for (const auto &x : d)
+          if (x.kind == text::Delta::tool_args) got.push_back(x.text), all += x.text;
+        check(got == c.args, std::string("qwen4 parser, a </parameter> line in a value: ") + c.what + " (pieces of " + std::to_string(step) + "): " + all);
+      }
+  }
   check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
   {
     const char *tmp = std::getenv("TMPDIR");

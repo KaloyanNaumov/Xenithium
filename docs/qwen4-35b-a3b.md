@@ -113,7 +113,8 @@ Totals of the FP8 checkpoint, by tensor category:
   `<think></think>` and starts the parser after it. `preserve_thinking` is on by default. `--thinking off`
   (`XEN_THINKING`) gives requests that send neither `enable_thinking` nor `reasoning_effort` the `off` form.
 - Tool calls are qwen3_coder XML, parsed by `qwen3_xml` with the arguments read as the checkpoint's `Qwen4Detector`
-  reads them (each value typed by the schema's first type).
+  reads them (each value typed by the schema's first type), except that a value may hold a `</parameter>` line: the
+  detector ends the value there, this parser goes on when text follows it.
 
 ## Serving
 

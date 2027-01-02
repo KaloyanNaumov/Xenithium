@@ -365,41 +365,65 @@ const Value *qwen4_properties(const Value *tools, std::string_view name) {
   return nullptr;
 }
 
+constexpr std::string_view kQwen4Open = "<parameter=", kQwen4Close = "\n</parameter>";
+
+// Where the value that starts at `from` ends: the "\n</parameter>" that the rest of the call follows (markup or the end of the
+// body). One with text after it is the value's own, and so is one that closes a "<parameter=" line inside the value
+// (`paired`). Without such an end, or with another parameter before it: the first one. npos: the value is never closed.
+// Not told apart: a value with an unclosed "<parameter=" line and one close too many later in the call read as an example
+// that quotes the parameters between them.
+size_t qwen4_value_end(std::string_view b, size_t from) {
+  const size_t first = b.find(kQwen4Close, from);
+  for (const bool paired : {true, false}) {
+    size_t open = from, quoted = 0;
+    for (size_t c = first; c != npos; c = b.find(kQwen4Close, c + kQwen4Close.size())) {
+      for (; paired && (open = b.find(kQwen4Open, open)) < c; open += kQwen4Open.size()) quoted += open == from || b[open - 1] == '\n';
+      if (quoted > 0) {
+        --quoted;
+        continue;
+      }
+      const std::string_view rest = b.substr(skip_space(b, c + kQwen4Close.size()));
+      if (rest.empty() || rest.front() == '<')
+        return !paired && b.substr(first, c - first).find("\n<parameter=") != npos ? first : c;
+    }
+  }
+  return first;
+}
+
 }  // namespace
 
-// _decode_call's arguments: CRLF -> LF, then every `(?:^|\n)<parameter=(KEY.*?)>\n(VALUE.*?)\n</parameter>` (DOTALL)
-// in order, a repeated key keeping its first position and its last value.
+// _decode_call's arguments: CRLF -> LF, then every `(?:^|\n)<parameter=(KEY.*?)>\n(VALUE)\n</parameter>` (DOTALL)
+// in order, a repeated key keeping its first position and its last value. The reference ends a VALUE at the first
+// "\n</parameter>", which cuts a text that has such a line: see qwen4_value_end.
 Value qwen4_args(std::string_view body0, const Value *tools, std::string_view name) {
   std::string b;
   b.reserve(body0.size());
   for (size_t i = 0; i < body0.size(); ++i)
     if (!(body0[i] == '\r' && i + 1 < body0.size() && body0[i + 1] == '\n')) b += body0[i];
   const Value *props = qwen4_properties(tools, name);
-  constexpr std::string_view kOpen = "<parameter=", kClose = "\n</parameter>";
   Value args = Value::object();
   size_t pos = 0;
   bool at_start = true;  // the ^ alternative: only at offset 0
   while (true) {
     size_t key = std::string::npos, cand = std::string::npos;
-    if (at_start && starts_with(b, kOpen)) {
-      key = kOpen.size();
+    if (at_start && starts_with(b, kQwen4Open)) {
+      key = kQwen4Open.size();
     } else {
-      cand = b.find(std::string("\n").append(kOpen), pos);
+      cand = b.find(std::string("\n").append(kQwen4Open), pos);
       if (cand == std::string::npos) break;
-      key = cand + 1 + kOpen.size();
+      key = cand + 1 + kQwen4Open.size();
     }
     at_start = false;
-    // the lazy key ends at the first ">\n"; the lazy value at the first "\n</parameter>" after it (a later ">\n"
-    // cannot find a "\n</parameter>" the first one did not)
+    // the lazy key ends at the first ">\n"; a later one cannot find a "\n</parameter>" the first one did not
     const size_t gt = b.find(">\n", key);
-    const size_t vend = gt == std::string::npos ? std::string::npos : b.find(kClose, gt + 2);
+    const size_t vend = gt == std::string::npos ? std::string::npos : qwen4_value_end(b, gt + 2);
     if (vend == std::string::npos) {
       if (cand != std::string::npos) pos = cand + 1;
       continue;
     }
     const std::string k = b.substr(key, gt - key);
     args.set(k, qwen4_value(b.substr(gt + 2, vend - gt - 2), props ? props->get(k) : nullptr));
-    pos = vend + kClose.size();
+    pos = vend + kQwen4Close.size();
   }
   return args;
 }

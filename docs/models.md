@@ -131,6 +131,7 @@ models](../README.md#supported-models) table use, so a download under that name 
 | `nanbeige43-33b-int4` | `llama` | [Nanbeige/Nanbeige4.3-33B-INT4](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) |
 | `flint-int4` | `flint` | [RecursiveSI/flint-int4](https://huggingface.co/RecursiveSI/flint-int4) |
 | `NemoChonk-Nano-95B-A7B-Preview` | `nemochonk` | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
+| `Muse-Glimmer-1.5-30B-Thinkingless-GPTQ-Int4-G128` | `muse_glimmer` | [muni501/Muse-Glimmer-1.5-30B-Thinkingless-GPTQ-Int4-G128](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-Thinkingless-GPTQ-Int4-G128) |
 
 A drafter (a `DFlash 2` or `DSpine` block drafter, or the checkpoint's own MTP layer) is a separate checkpoint
 folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders.

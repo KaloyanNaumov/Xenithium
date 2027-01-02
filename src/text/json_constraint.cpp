@@ -296,10 +296,6 @@ class Compiler {
         for (size_t i = n.branches.size(); i-- > 0;)  // (a stack: the first branch is opened first)
           if (const int b = n.branches[i]; seen[static_cast<size_t>(b)] != u) seen[static_cast<size_t>(b)] = u, todo.push_back(b);
       }
-      if (flat[u].size() > kMaxConfigs) {  // a value of it could never start
-        fail("nested anyOf / oneOf with more than " + std::to_string(kMaxConfigs) + " alternatives");
-        return;
-      }
     }
     for (size_t u = 0; u < nodes_.size(); ++u)
       if (nodes_[u].k == K::union_) nodes_[u].branches = std::move(flat[u]);

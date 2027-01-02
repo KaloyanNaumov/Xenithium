@@ -81,7 +81,7 @@ struct Options {
   int max_num_partial_prefills = 1;  // vLLM's name: prompts in flight that take the calls in turn; 1 = the shortest remaining runs to its end
   int long_prefill_token_threshold = 0;  // vLLM's name: a prompt longer than this takes at most this many rows per call; 0 = off
   double prefill_part_ms = -1;  // -1 = the arch's
-  std::string prefill_long_parts = "auto";  // qwen38: long prompts beside decoding in whole chunks run in parts (auto | on | off; auto = four cards); max_decode_gap_ms above 0 decides instead
+  std::string prefill_long_parts = "auto";  // qwen38: long prompts beside decoding in whole chunks run in parts (auto | on | off); max_decode_gap_ms above 0 decides instead
   double max_decode_gap_ms = -1;  // ours: the longest gap between the streams' steps while a prompt is read; whole-chunk calls in parts; -1 = the arch's, 0 = off
   int prefill_merge = 0;  // qwen35 / qwen38: the waiting prompts one prefill call may carry; 1 = one each, 0 = the arch's
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
