@@ -53,6 +53,8 @@ std::vector<st::Rule> option_rules() {
        .why = "only with TP2 (four cards always run by owner rows)", .unsupported = st::Unsupported::refused},
       {.id = "prefill-owner-rows.two-cards", .keys = {"XEN_PREFILL_OWNER_ROWS"}, .when = st::is("XEN_Q38_TP", "2"),
        .why = "only with TP2 (four cards always run by owner rows)"},
+      {.id = "index-split.not-one-card", .keys = {"XEN_INDEX_SPLIT"}, .when = st::is_not("XEN_Q38_TP", "1"),
+       .why = "only with TP2 or TP4 (one card holds every index key)", .unsupported = st::Unsupported::refused},
       {.id = "qsa-prefill.xmx-needs-int8-kv", .keys = {"XEN_QSA_PREFILL"}, .when = st::one_of("XEN_KV", {"int8", "int8-v4"}),
        .why = "xmx needs the int8 or int8-v4 KV (XEN_KV); with bf16 simd is the only kernel", .unsupported = st::Unsupported::refused},
       {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
@@ -71,6 +73,8 @@ std::vector<st::Rule> option_rules() {
       {.id = "prefill-gemm.needs-long-chunks", .keys = {"XEN_PREFILL_GEMM"},
        .when = st::any_of({st::is("XEN_PREFILL_CHUNK", "0"), st::at_least("XEN_PREFILL_CHUNK", kOneDnnMinChunk)}),
        .why = "qwen38: only with a prefill chunk of 2,048+"},
+      {.id = "prefill-long-parts.needs-parts", .keys = {"XEN_PREFILL_LONG_PARTS"}, .when = st::is_not("XEN_PREFILL_PART_MS", "0"),
+       .why = "needs prompt calls in parts (XEN_PREFILL_PART_MS 0 turns them off)"},
       {.id = "prefill-wire.two-cards", .keys = {"XEN_PREFILL_WIRE"}, .when = st::is_not("XEN_Q38_TP", "1"), .why = "TP1 has no two-card sums"},
 
       // ---- refuses ----
@@ -125,8 +129,9 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.arch = "qwen38";
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
-           C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
+           C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics, C::deny_tokens};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE",
+             "XEN_KV_HOST_GIB", "XEN_PREFIX_CACHE_DISK", "XEN_PREFIX_CACHE_DISK_GIB", "XEN_PREFIX_CACHE_DISK_MAX_AGE", "XEN_PREFILL_LONG_PARTS"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

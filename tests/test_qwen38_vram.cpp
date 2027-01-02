@@ -7,7 +7,8 @@
 // counted for the ranking or any serving feature, and kept for the serving features when the ranking file fails.
 // The routed experts' spans (ModelOptions::expert_spans): a load under expert TP without the table is refused, the
 // shapes carry the options' table, a card's blob bytes are its own span's in every size function, and the prepacked
-// two-card blobs fit the equal halves only.
+// two-card blobs fit the equal halves only. A MoE CPU path that cannot run the experts takes nothing from the cold
+// experts' other ways.
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -17,6 +18,7 @@
 
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
 
 namespace {
 
@@ -166,6 +168,42 @@ void test_split_tables() {
         "equal spans with W4A8, and uneven spans on the W4A16 prompt path, are not refused");
 }
 
+// The MoE CPU path asked for but not able to run these experts: the cold experts' other ways (the exchange, the one-card
+// fetch) keep their set-aside, the same as with the path off. A path that runs takes it, as before.
+void test_refused_cpu_path(const q::Config &c) {
+  const auto options = [&c](const char *mode, int decode_a8, int cards) {
+    q::ModelOptions o = on_cards(auto_fetch(64), c, cards);
+    o.exchange = true, o.decode_moe_a8 = decode_a8, o.moe_cpu.mode = mode;
+    return o;
+  };
+  const auto same_as_off = [](const q::Config &cfg, q::ModelOptions o, int cards) {
+    const q::ColdBytes asked = q::cold_bytes(cfg, o, cards);
+    const q::ColdVram asked_vram = q::cold_vram(cfg, o, cards, 8356);
+    o.moe_cpu.mode = "off";
+    const q::ColdVram off_vram = q::cold_vram(cfg, o, cards, 8356);
+    return asked.spare_blobs == o.exchange_spares && asked.cpu_state == 0 && asked_vram.blobs == off_vram.blobs &&
+           asked_vram.table_bytes == off_vram.table_bytes;
+  };
+  q::Config tuned = c;  // a checkpoint tuned for int8 activations
+  tuned.act_bits = 8;
+  for (const int cards : {1, 2}) {
+    CHECK(same_as_off(c, options("auto", 1, cards), cards), "W4A8 decode experts, %d card(s): the set-aside of the path off", cards);
+    CHECK(same_as_off(tuned, options("auto", -1, cards), cards), "W4A8 by the checkpoint, %d card(s): the set-aside of the path off", cards);
+  }
+  CHECK(q::prefill_fetch_blobs(c, options("auto", 1, 1), 1, 8356) == q::kPfFetchAutoMax, "W4A8 decode experts on one card: the auto fetch stays on");
+  q::Config fp8 = c;
+  fp8.experts_format = q::Config::ExpertFormat::fp8;
+  CHECK(same_as_off(fp8, options("auto", 0, 2), 2), "FP8 experts: the set-aside of the path off");
+  if (xenithium::kernels::moe_cpu_detect("auto") == xenithium::kernels::MoeCpuIsa::none) {
+    CHECK(same_as_off(c, options("auto", 0, 2), 2), "a CPU without the instructions: the set-aside of the path off");
+    return;
+  }
+  for (const q::Config &cfg : {c, tuned}) {  // (the default decode is W4A16 whatever the checkpoint was tuned for)
+    const q::ColdBytes z = q::cold_bytes(cfg, options("auto", 0, 2), 2);
+    CHECK(z.spare_blobs == 0 && z.cpu_state > 0, "W4A16 decode experts: the CPU path runs, no spare blobs (%d)", z.spare_blobs);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -179,9 +217,11 @@ int main() {
   CHECK(q::prefill_fetch_blobs(c, a, 1, 2400) == 0, "one card: off below kPfFetchAutoMin");
   CHECK(q::prefill_fetch_blobs(c, a, 1, 0) == 0, "nothing cold: off");
   CHECK(q::prefill_fetch_blobs(c, a, 2, 8356) == 0 && q::prefill_fetch_blobs(c, a, 4, 8356) == 0, "two and four cards: off");
-  q::ModelOptions cpu = a;
+  q::ModelOptions cpu = on_cards(a, c, 1);
   cpu.moe_cpu.mode = "auto";
-  CHECK(q::prefill_fetch_blobs(c, cpu, 1, 8356) == 0, "the MoE CPU path: off");
+  const bool cpu_runs = xenithium::kernels::moe_cpu_detect("auto") != xenithium::kernels::MoeCpuIsa::none;
+  CHECK(q::prefill_fetch_blobs(c, cpu, 1, 8356) == (cpu_runs ? 0 : q::kPfFetchAutoMax), "the MoE CPU path: off where this host's CPU can run it");
+  test_refused_cpu_path(c);
   q::ModelOptions no_tp = a;
   no_tp.moe_tp = false;
   CHECK(q::prefill_fetch_blobs(c, no_tp, 1, 8356) == 0, "without the expert TP layout: off");

@@ -31,7 +31,7 @@ config_example=config/console.example.env
 # Where builds before config/ kept it; the next run moves it.
 legacy_config=console.env
 keys_file=models/console/keys.json
-fallback_addr=127.0.0.1:8800
+fallback_addr=0.0.0.0:8800
 # The settings console.env may set: the ones xenithium-launch --web reads, and the address.
 config_keys=(XEN_CONSOLE_ADDR XEN_CONSOLE_TOKEN XEN_CONSOLE_AUTH XEN_CONSOLE_HOSTS XEN_ADMIN_TOKEN)
 # The ones the console reads from the file itself (and rewrites from its Keys screen): kept out of its environment, or

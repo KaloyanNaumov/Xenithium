@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -34,11 +35,15 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/expert_store.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/common/wire_bufs.hpp"
+#include "xenithium/arch/common/wire_words.hpp"
+#include "xenithium/arch/qwen38/flag_seq.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/model/ocast.hpp"
@@ -48,11 +53,15 @@
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/ple_table.hpp"
 #include "xenithium/arch/qwen38/qsa.hpp"
+#include "xenithium/arch/qwen38/wires.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
+#include "xenithium/kernels/attention/kv_copy.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/arch/common/image_store_fwd.hpp"
+#include "xenithium/model/kv_host_pages.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/model/expert_cache.hpp"
@@ -179,6 +188,20 @@ struct ModelOptions {
   // its tokens; tokens = each every other token (a quarter of the K / V per card; the partner's q heads replicated, one
   // pair exchange per attention layer, a numerics change). The MTP layer's KV follows. Four cards only.
   kernels::QsaKvSplit kv_split = kernels::QsaKvSplit::heads;
+  // Where the indexer's compressed keys are stored (kernels/attention/qsa.hpp): replicated = on every card; blocks =
+  // each block's key on one card, 1 / cards of them each, for an exchange of the cards' candidate lists per selecting
+  // layer. The same bits. The MTP layer's follow. Two or four cards.
+  kernels::QsaIndexSplit index_split = kernels::QsaIndexSplit::replicated;
+  double kv_host_gib = 0;  // pinned host memory for the KV of parked sequences the pool has no room for (0: none)
+  // Running sequences keep their old pages in that host memory and go on decoding (src/arch/qwen38/kv_tier.hpp).
+  // window_tokens: a sequence's newest tokens, always in the pool. cache_tokens: the pool's part that holds copies of
+  // the blocks selected most (0: the tier is off).
+  struct KvTierOptions {
+    int64_t window_tokens = 8192;
+    int64_t cache_tokens = 0;
+    [[nodiscard]] bool on() const { return cache_tokens > 0; }
+  };
+  KvTierOptions kv_tier;
   int64_t hot = -1;                   // hot experts per card; -1 = measured from free VRAM
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
@@ -191,6 +214,7 @@ struct ModelOptions {
   // head_rescore T > 0: the two-stage lm_head on decode steps (Head: an int4 RTN copy at load, ~0.27 GB per card for
   // Qwen4-35B-A3B's vocab, scores; each row's top T 16-column tiles rescored by the int8 rows). --lm-head int4-rescore.
   int head_rescore = 0;
+  bool deny_tokens = false;  // room for a set of token ids a slot's picks may not take (TokenDeny)
   bool verify_experts = false;        // hash every expert blob at load and verify after
   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
@@ -549,6 +573,7 @@ struct ColdVram {
 struct ModelDims;
 struct MtpPassBytes;
 struct ColdBytes;
+class KvTier;
 
 class Model {
  public:
@@ -648,6 +673,8 @@ class Model {
     double host_ms = 0;
   };
   ExchangeStats exchange_stats() const { return x_st_; }
+  // Between steps. Paused: no new round (one that started goes through its stages). Going on counts the reads from now.
+  void pause_exchange(bool paused);
   // The decode expert cache (ModelOptions::expert_cache): sized from the free VRAM of the tighter card once the warm-up
   // and the graphs recorded ahead hold theirs (the server calls it then), filled with the cold experts read most so far;
   // returns its state line ("off (why)" or its size).
@@ -675,6 +702,15 @@ class Model {
   std::string expert_stats_note(double step_ms, uint64_t tokens);
   int prefill_fetch_bufs() const { return pf_bufs_; }
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only
+  // ---- parked sequences in host memory (ModelOptions::kv_host_gib; core::StepModel::kv_move_out) ----
+  int64_t kv_host_tokens() const { return static_cast<int64_t>(kv_host_.pages()) * model::KvPages::kPageTokens; }
+  int64_t kv_host_free_tokens() const { return static_cast<int64_t>(kv_host_.free_pages()) * model::KvPages::kPageTokens; }
+  // (a running sequence with only its old pages there: 0)
+  int64_t kv_host_held_tokens(int slot) const {
+    return kv_old_pages_[static_cast<size_t>(slot)] > 0 ? 0 : static_cast<int64_t>(kv_host_.held_pages(slot)) * model::KvPages::kPageTokens;
+  }
+  bool kv_move_out(int slot, int64_t tokens);
+  void kv_move_in(int slot, int64_t tokens);
   // ---- the prefix cache (ModelOptions:snap_gib) ----
   // A snapshot is what a slot's sequence holds outside its KV pages, at its position right after a prefill call: every
   // GDN layer's S and both conv windows, every QSA layer's raw indexer-key ring, the PLE position ring, the drafter's
@@ -686,6 +722,7 @@ class Model {
   // prefill call (after a prefill, or after decode steps whose last accept count the next call replays).
   size_t snap_bytes(int c) const;
   int snap_capacity() const { return snap_cap_; }
+  bool snap_savable(int slot) const;  // a prefill call was the last on the slot (decode steps leave rows pending)
   int snap_save(int slot);  // an id, -1 = every snapshot in use (or no store)
   // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine's idle work after the
   // load); returns the ids pinned (0: all are)
@@ -693,6 +730,11 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // Optional on-disk tier of the prefix cache: snapshot state plus the target's / drafter's KV pages.
+  std::string snap_disk_key() const;
+  size_t snap_disk_bytes(int slot, int64_t pos) const;
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes);  // pages in host memory too
+  bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes);
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
@@ -847,6 +889,7 @@ class Model {
   // T + util::gumbel(key, pos + pass, token)) with inv_t = 1 / T; inv_t 0 = argmax (greedy). Only with the draft
   // vocabulary head (ModelOptions::mtp_vocab); the target's-lm_head path keeps argmax drafts.
   void set_draft_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
+  TokenDeny *token_deny() { return deny_.get(); }  // null without ModelOptions::deny_tokens
   const StepTimes &times() const { return t_; }
   // Step graphs recorded so far and the host time spent recording + finalizing them (ms).
   int graphs_recorded() const { return graphs_n_; }
@@ -949,7 +992,8 @@ class Model {
   // Do the two cards hold bit-identical residuals and final-mixer outputs now?
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE, the drafter's << 4), OR over the cards; 0 = none.
-  uint32_t wire_errors();
+  uint32_t wire_errors();  // the waits between the cards that expired so far (bit = wire); 0 = none
+  [[nodiscard]] std::span<const core::WireTimeouts> wire_timeouts() const;  // the expired waits so far, by wire
 
   // The last step's routing (card 0's records; both cards route identically): ids
   // [layer][rows][topk], global expert ids, descending weight.
@@ -1231,6 +1275,7 @@ class Model {
   void gdn_cap_stage(int layer, int rows);  // queues layer's copies (the step's submission)
   void gdn_cap_deliver();                   // after the step: fn per linear layer, in order
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+  std::unique_ptr<TokenDeny> deny_;   // ModelOptions::deny_tokens; null: off
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
   MoeSet ms_;
@@ -1309,6 +1354,7 @@ class Model {
   [[nodiscard]] std::vector<uint8_t> lent_mask() const;  // [layer][blob]: lent now; empty while nothing is
   void mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold);  // blob e's entry in card c's host mirrors
   std::unique_ptr<model::Placement> xpl_;
+  bool x_paused_ = false;
   std::vector<XSwap> xr_;
   int xr_stage_ = 0;
   int64_t x_step_ = 0;
@@ -1403,7 +1449,29 @@ class Model {
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
   int32_t *fork_pages_[kMaxCards] = {};
+  // Parked sequences in host memory: which host pages each slot holds, and per card one pinned buffer for each of
+  // kv_page_bufs' with the same page layout. kv_host_alloc: after the experts' load, cut to the host RAM they and the
+  // snapshots leave.
+  enum class KvPlace : uint8_t { pool, host };
+  model::KvHostPages kv_host_;
+  std::vector<kernels::KvPageBuf> kv_host_bufs_[kMaxCards];
+  void kv_host_alloc();
+  void kv_host_drop(int slot);  // the slot's host pages back, old pages of a running sequence too
+  // The tier (ModelOptions::kv_tier). Slot s's logical pages [0, kv_old_pages_[s]) are index-only: their K / V are on the
+  // slot's first host pages. (A sequence parked in host memory holds host pages and no old ones.)
+  std::unique_ptr<KvTier> kv_tier_;
+  std::vector<int> kv_old_pages_;
+  int kv_index_pages_ = 0;  // index-only page ids past the pool: the host pages planned before the pool is allocated
+  [[nodiscard]] double kv_page_bytes_all() const;  // one page over every card
+  void kv_tier_setup();
+  void kv_move_old_pages(int slot);    // out of the pool: the pages behind the window
+  void kv_return_old_pages(int slot);  // back into it (a prompt call reads its slot's K / V there); throws when it is full
+  void kv_tier_step_done(std::span<const SeqRows> segs, int rows);
+  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;  // every paged KV buffer of card c, the MTP layer's too
+  std::vector<int32_t> pool_pages_of(int slot, int n) const;  // the pool pages of the slot's first n logical pages
+  void kv_copy(KvPlace from, std::span<const int32_t> src, KvPlace to, std::span<const int32_t> dst);  // page src[i] -> dst[i] on every card; waits
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+  [[nodiscard]] size_t disk_stage_pages(int c) const;  // prefix_disk.cpp: KV pages per copy of a disk checkpoint
   void snap_copy(int slot, SnapRec &r, bool save);
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   // One sequence slot's host state.
@@ -1422,7 +1490,8 @@ class Model {
     bool run_tree = false;
     uint64_t path = 0;                 // the last commit's tree path word (rows.hpp kSegPath; 0 = a chain): the GDN replays it
     bool pf_committed = false;        // the last call on the slot was a prefill call (a snapshot may follow)
-    bool broken = false;              // a prefill call of the slot was aborted (no live resume)
+    bool broken = false;              // a prefill call of the slot was aborted, or a wait of its step expired (no live resume)
+    bool tainted = false;             // the drafter's rows of it may be wrong (an expired wait): no snapshot, no live resume
   };
   std::vector<Seq> seqs_;
   int slot_ = 0;
@@ -1493,7 +1562,29 @@ class Model {
   int pf_kv_parity_ = 0;
   // A copy of `sc` with the pair's mailbox at decode region `region` (qs_.layers.size() = the MTP layer's).
   kernels::QsaScratch qsa_pair_region(const kernels::QsaScratch &sc, int region) const;
-  uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
+  // ---- the waits between the cards (wires.cpp) ----
+  void *wire_mem_ = nullptr;     // their error words, pinned host
+  WireWords wires_;
+  WireBufs dec_wire_bufs_, pf_wire_bufs_;  // what an expired wait of a decode step / a prompt call leaves behind
+  std::array<core::WireTimeouts, wires::kKinds.size()> wire_counts_ = [] {
+    std::array<core::WireTimeouts, wires::kKinds.size()> n{};
+    for (size_t i = 0; i < n.size(); ++i) n[i].wire = wires::kKinds[i];
+    return n;
+  }();
+  uint64_t wire_steps_ = 0, pf_calls_ = 0;        // the steps and prompt calls so far
+  uint64_t draft_slots_ = 0, ctx_slots_ = 0;      // the slots of the drafter's passes, and of its context passes, since the last check
+  void wires_init();
+  void wires_count(const std::vector<WireWords::Hit> &hits);
+  void wires_taint(uint64_t slots);
+  void wires_reset(bool step, bool prompt);
+  std::string wires_lines(const std::vector<WireWords::Hit> &hits);
+  void wires_note_draft(int slot);
+  void wires_part_begin();
+  // Called where the host has waited for the step / the prompt call's part (end: the call is done but for the drafter's
+  // context). Throws util::WireTimeoutError with the call's slots when its rows cannot be trusted.
+  void wires_check_step(const std::vector<SeqRows> &segs, std::chrono::steady_clock::time_point t0);
+  void wires_check_prompt(bool end);
+  PromptFlagSeq<kPfLanesMax, kernels::kPairSplitSeqs> pf_seq_;  // the numbers on the split sums' flag lines, per lane
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
   // queues stay as served (without event profiling)

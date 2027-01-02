@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -165,24 +166,49 @@ void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int co
   });
 }
 
+sycl::event deny_tokens(sycl::queue &q, float *logits, int ld, int rows, int n, int col_base, const uint64_t *denied, const uint8_t *row_flags) {
+  if (rows < 1 || n < 1 || ld < n || col_base < 0 || !denied || !row_flags) throw std::invalid_argument("deny_tokens: shape");
+  const sycl::nd_range<2> grid({static_cast<size_t>(rows), static_cast<size_t>(pick_chunks(n)) * kPickItems}, {1, kPickItems});  // greedy_pick's (row, chunk) grid
+  return q.parallel_for<class DenyTokens>(grid, [=](sycl::nd_item<2> it) {
+    const size_t r = it.get_group(0);
+    if (!row_flags[r]) return;
+    const int c0 = static_cast<int>(it.get_group(1)) * kPickChunk, c1 = sycl::min(n, c0 + kPickChunk);
+    for (int c = c0 + static_cast<int>(it.get_local_id(1)); c < c1; c += kPickItems) {
+      const int id = col_base + c;
+      if ((denied[id >> 6] >> (id & 63)) & 1) logits[r * static_cast<size_t>(ld) + static_cast<size_t>(c)] = -std::numeric_limits<float>::infinity();
+    }
+  });
+}
+
+void deny_tokens_ref(float *row, int n, int col_base, const uint64_t *denied) {
+  for (int c = 0; c < n; ++c)
+    if (const int id = col_base + c; (denied[id >> 6] >> (id & 63)) & 1) row[c] = -std::numeric_limits<float>::infinity();
+}
+
 // ---- the two-stage lm_head's shortlist ----
 namespace {
 
 constexpr int kHsTile = 16, kHsSuper = 16, kHsNP = 32;  // columns per tile, tiles per super tile, keys per lane (<= 512 / 16)
+constexpr int kHsNPWide = 64;  // keys per lane of the tiles of up to 64 super tiles (kHeadCandTilesMax x kHsSuper / 16)
+static_assert(kHsNPWide * 16 >= kHeadCandTilesMax * kHsSuper && kHsNP * 16 >= kHeadTilesMax * kHsSuper);
 
 inline uint32_t float_key(float v) {  // order-preserving image of an fp32 (NaN above +inf: a NaN tile is rescored)
   const uint32_t u = sycl::bit_cast<uint32_t>(v);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-// Exact top-T of the 16 x kHsNP keys a sub-group holds (lane l, slot j = key j * 16 + l in index order; key 0 = none),
-// ascending index into out[0..T): the T-th largest key by a 2-bit-per-step threshold search on packed 10-bit counts, then
+// Exact top-T of the 16 x NP keys a sub-group holds (lane l, slot j = key j * 16 + l in index order; key 0 = none),
+// ascending index into out[0..T): the T-th largest key by a 2-bit-per-step threshold search on packed counts, then
 // an ordered compaction (keys above it, then equal keys from the lowest index).
-template <class Sg, class Id>
-inline void sg_topk(const Sg &sg, const uint32_t (&kv)[kHsNP], int T, Id id, int32_t *out) {
+template <int NP, class Sg, class Id>
+inline void sg_topk(const Sg &sg, const uint32_t (&kv)[NP], int T, Id id, int32_t *out) {
+  // three counts of up to 16 x NP in one word: 10 bits each hold 512, not 1,024
+  using Pack = std::conditional_t<(16 * NP < 1024), uint32_t, uint64_t>;
+  constexpr int kBits = 16 * NP < 1024 ? 10 : 20;
+  constexpr Pack kField = (Pack{1} << kBits) - 1;
   uint32_t mx = 0, mn = 0xFFFFFFFFu;
 #pragma unroll
-  for (int j = 0; j < kHsNP; ++j) mx = sycl::max(mx, kv[j]), mn = kv[j] ? sycl::min(mn, kv[j]) : mn;
+  for (int j = 0; j < NP; ++j) mx = sycl::max(mx, kv[j]), mn = kv[j] ? sycl::min(mn, kv[j]) : mn;
   mx = sycl::reduce_over_group(sg, mx, sycl::maximum<uint32_t>());
   mn = sycl::reduce_over_group(sg, mn, sycl::minimum<uint32_t>());
   const uint32_t diff = mx ^ mn;
@@ -190,20 +216,20 @@ inline void sg_topk(const Sg &sg, const uint32_t (&kv)[kHsNP], int T, Id id, int
   uint32_t base = left == 32 ? 0u : (mx >> left) << left;  // count(key >= base) >= T (base <= every valid key)
   while (left > 0) {
     const int w = left >= 2 ? 2 : 1, shift = left - w;
-    uint32_t pk = 0;  // count(key >= base | d << shift) for d = 1..3, 10 bits each (16 x 32 keys <= 512)
+    Pack pk = 0;  // count(key >= base | d << shift) for d = 1..3
 #pragma unroll
     for (int d = 1; d < 4; ++d) {
       if (d >= (1 << w)) break;
       const uint32_t c = base | (static_cast<uint32_t>(d) << shift);
       uint32_t n = 0;
 #pragma unroll
-      for (int j = 0; j < kHsNP; ++j) n += kv[j] >= c;
-      pk |= n << (10 * (d - 1));
+      for (int j = 0; j < NP; ++j) n += kv[j] >= c;
+      pk |= static_cast<Pack>(n) << (kBits * (d - 1));
     }
-    pk = sycl::reduce_over_group(sg, pk, sycl::plus<uint32_t>());
+    pk = sycl::reduce_over_group(sg, pk, sycl::plus<Pack>());
     int best = 0;
     for (int d = (1 << w) - 1; d >= 1; --d)
-      if (static_cast<int>((pk >> (10 * (d - 1))) & 0x3FFu) >= T) {
+      if (static_cast<int>((pk >> (kBits * (d - 1))) & kField) >= T) {
         best = d;
         break;
       }
@@ -213,11 +239,11 @@ inline void sg_topk(const Sg &sg, const uint32_t (&kv)[kHsNP], int T, Id id, int
   const uint32_t th = base;  // the T-th largest key
   int gt = 0;
 #pragma unroll
-  for (int j = 0; j < kHsNP; ++j) gt += kv[j] > th;
+  for (int j = 0; j < NP; ++j) gt += kv[j] > th;
   const int need = T - sycl::reduce_over_group(sg, gt, sycl::plus<int>());
   int o = 0, eq_seen = 0;
 #pragma unroll
-  for (int j = 0; j < kHsNP; ++j) {
+  for (int j = 0; j < NP; ++j) {
     const bool isgt = kv[j] > th, iseq = kv[j] == th;
     const int eqb = sycl::exclusive_scan_over_group(sg, static_cast<int>(iseq), sycl::plus<int>());
     const bool take = isgt || (iseq && eq_seen + eqb < need);
@@ -230,7 +256,7 @@ inline void sg_topk(const Sg &sg, const uint32_t (&kv)[kHsNP], int T, Id id, int
 
 template <bool BF16>
 class HeadTileMax;
-template <bool BF16>
+template <bool BF16, int NP>
 class HeadTopTiles;
 class HeadCandGather;
 
@@ -243,12 +269,38 @@ inline uint32_t tile_key_bf16(float v) {
   return ordered_bf16(sycl::bit_cast<uint16_t>(h));
 }
 
+// The second stage: each row's top T super tiles by skeys, then the top T of their tiles by keys (NP x 16 >= T x kHsSuper).
+template <bool BF16, int NP>
+sycl::event top_tiles(sycl::queue &q, int rows, int NT, int NS, int T, const uint32_t *keys, const uint32_t *skeys, int32_t *tiles, int ostr, int tbase) {
+  return q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<int32_t, 1> ss(sycl::range<1>(static_cast<size_t>(T)), h);
+    h.parallel_for<HeadTopTiles<BF16, NP>>(sycl::nd_range<1>(static_cast<size_t>(rows) * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const int r = static_cast<int>(it.get_group(0)), ln = static_cast<int>(it.get_local_id(0));
+      const auto sg = it.get_sub_group();
+      uint32_t kv[NP];
+#pragma unroll
+      for (int j = 0; j < NP; ++j) {
+        const int s = j * 16 + ln;
+        kv[j] = s < NS ? skeys[static_cast<size_t>(r) * NS + s] : 0u;
+      }
+      sg_topk(sg, kv, T, [&](int j) { return j * 16 + ln; }, &ss[0]);
+      sycl::group_barrier(it.get_group());
+#pragma unroll
+      for (int j = 0; j < NP; ++j) {  // slot j < T: super tile ss[j]'s tile ln (ascending tiles in index order)
+        const int t = j < T ? ss[j] * kHsSuper + ln : NT;
+        kv[j] = t < NT ? keys[static_cast<size_t>(r) * NT + t] : 0u;
+      }
+      sg_topk(sg, kv, T, [&](int j) { return ss[j] * kHsSuper + ln + tbase; }, tiles + static_cast<size_t>(r) * ostr);
+    });
+  });
+}
+
 // One part of a row: columns [0, n) of logits (stride ld), its top T tiles at tiles[r * ostr + i] as tile + tbase.
 template <bool BF16>
 sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, int ostr, int tbase,
                         sycl::event *max_event, const uint16_t *mask, int mld) {
   const int NT = n / kHsTile, NS = (NT + kHsSuper - 1) / kHsSuper;
-  if (rows < 1 || rows > kPickMaxRows || n % kHsTile || ld < n || T < 1 || T > kHeadTilesMax || NS > kHsNP * 16 || NS < T)
+  if (rows < 1 || rows > kPickMaxRows || n % kHsTile || ld < n || T < 1 || T > (BF16 ? kHeadCandTilesMax : kHeadTilesMax) || NS > kHsNP * 16 || NS < T)
     throw std::invalid_argument("head_select_tiles: shape");
   auto *keys = static_cast<uint32_t *>(scratch);  // [rows][NT]
   uint32_t *skeys = keys + static_cast<size_t>(kPickMaxRows) * NT;  // [rows][NS]
@@ -291,27 +343,9 @@ sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, i
     if (sg.get_local_linear_id() == 0) skeys[r * NS + t / kHsSuper] = sk;
   });
   if (max_event) *max_event = me;
-  return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<int32_t, 1> ss(sycl::range<1>(kHeadTilesMax), h);
-    h.parallel_for<HeadTopTiles<BF16>>(sycl::nd_range<1>(static_cast<size_t>(rows) * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-      const int r = static_cast<int>(it.get_group(0)), ln = static_cast<int>(it.get_local_id(0));
-      const auto sg = it.get_sub_group();
-      uint32_t kv[kHsNP];
-#pragma unroll
-      for (int j = 0; j < kHsNP; ++j) {
-        const int s = j * 16 + ln;
-        kv[j] = s < NS ? skeys[static_cast<size_t>(r) * NS + s] : 0u;
-      }
-      sg_topk(sg, kv, T, [&](int j) { return j * 16 + ln; }, &ss[0]);
-      sycl::group_barrier(it.get_group());
-#pragma unroll
-      for (int j = 0; j < kHsNP; ++j) {  // slot j < T: super tile ss[j]'s tile ln (ascending tiles in index order)
-        const int t = j < T ? ss[j] * kHsSuper + ln : NT;
-        kv[j] = t < NT ? keys[static_cast<size_t>(r) * NT + t] : 0u;
-      }
-      sg_topk(sg, kv, T, [&](int j) { return ss[j] * kHsSuper + ln + tbase; }, tiles + static_cast<size_t>(r) * ostr);
-    });
-  });
+  if constexpr (BF16)
+    if (T > kHeadTilesMax) return top_tiles<BF16, kHsNPWide>(q, rows, NT, NS, T, keys, skeys, tiles, ostr, tbase);
+  return top_tiles<BF16, kHsNP>(q, rows, NT, NS, T, keys, skeys, tiles, ostr, tbase);
 }
 
 // A row wider than one sub-group's 512 super tiles (TP1's whole vocabulary: 970) in head_select_parts(n) equal parts, each
