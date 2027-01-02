@@ -23,6 +23,7 @@ constexpr size_t kMaxAlternatives = 256;  // schemas per anyOf / oneOf
 // Live configurations of a state: one per alternative until the bytes tell them apart, so nested anyOf lists multiply
 // (20 objects x 20 names = 400). A state that needs more fails the constraint (ConfigSet::overflowed).
 constexpr size_t kMaxConfigs = 1024;
+constexpr size_t kMaxUnionSteps = 10000000;  // the work of opening a schema's unions (Compiler::open_unions)
 constexpr size_t kMaxMasks = 2048;  // cached states per spec (~31 KB each at 248K tokens)
 
 // ---------------------------------------------------------------- the compiled schema
@@ -48,7 +49,7 @@ struct Node {
   // literals: raw bytes each (JSON text, or a guided_choice's text)
   std::vector<std::string> lits;
   // union
-  std::vector<int> branches;
+  std::vector<int> branches;  // after open_unions: distinct nodes that are no unions
 };
 
 bool is_ws(uint8_t b) { return b == ' ' || b == '\n' || b == '\t' || b == '\r'; }
@@ -154,6 +155,36 @@ class Compiler {
         fail("a $ref leads back to itself without a value in between");
         return;
       }
+  }
+
+  // Every union's branches as the distinct nodes it stands for, unions in unions ($ref among them) opened. A value then
+  // starts one configuration per node; without this, a union reached on several paths is followed once per path, and
+  // nested lists over shared $defs multiply. After refuse_endless_unions.
+  void open_unions() {
+    std::vector<std::vector<int>> flat(nodes_.size());
+    std::vector<size_t> seen(nodes_.size(), nodes_.size());  // the union that met the node last
+    size_t steps = 0;
+    for (size_t u = 0; u < nodes_.size(); ++u) {
+      if (nodes_[u].k != K::union_) continue;
+      std::vector<int> todo{static_cast<int>(u)};
+      while (!todo.empty()) {
+        if (++steps > kMaxUnionSteps) {
+          fail("the schema's anyOf / oneOf are too many to open");
+          return;
+        }
+        const int at = todo.back();
+        todo.pop_back();
+        const Node &n = nodes_[static_cast<size_t>(at)];
+        if (n.k != K::union_) {
+          flat[u].push_back(at);
+          continue;
+        }
+        for (size_t i = n.branches.size(); i-- > 0;)  // (a stack: the first branch is opened first)
+          if (const int b = n.branches[i]; seen[static_cast<size_t>(b)] != u) seen[static_cast<size_t>(b)] = u, todo.push_back(b);
+      }
+    }
+    for (size_t u = 0; u < nodes_.size(); ++u)
+      if (nodes_[u].k == K::union_) nodes_[u].branches = std::move(flat[u]);
   }
 
  private:
@@ -1196,6 +1227,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
     Compiler c(schema);
     const int root = c.compile(schema, 0);
     c.refuse_endless_unions();
+    if (c.err.empty()) c.open_unions();
     if (!c.err.empty()) {
       err = c.err;
       return nullptr;

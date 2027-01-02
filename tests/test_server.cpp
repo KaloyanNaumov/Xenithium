@@ -4771,6 +4771,38 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   (void)computed;
 }
 
+// Alternatives that multiply through shared $defs are matched once each.
+void test_schema_unions(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  const auto compiled = [&](const std::string &schema) {
+    json::Value s;
+    err.clear();
+    json::parse(schema, s);
+    return text::compile_json_constraint(s, false, cv, -1, err);
+  };
+  const auto takes = [&](const std::shared_ptr<const core::ConstraintSpec> &spec, const char *doc) {
+    const auto w = text::walk_constraint(*spec, tok.encode(doc));
+    return w.first_rejected < 0 && w.complete;
+  };
+  // five levels of eight references each: 8^5 paths to one string
+  std::string nested = R"({"$defs":{)";
+  for (int i = 0; i < 5; ++i) {
+    nested += std::string(i ? "," : "") + "\"a" + std::to_string(i) + "\":{\"anyOf\":[";
+    for (int w = 0; w < 8; ++w) nested += std::string(w ? "," : "") + (i < 4 ? "{\"$ref\":\"#/$defs/a" + std::to_string(i + 1) + "\"}" : R"({"type":"string"})");
+    nested += "]}";
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto deep = compiled(nested + R"(},"$ref":"#/$defs/a0"})");
+  const bool deep_ok = deep && takes(deep, R"("ab")") && !takes(deep, "1");
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  expect(deep_ok && ms < 200, "structured output: five levels of anyOf over shared $defs are matched once each (" + std::to_string(ms) + " ms)");
+  const auto list = compiled(R"({"$defs":{"n":{"type":"object","properties":{"next":{"anyOf":[{"$ref":"#/$defs/n"},{"type":"null"}]}},"required":["next"]}},"$ref":"#/$defs/n"})");
+  expect(list && takes(list, R"({"next":{"next":null}})"), "structured output: recursion through a property is unchanged");
+}
+
 // The schema rules neither grammar enforces are found where the document can reach them, and nowhere else.
 void test_unenforced_schema_rule() {
   const auto rule = [](const char *text) {
@@ -11637,6 +11669,7 @@ int main() {
   test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);
+  test_schema_unions(dir);
   test_server(dir);
   test_cjk_mask_route(dir);
   test_prefix_mark(dir);
