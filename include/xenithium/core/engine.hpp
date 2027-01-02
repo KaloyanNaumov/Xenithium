@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/core/wire_timeouts.hpp"
+
 
 namespace xenithium::core {
 
@@ -282,6 +284,8 @@ struct Stats {
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  std::vector<WireTimeouts> wire_timeouts;  // StepModel::wire_timeouts
+  uint64_t wire_recomputed = 0;     // requests computed again because a wait between the cards expired in a call of theirs
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they

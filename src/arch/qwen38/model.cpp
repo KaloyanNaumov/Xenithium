@@ -320,7 +320,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
+  wires_init();
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
+  for (int c = 0; c < nc_; ++c) head_->set_wire_error(c, wires_.at(c, wires::kPick));
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
   if (opt.deny_tokens) head_->set_deny((deny_ = std::make_unique<TokenDeny>(fab, head_->vocab_per_card(), opt.slots)).get());
   hs_ = HcSet::from(*dense_, cfg_, nc_);
@@ -420,7 +422,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, z.pair_inbox));
       K.mem.push_back(K.pw.inbox);
     }
-    K.pw.error = static_cast<uint32_t *>(dev(z.wire_error));
+    K.pw.error = wires_.at(c, wires::kDecodeSum);
+    for (bf16 *p : {K.xa, K.ya, K.xm, K.ym}) dec_wire_bufs_.zero(static_cast<size_t>(c), p, z.act);
+    dec_wire_bufs_.mailbox(static_cast<size_t>(c), K.pw.inbox, z.pair_inbox);
     K.lp = static_cast<float *>(dev(z.lp));
     // MoE
     K.msc.logits = static_cast<float *>(dev(z.moe_logits));
@@ -443,7 +447,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, z.moe_inbox));
       K.mem.push_back(K.mw.inbox);
     }
-    K.mw.error = static_cast<uint32_t *>(dev(z.wire_error));
+    K.mw.error = wires_.at(c, wires::kDecodeExperts);
+    dec_wire_bufs_.mailbox(static_cast<size_t>(c), K.mw.inbox, z.moe_inbox);
+    dec_wire_bufs_.zero(static_cast<size_t>(c), K.msc.h, z.moe_h);
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     K.gsc.core = static_cast<bf16 *>(dev(z.gdn_core));
     K.gsc.partial = static_cast<float *>(dev(z.gdn_partial));
@@ -503,7 +509,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       sc.pair.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, z.qsa_pair_inbox));
       K.mem.push_back(sc.pair.inbox);
       for (int g = 0; g < z.kv_pair_regions; ++g) k::qsa_pair_init(q, sc.pair.inbox + kv_pair_region_words_ * g, R8, qsh.hq());
-      sc.pair.error = K.pw.error;
+      sc.pair.error = wires_.at(c, wires::kDecodeKvPair);
+      dec_wire_bufs_.mailbox(static_cast<size_t>(c), sc.pair.inbox, z.qsa_pair_inbox);
       sc.pair.rows_max = R8;
     }
     if (z.index_rows > 0) {  // the index keys split by blocks: a layer's exchange, its mailbox linked below
@@ -516,7 +523,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(inbox);
       k::qsa_index_mail_init(q, inbox, qsh.idx_ways(), z.index_rows);
       x.mail.inbox[static_cast<size_t>(c)] = inbox;
-      x.mail.error = K.pw.error;
+      x.mail.error = wires_.at(c, wires::kIndexLists);
+      for (WireBufs *bufs : {&dec_wire_bufs_, &pf_wire_bufs_}) bufs->mailbox(static_cast<size_t>(c), inbox, z.index_inbox);  // a step's, and a prompt call's without lanes
       x.mail.rows_max = z.index_rows;
     }
     if (z.qsa_v_mean > 0) {  // int8-v4 V centring: the means (set by calibrate_v_means) and the calibration's sums
@@ -542,6 +550,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.pf.ya = static_cast<bf16 *>(dev(pz.act));
       K.pf.xm = static_cast<bf16 *>(dev(pz.act));
       K.pf.ym = static_cast<bf16 *>(dev(pz.act));
+      for (bf16 *p : {K.pf.xa, K.pf.ya, K.pf.xm, K.pf.ym}) pf_wire_bufs_.zero(static_cast<size_t>(c), p, pz.act);
+      for (int i = 0; i < PrefillBytes::kStateBuffers; ++i) {
+        pf_wire_bufs_.zero(static_cast<size_t>(c), K.pf.res[i], pz.res);
+        pf_wire_bufs_.zero(static_cast<size_t>(c), K.pf.lora[i], pz.lora);
+      }
       K.pf.ids = static_cast<int32_t *>(dev(pz.ids));
       calib_tmp_[c] = static_cast<float *>(dev(pz.calib_tmp));
       K.pf.words = static_cast<int32_t *>(dev(pz.words));
@@ -599,7 +612,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.pf.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.moe_inbox));
           K.mem.push_back(K.pf.mw.inbox);
         }
-        K.pf.mw.error = K.mw.error;
+        K.pf.mw.error = wires_.at(c, wires::kPromptExperts);
+        pf_wire_bufs_.mailbox(static_cast<size_t>(c), K.pf.mw.inbox, pz.moe_inbox);
       }
       {
         auto &g = K.pf.gdn;
@@ -627,7 +641,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.pf.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.pair_inbox));
           K.mem.push_back(K.pf.pw.inbox);
         }
-        K.pf.pw.error = K.pw.error;
+        K.pf.pw.error = wires_.at(c, wires::kPromptRows);
+        pf_wire_bufs_.mailbox(static_cast<size_t>(c), K.pf.pw.inbox, pz.pair_inbox);
         K.pf.pw.bf16 = opt.prefill_wire_bf16;
         if (nc_ > 1) {  // TP1 has no split sum; TP4: a quarter per card
           // the split sum: the other cards' parts of a chunk's partial, and the flag lines
@@ -650,7 +665,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
             q.memset(sets, 0, pz.graph_flag_sets);
             for (int i = 0; i < kPfGraphsMax; ++i) K.pf.flag_lines[1 + i] = reinterpret_cast<uint32_t *>(sets + kPfFlagSetStride * static_cast<size_t>(i));
           }
-          K.pf.split.error = K.pw.error;
+          K.pf.split.error = wires_.at(c, wires::kLaneSum);
+          pf_wire_bufs_.zero(static_cast<size_t>(c), K.pf.split.flags, pz.split_flags);
           if (opt.prefill_wire_bf16) {  // the bf16 wire's stage (the peer's rows converted before the copy)
             K.pf.split.bf16 = true;
             K.pf.split.stage = static_cast<bf16 *>(dev(pz.split_stage));
@@ -695,7 +711,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           r.pair.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.qsa_pair_inbox));
           K.mem.push_back(r.pair.inbox);
           k::qsa_pair_init(q, r.pair.inbox, pz.qsa_pair_rows, qsh.hq());
-          r.pair.error = K.pw.error;
+          r.pair.error = wires_.at(c, wires::kPromptKvPair);
+          pf_wire_bufs_.mailbox(static_cast<size_t>(c), r.pair.inbox, pz.qsa_pair_inbox);
           r.pair.rows_max = pz.qsa_pair_rows;
         }
       }
@@ -755,6 +772,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.split_flags));
       K.mem.push_back(s.flags);
       q.memset(s.flags, 0, pz.split_flags);
+      pf_wire_bufs_.zero(static_cast<size_t>(c), s.flags, pz.split_flags);
+      s.error = wires_.at(c, wires::kLaneSum + j);
       if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(pz.split_stage));
     }
     // Rows by owner: the selection's flag lines. Its copies land in sel / sel_n; the index split's lists before them land
@@ -767,6 +786,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.sel_flags));
       K.mem.push_back(s.flags);
       q.memset(s.flags, 0, pz.sel_flags);
+      pf_wire_bufs_.zero(static_cast<size_t>(c), s.flags, pz.sel_flags);
+      s.error = wires_.at(c, wires::kLaneSelect + j);
     }
     q.wait();
   }
@@ -836,7 +857,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // layer (its pass 1 writes KV over the verify's rows before the accept)
     if (opt.dflash_tree < 0 || opt.dflash_tree > 7) throw std::invalid_argument("qwen38 model: dflash_tree 0..7 (nodes of the drafter's 8-row block)");
     if (opt.dflash_tree > 0 && !opt.mtp_dir.empty()) throw std::invalid_argument("qwen38 model: DFlash draft trees beside the MTP layer (drafters: one with trees)");
-    const arch::DFlashOptions dop = dflash_options_of(opt);
+    arch::DFlashOptions dop = dflash_options_of(opt);
+    for (int c = 0; c < nc_; ++c) {
+      dop.sum_error[static_cast<size_t>(c)] = wires_.at(c, wires::kDrafterSum);
+      dop.topk_error[static_cast<size_t>(c)] = wires_.at(c, wires::kDrafterTopk);
+    }
     arch::DFlashTarget tg;  // the target's sizes, its pinned embedding table, its int8 lm_head rows per card
     tg.hidden = cfg_.hidden, tg.layers = L, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < nc_; ++c) {
@@ -1174,6 +1199,7 @@ Model::~Model() {
     for (void *ptr : card->mem) fab_.release(ptr);
   if (ple_pinned_) fab_.release(ple_pinned_);
   if (ple_words_) fab_.release(ple_words_);
+  if (wire_mem_) fab_.release(wire_mem_);
   if (seg_pin_) fab_.release(seg_pin_);
   if (lg_host_) fab_.release(lg_host_);
   if (pf_ple_) fab_.release(pf_ple_);
@@ -1863,9 +1889,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     }
   }
   head_->wait();
-  for (int c = 0; c < nc_; ++c)
-    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
-      throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
+  wires_check_step(segs, t1);
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
   if (gdn_cap_rows_ > 0) gdn_cap_deliver();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -1950,6 +1974,7 @@ void Model::dec_owner_init() {
       auto *inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), bytes));
       cards_[static_cast<size_t>(c)]->mem.push_back(inbox);
       k::owner_mail_init(fab_.compute(c), inbox, words).wait();
+      dec_wire_bufs_.mailbox(static_cast<size_t>(c), inbox, bytes);
       mail.inbox[static_cast<size_t>(c)] = inbox;
     }
     return mail;
@@ -1964,7 +1989,7 @@ void Model::dec_owner_init() {
       mail.card = c;
       return mail;
     };
-    auto share = [&](const k::OwnerMail &mail) { return k::OwnerShare{on_card(mail), K.pw.error, K.pw.wait_cycles}; };
+    auto share = [&](const k::OwnerMail &mail) { return k::OwnerShare{on_card(mail), wires_.at(c, wires::kDecodeShare), K.pw.wait_cycles}; };
     K.own.pw = K.pw;
     K.own.pw.owner = on_card(attn_sum);
     K.own.mw = K.mw;
@@ -1987,6 +2012,8 @@ void Model::dec_owner_init() {
     for (int c = 0; c < nc_; ++c) {
       fl[static_cast<size_t>(c)].lines = lines;
       fl[static_cast<size_t>(c)].count = static_cast<uint32_t *>(zeroed(c, z.copy_count));
+      dec_wire_bufs_.zero(static_cast<size_t>(c), lines[static_cast<size_t>(c)], z.copy_flags);
+      dec_wire_bufs_.zero(static_cast<size_t>(c), fl[static_cast<size_t>(c)].count, z.copy_count);
     }
     return fl;
   };
@@ -2171,7 +2198,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         }
         // the rows are published by the host while the first layers run (verify_batch)
         k::PleWait pw;
-        pw.want = ple_words_, pw.word = ple_words_ + 16, pw.error = ple_words_ + 32 + 16 * c;
+        pw.want = ple_words_, pw.word = ple_words_ + 16, pw.error = wires_.at(c, wires::kNgramRows);
         const auto w = k::ple_wait_rows(q, pw, rows, ps_.shape.emb, reinterpret_cast<const bf16 *>(ple_pinned_), K.ple_sc.emb);
         auto e = k::ple_decode(q, ps_.shape, rows, nullptr, ps_.w[c], K.ple_st, K.seg, K.ple_sc, st.residual(), 0, k::kSegRec, seg_rows, tree);
         e.up = w;
@@ -3167,6 +3194,7 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<arch::D
   std::vector<std::vector<int32_t>> out;
   for (int i0 = 0; i0 < ns; i0 += g) {
     const int i1 = std::min(ns, i0 + g);
+    for (int i = i0; i < i1; ++i) wires_note_draft(segs[static_cast<size_t>(i)].slot);
     auto part = dflash_->pass(std::vector<arch::DFlash::Seg>(segs.begin() + i0, segs.begin() + i1), ctx_rows, block, i0 * ctx_rows, tree_step_seqs(step_seqs));
     draft_ms_ += dflash_->draft_ms();
     for (int i = i0; i < i1; ++i) {
@@ -3252,6 +3280,7 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
       for (size_t a = i0; a < i1; ++a) {
         const int s = grp[a];
         part.push_back(segs[static_cast<size_t>(s)]);
+        wires_note_draft(part.back().slot);
         for (int r = 0; r < R; ++r) map[(a - i0) * static_cast<size_t>(R) + static_cast<size_t>(r)] = row0[static_cast<size_t>(s)] + std::min(r, rows[static_cast<size_t>(s)] - 1);
       }
       dflash_->stage_step_features(map, static_cast<int>(i1 - i0) * R);
@@ -3272,15 +3301,8 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
 
 uint32_t Model::wire_errors() {
   uint32_t e = 0;
-  if (dflash_) e |= dflash_->wire_error() << 4;
-  for (int c = 0; c < nc_; ++c) {
-    e |= head_->wire_error(c);
-    const Card &K = *cards_[static_cast<size_t>(c)];
-    uint32_t w[2] = {0, 0};
-    fab_.compute(c).memcpy(&w[0], K.pw.error, 4);
-    fab_.compute(c).memcpy(&w[1], K.mw.error, 4).wait();
-    e |= w[0] | w[1];
-  }
+  for (int w = 0; w < wires::kWires; ++w) e |= wires_.any(1u << w) ? 1u << wires::kind_of(w) : 0u;
+  for (size_t i = 0; i < wire_counts_.size(); ++i) e |= wire_counts_[i].n > 0 ? 1u << i : 0u;
   return e;
 }
 

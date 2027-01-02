@@ -2276,6 +2276,23 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
     }
+    if (!st.wire_timeouts.empty()) {
+      const char* name = "xenithium:wire_timeouts_total";
+      s += "# HELP ";
+      s += name;
+      s += " Waits between the cards that expired, by wire: the rows of that call were thrown away.\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      for (const core::WireTimeouts& w : st.wire_timeouts) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",wire=\"";
+        s += w.wire;
+        s += "\"} " + std::to_string(w.n) + "\n";
+      }
+      metric("xenithium:wire_recomputed_requests_total", "counter", "Requests computed again because a wait between the cards expired in a call of theirs.",
+             static_cast<double>(st.wire_recomputed));
+    }
     if (st.kv_host_tokens > 0) {  // conversations in host memory
       metric("xenithium:kv_host_tokens", "gauge", "Tokens of KV the host memory for conversations holds.", static_cast<double>(st.kv_host_tokens));
       metric("xenithium:kv_host_used_tokens", "gauge", "Tokens of conversations in host memory.", static_cast<double>(st.kv_host_used_tokens));

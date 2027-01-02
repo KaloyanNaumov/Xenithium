@@ -114,10 +114,9 @@ struct ModelDims {
 // The decode step's buffers (buf_rows rows) and the slots' states (Model's constructor).
 struct DecodeBytes {
   static constexpr int kActBuffers = 4;   // xa, ya, xm, ym
-  static constexpr int kWireErrors = 2;   // the pair and MoE wires' error words
   static constexpr int kParities = 2;     // a GDN layer's windows and pending logs per parity
   static constexpr int kVMeanBuffers = 2;  // qsa_v_mean: the means and the calibration's sums
-  size_t act{}, seg{}, lp{}, wire_error{};
+  size_t act{}, seg{}, lp{};
   size_t pair_inbox{}, moe_inbox{};
   size_t moe_logits{}, moe_route{}, moe_h{}, moe_partial{}, moe_xr{};
   size_t moe_xq{}, moe_xs{}, moe_hq{}, moe_hs{};  // the W4A8 decode's activations (0: W4A16)

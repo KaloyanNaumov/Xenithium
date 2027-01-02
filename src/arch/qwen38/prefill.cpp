@@ -58,6 +58,7 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
     // the next chunk's rows while this one runs (as the engine's hint; queued after this call's own: a take drops the
     // reads queued before the one it takes)
     if (r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
+    wires_part_begin();
     pf_layers_run(cfg_.layers);
     pf_finish();
   }
@@ -102,11 +103,13 @@ void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
 
 bool Model::prefill_advance(int layers) {
   if (!pf_run_) throw std::logic_error("qwen38 model: prefill_advance without a pending prefill call");
+  wires_part_begin();
   pf_layers_run(std::max(1, layers));
   if (pf_run_->l < cfg_.layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
     // last part waits in the head
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    wires_check_prompt(false);
     return false;
   }
   pf_finish();
@@ -227,6 +230,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   kv_return_old_pages(slot_);  // the prompt kernels read K / V in the pool only
   kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter)
   pf_run_ = std::make_unique<PfRun>();
+  ++pf_calls_;
   PfRun &R = *pf_run_;
   R.tokens.assign(tokens, tokens + m);
   R.m = m;
@@ -588,6 +592,7 @@ void Model::pf_lane_wait(int lane, PfReader reader) {
   span.lane = lane;
   for (int c = 0; c < nc_; ++c) {
     k::PairSplit sp = cards_[static_cast<size_t>(c)]->pf.lane[lane];
+    sp.error = wires_.at(c, wires::kLaneShare + lane);
     if (spans) {
       span.at[c] = R.stamp_n[c];
       sp.wait_span = pf_stamps_[c] + R.stamp_n[c];
@@ -1550,6 +1555,7 @@ void Model::pf_finish() {
     }
   }
   pf_mark(4);
+  wires_check_prompt(true);  // (every card was just waited for)
   if (dmode == MtpPrefill::rows) {
     std::vector<int32_t> next(static_cast<size_t>(m));
     for (int i = 0; i < m; ++i) next[static_cast<size_t>(i)] = next_of(i, last_picks);
@@ -1565,10 +1571,12 @@ void Model::pf_finish() {
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       pw[c] = K.pf.pw;
+      pw[c].error = wires_.at(c, wires::kDrafterContext);  // it runs behind the call: its error is read at the next one
       pw[c].split = false;
       pw[c].send = nullptr;
       lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
     }
+    ctx_slots_ |= uint64_t{1} << R.slot;
     dflash_->prefill_ctx(m, pos0, R.slot, lend, pf_pair_parity_);
     pf_pair_parity_ ^= 1;
     pf_mark(6);

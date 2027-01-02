@@ -67,6 +67,8 @@
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/prefix_disk.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
+#include "xenithium/util/wire_timeout_error.hpp"
 
 namespace xenithium::core {
 
@@ -92,6 +94,9 @@ class StepModel {
   virtual int seg_rows_max() const { return max_rows(); }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
+  // A model call whose waits between the cards expired throws util::WireTimeoutError, with its wires ready again: the
+  // engine computes that call's requests again. The expired waits so far, by wire (empty = not counted).
+  [[nodiscard]] virtual std::span<const WireTimeouts> wire_timeouts() const { return {}; }
   // Activation steering. steering_profiles: the bundle's profile names, none without a bundle. steer_begin: the request
   // on a slot, before its prompt's calls (replied: the tokens at the prompt's end it wrote before a preemption);
   // steer_end: it leaves the slot (keep: it comes back under the same id).
@@ -663,6 +668,7 @@ class BatchEngine final : public Engine {
     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
     bool paused = false;   // preempted with its KV in host memory: it keeps its slot and state (pause_to_host)
+    int wire_timeouts = 0;  // the model calls of its whose waits between the cards expired (wire_recover)
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
@@ -784,6 +790,13 @@ class BatchEngine final : public Engine {
   static bool constrains(const Req &r, const int32_t *t, int n);
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
+  // A model call threw util::WireTimeoutError: nothing it wrote counts. Each of its requests gives its slot back with all
+  // the slot holds and leaves as a preempted one: it reads its prompt and its tokens so far again, which were all checked
+  // before they went out. It ends with an error instead at its kWireTimeoutsMax-th time, or when its tokens were not kept.
+  // The other requests are not touched.
+  void wire_recover(const util::WireTimeoutError &x, std::vector<std::pair<size_t, Finish>> &done);
+  static constexpr int kWireTimeoutsMax = 8;  // 1 to 4 s each
+  std::vector<util::WireTimeoutError> wire_late_;  // thrown where no stage of the loop handles it (a request left a shared call)
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). While a prefill call of the
   // youngest is under way and host memory could take it, the request that needs the pages sits the step out instead: the
