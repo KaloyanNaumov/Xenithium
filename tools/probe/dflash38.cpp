@@ -118,6 +118,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   for (const auto &pr : prompt_list) longest = std::max(longest, pr.size());
   q38::ModelOptions mo;
   mo.kv_split = g_kv_tokens ? xenithium::kernels::QsaKvSplit::tokens : xenithium::kernels::QsaKvSplit::heads;
+  mo.index_split = g_index_blocks ? xenithium::kernels::QsaIndexSplit::blocks : xenithium::kernels::QsaIndexSplit::replicated;
   mo.prefill_moe_a8 = g_pf_moe_a8;
   mo.prefill_moe_bias = g_pf_moe_fast;
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;

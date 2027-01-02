@@ -10,7 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -206,6 +208,28 @@ int main() {
   static_assert(!u::smallest_emulated_card("off,off") && u::smallest_emulated_card("b70,b65") == u::card_by_key("b65") &&
                     u::smallest_emulated_card("off,b60") == u::card_by_key("b60") && u::smallest_emulated_card("b50,b60,b65") == u::card_by_key("b50"),
                 "the smallest emulated card of a list");
+
+  // the cards a setup runs on (XEN_CARD): empty = the first cards, one number = the block from it, tp numbers = exactly
+  // those in rank order; a wrong count, a duplicate or a non-number is refused by name
+  {
+    const auto eq = [](const u::CardPlan &p, std::initializer_list<int> cards) { return p.ok() && p.cards == std::vector<int>(cards); };
+    CHECK(eq(u::card_plan("", 1), {0}) && eq(u::card_plan("", 2), {0, 1}) && eq(u::card_plan("", 4), {0, 1, 2, 3}),
+          "empty spec: the first cards of each setup");
+    CHECK(eq(u::card_plan("1", 1), {1}) && eq(u::card_plan("1", 2), {1, 2}) && eq(u::card_plan("2", 2), {2, 3}) && eq(u::card_plan("0", 4), {0, 1, 2, 3}),
+          "one number: the block from that card");
+    CHECK(eq(u::card_plan("1,0", 2), {1, 0}) && eq(u::card_plan("3,2,1,0", 4), {3, 2, 1, 0}), "a full list: exactly those cards, rank order as listed");
+    CHECK(u::card_plan("0,1,2", 2).error == u::CardSpecError::count && u::card_plan("0", 2).ok(), "the count: 1 or tp entries, no more, no less");
+    CHECK(u::card_plan("1,2,3,4,5", 4).error == u::CardSpecError::count, "five entries for a four-card setup: refused");
+    CHECK(u::card_plan("1,1", 2).error == u::CardSpecError::duplicate && u::card_plan("2,3,2", 3).error == u::CardSpecError::duplicate,
+          "a card named twice is refused");
+    CHECK(u::card_plan("1,x", 2).error == u::CardSpecError::syntax && u::card_plan("1, 2", 2).error == u::CardSpecError::syntax &&
+              u::card_plan("1,,2", 3).error == u::CardSpecError::syntax && u::card_plan("-1", 1).error == u::CardSpecError::syntax,
+          "syntax: a non-number, a space or an empty item is refused like the resolver parses it");
+    CHECK(u::card_plan("0,1", 1).error == u::CardSpecError::count && eq(u::card_plan("0,1", 2), {0, 1}), "two cards at TP1: refused; the same list at TP2 fits");
+    CHECK(u::card_plan("1,2", 0).error == u::CardSpecError::count && u::card_plan("", 0).cards.empty(), "a zero-card setup is refused, not misread");
+    CHECK(u::card_numbers_text(std::span<const int>(u::card_plan("3,1", 2).cards)) == "3,1" && u::card_numbers_text(std::span<const int>{}).empty(),
+          "the numbers text: '3,1', empty for no cards");
+  }
   for (const auto &a : u::kCards)
     for (const auto &b : u::kCards)
       CHECK(!(a.xe_cores < b.xe_cores && a.vram_gb > b.vram_gb), "%s has fewer cores and more memory than %s: no smallest card of the two", a.key, b.key);

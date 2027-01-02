@@ -388,13 +388,17 @@ sycl::event gqa_bounds_range(sycl::queue &q, const GqaShape &s, const GqaCache &
   });
 }
 
-sycl::event gqa_select(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows, const bf16 *qb,
-                       int budget, int pos_bound, const GqaScratch &sc, const int32_t *slot_heads) {
-  if (s.head_dim != kD) throw std::invalid_argument("gqa_select: decode selection is built for head_dim 256");
+void gqa_select_check(const GqaShape &s, const GqaCache &c, int budget, int pos_bound, const GqaScratch &sc) {
+  if (s.head_dim != kD || s.grp() != 6) throw std::invalid_argument("gqa_select: decode selection is built for 6 q heads per kv head at head_dim 256");
   if (!c.kmin || !c.kmax || !sc.sel_key || !sc.sel || !sc.sel_n) throw std::invalid_argument("gqa_select: bounds and selection scratch needed");
   check_budget(budget, "gqa_select");
+  if ((pos_bound + kPage - 1) / kPage > kGqaSelPagesMax) throw std::invalid_argument("gqa_select: context");
+}
+
+sycl::event gqa_select(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows, const bf16 *qb,
+                       int budget, int pos_bound, const GqaScratch &sc, const int32_t *slot_heads) {
+  gqa_select_check(s, c, budget, pos_bound, sc);
   const int maxp = (pos_bound + kPage - 1) / kPage;
-  if (maxp > kGqaSelPagesMax) throw std::invalid_argument("gqa_select: context");
   const ScoreJob job{.kmin = c.kmin, .kmax = c.kmax, .pages0 = c.pages, .slot_pages = c.slot_pages, .q = qb, .hkv = s.hkv(), .hq = s.hq(), .budget = budget,
                      .slot_heads = slot_heads, .max_pages = maxp, .keys = sc.sel_key, .key_stride = kGqaSelPagesMax, .sel = sc.sel, .sel_n = sc.sel_n};
   const SegUnits units{rec, stride, seg_rows, rows};
@@ -419,23 +423,29 @@ void gqa_page_sets_bind(const GqaShape &s, int rows_max, int block_rows, int max
   sets.counts = sets.pages + units * kGqaSelMax;
 }
 
-sycl::event gqa_select_rows(sycl::queue &q, const GqaShape &s, int m, int pos0, int block_rows, const GqaCache &c, const bf16 *qb,
-                            const GqaRowsSelect &select, const GqaPageSets &sets) {
-  const int budget = select.pages;
+void gqa_select_rows_check(const GqaShape &s, int m, int pos0, int block_rows, const GqaCache &c, const GqaRowsSelect &select, const GqaPageSets &sets) {
   if (!c.kmin || !c.kmax || !sets.valid()) throw std::invalid_argument("gqa_select_rows: bounds and page-set scratch needed");
   if (c.slot_pages) throw std::invalid_argument("gqa_select_rows: one slot (page table without slot stride)");
-  check_budget(budget, "gqa_select_rows");
+  check_budget(select.pages, "gqa_select_rows");
   if (m < 1 || pos0 < 0 || block_rows < 1) throw std::invalid_argument("gqa_select_rows: rows / position / block rows");
-  const BlockUnits units{pos0, block_rows, m, select.dense_last_block, select.dense_from};
-  const int maxp = (pos0 + m + kPage - 1) / kPage;
   if (select.num < 0 || select.den < 1 || select.num > select.den || select.den > kGqaSelMax) throw std::invalid_argument("gqa_select_rows: a budget grows by 0 .. 1 of the pages");
   if (select.recent < kGqaSelLocal || select.recent > kGqaSelMax / 2) throw std::invalid_argument("gqa_select_rows: recent pages out of range");
-  if (units.count() > sets.blocks || maxp > sets.key_stride) throw std::invalid_argument("gqa_select_rows: the call's row blocks or context pass the page-set scratch");
-  const ScoreJob job{.kmin = c.kmin, .kmax = c.kmax, .pages0 = c.pages, .slot_pages = 0, .q = qb, .hkv = s.hkv(), .hq = s.hq(), .budget = budget,
+  if ((m + block_rows - 1) / block_rows > sets.blocks || (pos0 + m + kPage - 1) / kPage > sets.key_stride)
+    throw std::invalid_argument("gqa_select_rows: the call's row blocks or context pass the page-set scratch");
+  if (s.head_dim == 128 && (s.grp() != 16 || block_rows != kGqaMuseSelRows))  // arch muse_glimmer
+    throw std::invalid_argument("gqa_select_rows: head_dim 128 is built for 16 q heads per kv head in blocks of 8 rows");
+  if (s.head_dim != 128 && s.grp() != 6) throw std::invalid_argument("gqa_select_rows: head_dim 256 is built for 6 q heads per kv head");
+}
+
+sycl::event gqa_select_rows(sycl::queue &q, const GqaShape &s, int m, int pos0, int block_rows, const GqaCache &c, const bf16 *qb,
+                            const GqaRowsSelect &select, const GqaPageSets &sets) {
+  gqa_select_rows_check(s, m, pos0, block_rows, c, select, sets);
+  const BlockUnits units{pos0, block_rows, m, select.dense_last_block, select.dense_from};
+  const int maxp = (pos0 + m + kPage - 1) / kPage;
+  const ScoreJob job{.kmin = c.kmin, .kmax = c.kmax, .pages0 = c.pages, .slot_pages = 0, .q = qb, .hkv = s.hkv(), .hq = s.hq(), .budget = select.pages,
                      .slot_heads = nullptr, .max_pages = maxp, .keys = sets.keys, .key_stride = sets.key_stride, .sel = sets.pages, .sel_n = sets.counts,
                      .num = select.num, .den = select.den, .recent = select.recent};
   if (s.head_dim == 128) {  // arch muse_glimmer
-    if (s.grp() != 16 || block_rows != kGqaMuseSelRows) throw std::invalid_argument("gqa_select_rows: head_dim 128 is built for 16 q heads per kv head in blocks of 8 rows");
     score_pages_muse(q, job, units);
     return select_pages(q, job, units);
   }

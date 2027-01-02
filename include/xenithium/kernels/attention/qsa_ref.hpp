@@ -19,6 +19,9 @@ inline constexpr int kQsaTopBlocks = 512;   // indexer_budget / compress
 inline constexpr int kQsaMaxSel = kQsaTopBlocks * kQsaCompress + kQsaCompress - 1;  // 2,051 tokens
 inline constexpr int kQsaPage = 64;         // tokens per KV page
 inline constexpr int kQsaPageBlocks = kQsaPage / kQsaCompress;  // 16 compressed keys per page
+// The index keys split over `ways` cards by blocks: block b sits on card side b % ways, there at place b / ways. The blocks
+// of the first n that side `side` holds.
+constexpr int qsa_side_blocks(int n, int ways, int side) { return (n - side + ways - 1) / ways; }
 inline constexpr int kQsaRing = 16;         // raw index keys kept per sequence (by position % 16)
 inline constexpr int kQsaChunk = 16384;     // most blocks per select work-group
 // The decode select (qsa_select) takes a row in one work-group up to this many blocks, deeper rows in chunks of
