@@ -45,6 +45,7 @@ xenithium_test(chat LIBS xenithium_text)
 target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(shared-call-cancel LIBS xenithium_serve)  # a request cancelled inside a shared prefill call: the others keep their answers, no later prompt continues from its slot
 xenithium_test(server LIBS xenithium_serve)
 xenithium_test(frames LIBS xenithium_serve)  # the batch engine's frame models (speech): frames on the events, batched == alone, refusals
 xenithium_test(speech_api LIBS xenithium_serve)  # POST /v1/audio/speech over a scripted speech engine and a fake hook: WAV / PCM, refusals, failures, a client leaving
