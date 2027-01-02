@@ -15,6 +15,8 @@ enum class QsaKv : uint8_t { bf16, i8, i8v4 };  // i8v4: K int8, V int4
 // How the cards that hold the same kv head store its KV (qsa.hpp): `heads` = each holds all of its tokens, `tokens` =
 // they split the tokens (two cards per kv head only).
 enum class QsaKvSplit : uint8_t { heads, tokens };
+// Where the compressed index keys are stored (qsa.hpp): on every card, or each block's on one card.
+enum class QsaIndexSplit : uint8_t { replicated, blocks };
 inline bool qsa_kv_scaled(QsaKv kv) { return kv != QsaKv::bf16; }  // 8-bit (4-bit V) codes + scale pools
 inline bool qsa_kv_v4(QsaKv kv) { return kv == QsaKv::i8v4; }
 
@@ -24,6 +26,7 @@ struct QsaShape {
   float eps = 1e-6f;
   QsaKv kv = QsaKv::i8;
   QsaKvSplit split = QsaKvSplit::heads;
+  QsaIndexSplit index = QsaIndexSplit::replicated;
   int hq() const { return q_heads / cards; }   // this card's q heads (the ones whose output it gates and projects)
   // this card's kv heads: kv_heads / cards, or (TP4: 2 kv heads over 4 cards) one kv head that
   // cards / kv_heads cards hold alike (cards 2k and 2k + 1 hold kv head k, each with half its q heads)
@@ -37,6 +40,11 @@ struct QsaShape {
   int kv_ways() const { return split == QsaKvSplit::tokens && kv_heads < cards ? cards / kv_heads : 1; }
   int kv_side() const { return card % kv_ways(); }
   int page_tokens() const { return kQsaPage / kv_ways(); }
+  // The index keys split by blocks: the cards that share them (1 = every card holds all), this card's place among them
+  // (it stores the blocks b with b % idx_ways() == idx_side()) and the keys of a page's 16 blocks it stores.
+  int idx_ways() const { return index == QsaIndexSplit::blocks ? cards : 1; }
+  int idx_side() const { return card % idx_ways(); }
+  int page_keys() const { return kQsaPageBlocks / idx_ways(); }
   // The attention's q heads per kv head and in all: lgrp(), or with the split every q head of the kv head (grp()).
   int attn_grp() const { return kv_ways() > 1 ? grp() : lgrp(); }
   int attn_hq() const { return hkv() * attn_grp(); }
@@ -75,6 +83,7 @@ struct QsaPagePtrs {
 };
 struct QsaPageSizes {
   size_t k = 0, v = 0, ks = 0, vs = 0;  // bytes of one page
+  size_t kc = kQsaPageKcBytes;          // (the index split: this card's blocks only)
 };
 inline std::vector<std::pair<void *, size_t>> qsa_page_buffers(const QsaPagePtrs &p, const QsaPageSizes &z) {
   std::vector<std::pair<void *, size_t>> b;
@@ -84,7 +93,7 @@ inline std::vector<std::pair<void *, size_t>> qsa_page_buffers(const QsaPagePtrs
     b.push_back({p.ks, z.ks});
     b.push_back({p.vs, z.vs});
   }
-  if (p.kc) b.push_back({p.kc, kQsaPageKcBytes});
+  if (p.kc) b.push_back({p.kc, z.kc});
   if (p.kc8) b.push_back({p.kc8, kQsaPageKc8Bytes});
   if (p.kcs) b.push_back({p.kcs, kQsaPageKcsBytes});
   return b;

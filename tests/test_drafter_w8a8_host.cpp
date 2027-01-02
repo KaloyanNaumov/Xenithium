@@ -357,7 +357,7 @@ void test_grid() {
     neg_rows += has_min;
     neg_rows_moved += has_min && row_moved > 0;
   }
-  char buf[200];
+  char buf[320];
   std::snprintf(buf, sizeof buf, "grid: the engine's rule on the dequantised weights moves %.2f %% of the codes (by one, never more), every row holding a -128 (%zu of %d) among them: "
                 "a bf16 'bridge' is not the same weights; the loader copies the codes",
                 100.0 * static_cast<double>(moved) / static_cast<double>(total), neg_rows, n);

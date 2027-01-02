@@ -10,6 +10,7 @@
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen3_tts/arch.hpp"
 #include "xenithium/model/arch.hpp"
 
 namespace xenithium::model {
@@ -78,6 +79,7 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::deepseek41::entry(),
       arch::muse_glimmer::entry(),
       arch::nemochonk::entry(),
+      arch::qwen3_tts::entry(),
   };
   return entries;
 }

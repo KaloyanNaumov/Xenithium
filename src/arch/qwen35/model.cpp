@@ -3,6 +3,7 @@
 #include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
+#include "xenithium/arch/common/pad_groups.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 
@@ -21,6 +22,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -45,6 +48,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
+#include "xenithium/util/wire_timeout_error.hpp"
 
 namespace xenithium::arch::qwen35 {
 
@@ -646,6 +650,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt_.mlp_columns, opt.prefill_chunk);
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, opt.head_rescore > 0, rows_cap_);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), rows_cap_);  // device scratch before any VRAM fit
+  if (opt.deny_tokens) head_->set_deny((deny_ = std::make_unique<TokenDeny>(fab, head_->vocab_per_card(), opt.slots)).get());
   if (opt.head_rescore > 0) head_->set_mode(HeadMode::rescore, opt.head_rescore);
   mlp_ = std::make_unique<Mlp>(fab, cfg_, opt_.mlp_columns, rows_cap_);
   // (its many-row scratch after the cards' stage arenas, h inside them)
@@ -783,12 +788,17 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     if (sb.gdn_core > 0) q.memset(cd->gsc.core, 0, sb.gdn_core);
     q.memset(cd->asc.attn, 0, sb.attn_o);
     q.memset(cd->mix, 0, sb.mix);
+    const auto wc = static_cast<size_t>(c);
+    wire_bufs_.zero(wc, cd->gsc.core, sb.gdn_core);
+    wire_bufs_.zero(wc, cd->asc.attn, sb.attn_o);
+    wire_bufs_.zero(wc, cd->mix, sb.mix);
     {
       if (opt.prefill_chunk < 4 || opt.prefill_chunk % 4) throw std::invalid_argument("qwen35 model: prefill_chunk is a multiple of 4");
       const ModelPrefillBytes pb = model_prefill_bytes(cfg_, opt_, gdn_, attn_, dims, c);
       for (bf16 **pp : {&cd->pf_res, &cd->pf_xn, &cd->pf_mix, &cd->pf_mlp}) {
         *pp = static_cast<bf16 *>(dev(pb.rows));
         q.memset(*pp, 0, pb.rows);
+        pf_wire_bufs_.zero(wc, *pp, pb.rows);
       }
       {  // the norms write pf_xn's W4A8 codes when W4A8 is on (any time: set_prefill_options)
         cd->pf_xq_ld = prefill_codes_ld(opt.prefill_chunk);
@@ -848,6 +858,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         a.attn = static_cast<bf16 *>(carve(parts.attn_o));
         a.q = static_cast<bf16 *>(dev(pr.q));
         q.memset(a.q, 0, pr.q);  // rows past a short chunk stay finite
+        pf_wire_bufs_.zero(wc, a.q, pr.q);
         a.partial = partial;
         if (pr.sdpa)  // oneDNN's attention, one kv head's context in f16 + q / o
           k::gqa_sdpa_scratch_bind(as, R, static_cast<int>(cap_), dev(*pr.sdpa), a);
@@ -864,6 +875,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
           cd->pf_split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *pr.split_flags));
           cd->mem.push_back(cd->pf_split.flags);
           q.memset(cd->pf_split.flags, 0, *pr.split_flags);
+          pf_wire_bufs_.zero(wc, cd->pf_split.flags, *pr.split_flags);
           cd->pf_split.rows_max = R;
           cd->pf_split.n_max = H;
           if (C == k::kWireCardsMax) cd->pf_split.cards = C, cd->pf_split.card = c;  // every card's recv and flags: below
@@ -877,6 +889,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
             auto *flags = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *pr.lane_flags));
             cd->mem.push_back(flags);
             q.memset(flags, 0, *pr.lane_flags);
+            pf_wire_bufs_.zero(wc, flags, *pr.lane_flags);
             for (int j = 1; j < pf_lanes_for(R); ++j) {
               k::PairSplit &sp = cd->pf_split_lane[static_cast<size_t>(j - 1)];
               sp = cd->pf_split;
@@ -894,6 +907,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
           cd->pf_wire.n_max = H;
           cd->pf_wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *pr.wire_inbox));
           cd->mem.push_back(cd->pf_wire.inbox);
+          pf_wire_bufs_.mailbox(wc, cd->pf_wire.inbox, *pr.wire_inbox);
         }
         cd->pf_ids = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(static_cast<size_t>(R) * 4, 4096)));
         cd->mem.push_back(cd->pf_ids);
@@ -902,6 +916,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     if (sb.wire_inbox) {  // TP1: no wire (every kernel takes a null one: the sum is the card's own partial, rounded)
       cd->wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *sb.wire_inbox));
       cd->mem.push_back(cd->wire.inbox);
+      wire_bufs_.mailbox(wc, cd->wire.inbox, *sb.wire_inbox);
     }
     cd->wire.error = static_cast<uint32_t *>(dev(sb.wire_error));
     q.memset(cd->wire.error, 0, sb.wire_error);
@@ -957,11 +972,14 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     mlp_->reserve_rows(opt.prefill_chunk, h, w);
     if (rows->gate_up) mlp_->reserve_rows_gu();  // gate / up deltas take the unfused gate | up at every prompt call
   }
+  wire_mem_ = fab.alloc_host(WireWords::bytes(C));
+  wires_ = WireWords(wire_mem_, C);
   if (!opt.dflash_dir.empty()) {  // the DFlash 2 drafter (own store, context rings, scratch; the target's embedding, lm_head)
     if (opt.prefill_slices) throw std::invalid_argument("qwen35 model: the drafter needs the many-row prefill (prefill_slices false)");
     DFlashOptions dop = dflash_options_of(opt, llama || flint);
     dop.step_graphs = !flint && step_graphs_wanted(cfg_, C);  // the drafter's pass graphs share the step graphs' VRAM
     dop.loader = opt.loader;
+    for (int c = 0; c < C; ++c) dop.sum_error[static_cast<size_t>(c)] = wires_.at(c, kDrafterSum), dop.topk_error[static_cast<size_t>(c)] = wires_.at(c, kDrafterTopk);
     DFlashTarget tg;  // the shared drafter takes the target's sizes, embedding tables and lm_head rows
     tg.hidden = cfg_.hidden, tg.layers = cfg_.layers, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < static_cast<int>(fab.size()); ++c) tg.embed.push_back(head_->embed_table(c)), tg.lm.push_back(head_->lm_weights(c));
@@ -1096,6 +1114,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     for (int c = 0; c < C; ++c) self_counts_.emplace_back(static_cast<size_t>(attn_rows()) * NS * attn_.shape_of(c, 0).hkv());
     self_sync(opt.attn_select);
   }
+  wires_init();
   for (int s = 0; s < opt.slots; ++s) reset_slot(s);
   slot_ = 0;
   a8_rows_init();
@@ -1125,6 +1144,7 @@ Model::~Model() {
   mtp_.reset();
   dflash_.reset();
   moe_.reset();
+  if (wire_mem_) fab_.release(wire_mem_);
   if (rec_host_) fab_.release(rec_host_);
   if (lg_host_) fab_.release(lg_host_);
   for (float *p : lp_raw_) fab_.release(p);
@@ -2688,12 +2708,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (moe_) moe_->set_wire_bf16(sopt_.wire_bf16);
   mlp_->set_fused(sopt_.fused_swiglu);
   head_->set_ids(tokens, rows);  // waits for the cards: the pinned records are free
-  if (head_->han_mask_on()) {  // each row carries its slot's Han flag (the pick's rows are the segments' rows in order)
-    uint8_t han_rows[k::kStepRows32];
-    for (int i = 0, r0 = 0; i < ns; r0 += segs[static_cast<size_t>(i)].rows, ++i)
-      std::fill_n(han_rows + r0, segs[static_cast<size_t>(i)].rows, han_of(segs[static_cast<size_t>(i)].slot));
-    head_->set_han_rows(han_rows, rows);
-  }
+  if (deny_)
+    for (int i = 0, r = 0; i < ns; r += segs[static_cast<size_t>(i)].rows, ++i) deny_->mark(r, segs[static_cast<size_t>(i)].rows, segs[static_cast<size_t>(i)].slot);
   std::memcpy(rec_host_, rec, sizeof(rec));
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).memcpy(cards_[c]->seg, rec_host_, static_cast<size_t>(ns) * k::kSegRec * 4);
   head_->embed(rows);
@@ -2723,7 +2739,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if(!qsa_step_sparse_) qsa_dense_rows_=0;
   note_qsa_route(segs);
   run_layers(rows, code, static_cast<int>(pos_bound));
-  if (sel_pages > 0 && selects_pages(pos_bound)) self_measure(segs, pos_before, sel_pages);
+  if (sel_pages > 0 && selects_pages(pos_bound) && !wires_.any(kAllWires & ~kDrafterWires)) self_measure(segs, pos_before, sel_pages);
   gdn_accept_max_ = rows_max_;
   gdn_commit_ = false;
   tree_attn_ = tree_gdn_ = false;
@@ -2737,6 +2753,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   batch_tree_ = is_tree;
   last_tree_ = std::any_of(is_tree.begin(), is_tree.end(), [](uint8_t t) { return t != 0; });
   load_seq();
+  wires_check_step(segs);
 }
 
 void Model::accept_batch(const std::vector<int> &n) {
@@ -4256,6 +4273,7 @@ bool Model::pf_step(int layers) {
       if (cards_[c]->side) cards_[c]->side->wait_and_throw();
     }
     lh_flush();
+    wires_check_prompt(false);
     pf_prof_.split += split_ms;
     return false;
   }
@@ -4274,11 +4292,7 @@ bool Model::pf_step(int layers) {
       add[c] = cards_[c]->pf_mlp + s * sl;
     }
     head_->final_norm(rows[s], add);
-    if (head_->han_mask_on()) {  // the prompt's rows (the last one's pick is the first token) carry the slot's Han flag
-      uint8_t han_rows[4];
-      std::fill_n(han_rows, rows[s], han_of(pf_.slot));
-      head_->set_han_rows(han_rows, rows[s]);
-    }
+    if (deny_) deny_->mark(0, rows[s], pf_.slot);
     head_->lm_pick(rows[s]);
     head_->wait();
     if (on_rows) on_rows(pos[s], rows[s]);
@@ -4343,6 +4357,7 @@ bool Model::pf_step(int layers) {
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
   lh_flush();
+  wires_check_prompt(true);
   mark(pf_prof_.head);
   pf_prof_.split += split_ms;
   if (snap >= 0 && ring_snap_bytes(0) > 0) {  // the sliding layers' ring windows at snap: ring_rows_ >= the chunk still holds them
@@ -4507,11 +4522,8 @@ void Model::pf_tail_many(double split_ms) {
     add[c] = cd.pf_mix;
   }
   head_->final_norm(K, add);
-  if (head_->han_mask_on()) {  // row i is segment i's last prompt row: its slot's Han flag
-    uint8_t han_rows[Head::kRows];
-    for (int i = 0; i < K; ++i) han_rows[i] = han_of(pf_.segs[static_cast<size_t>(i)].slot);
-    head_->set_han_rows(han_rows, K);
-  }
+  if (deny_)
+    for (int i = 0; i < K; ++i) deny_->mark(i, 1, pf_.segs[static_cast<size_t>(i)].slot);
   head_->lm_pick(K);
   head_->wait();
   for (size_t c = 0; c < C; ++c) fab_.compute(c).memcpy(cards_[c]->pf_hx, head_->card(static_cast<int>(c)).xn, static_cast<size_t>(K) * row);
@@ -4558,6 +4570,7 @@ void Model::pf_tail_many(double split_ms) {
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
   lh_flush();
+  wires_check_prompt(true);
   pf_prof_.split += split_ms;
   for (int i = 0; i < K; ++i) {  // the GDN committed every row: the next step replays none
     const auto &sg = pf_.segs[static_cast<size_t>(i)];
@@ -4646,22 +4659,14 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<DSeg> &
       else plain.push_back(i);
     }
     dflash_->save_step_features(total);
-    std::function<void(const std::vector<int> &, int)> run = [&](const std::vector<int> &grp, int d) {
-      if (grp.empty()) return;
+    std::vector<int64_t> room;  // the positions from a segment's first row to the capacity
+    for (const DSeg &g : segs) room.push_back(cap_ - g.p0);
+    auto run = [&](const std::vector<int> &grp, int d) {
       int R = 0, block = d > 0 ? std::min(d, dflash_->max_depth()) + 1 : 0;
       for (int i : grp) {
         const DSeg &g = segs[static_cast<size_t>(i)];
         R = std::max(R, rows[static_cast<size_t>(i)]);
         if (block > 0) block = static_cast<int>(std::min<int64_t>(block, cap_ - (g.p0 + g.keep)));
-      }
-      if (grp.size() > 1) {  // a segment whose padded rows would pass the capacity passes alone
-        std::vector<int> fit, tight;
-        for (int i : grp) (cap_ - segs[static_cast<size_t>(i)].p0 >= R ? fit : tight).push_back(i);
-        if (!tight.empty()) {
-          run(fit, d);
-          for (int i : tight) run({i}, d);
-          return;
-        }
       }
       if (block < 2) block = 0;
       const int g = std::max(1, std::min(block > 0 ? pass_rows() / block : ns, pass_rows() / R));
@@ -4687,8 +4692,9 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<DSeg> &
         }
       }
     };
-    run(drafting, dmax);
-    run(plain, 0);
+    // a segment near the capacity has no room for the padding to the widest one's rows: it passes alone
+    for (const auto &grp : arch::pad_groups(drafting, rows, room)) run(grp, dmax);
+    for (const auto &grp : arch::pad_groups(plain, rows, room)) run(grp, 0);
     return out;
   }
   for (int a = 0; a < ns;) {
@@ -4758,6 +4764,7 @@ std::vector<std::vector<int32_t>> Model::run_drafts(const std::vector<const bf16
     for (size_t i = 0; i < out.size(); ++i)
       if (static_cast<int>(out[i].size()) > depth_of(depth, i)) out[i].resize(static_cast<size_t>(std::max(0, depth_of(depth, i))));
     draft_ms_ += mtp_ms;
+    wires_check_draft(segs);
     return out;
   }
   auto out = mtp_run(h, code, segs, next, dmax);
@@ -4770,6 +4777,7 @@ std::vector<std::vector<int32_t>> Model::run_drafts(const std::vector<const bf16
     dflash_drafts(segs, code, anc.data(), {0});
     draft_ms_ += mtp_ms;
   }
+  wires_check_draft(segs);
   return out;
 }
 
@@ -4903,10 +4911,13 @@ std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int se
     }
     auto d = dflash_drafts({DSeg{slot_, pos_, 0}}, 0, &first, {depth})[0];
     draft_ms_ += mtp_ms;
+    wires_check_draft({DSeg{slot_, pos_, 0}});
     return d;
   }
   if (depth < 1) throw std::invalid_argument("qwen35 model: draft depth >= 1");
-  return mtp_run(h, 1, {DSeg{slot_, pos_ - 1, 1}}, &first, depth)[0];  // both: the prompt is in the DFlash context too
+  auto d = mtp_run(h, 1, {DSeg{slot_, pos_ - 1, 1}}, &first, depth)[0];
+  wires_check_draft({DSeg{slot_, pos_ - 1, 1}});
+  return d;  // both: the prompt is in the DFlash context too
 }
 
 std::vector<std::vector<int32_t>> Model::draft_batch(const int32_t *next, int depth) { return draft_batch(next, std::vector<int>{depth}); }
@@ -5023,16 +5034,103 @@ std::vector<uint16_t> Model::final_hidden(int card, int rows) {
   return v;
 }
 
+// ---- a wait between the cards that expired ----
+// Each wire has a word in pinned host memory (arch::WireWords), read where the host has just waited for the cards: at a
+// step's end, at each part of a prompt call and at its end. When one of the model's own is set, every row of that call is
+// suspect: a card that gave up hands wrong rows on. The call's slots are marked, the mailboxes, flag lines and
+// activations written anew (WireBufs), and util::WireTimeoutError names the slots. The wires' parities and the flag
+// numbers go on, on every card alike. A drafter's wait costs guesses only. The shape is khr0za's, 71f499c7 and its
+// follow-ups (github.com/khr0za/Xenithium).
+
+void Model::wires_init() {
+  const int C = static_cast<int>(cards_.size());
+  for (int c = 0; c < C; ++c) {
+    Card &cd = *cards_[static_cast<size_t>(c)];
+    cd.wire.error = wires_.at(c, kLayerSum);  // (its own stays in `mem`)
+    cd.pf_wire.error = cd.pf_split.error = wires_.at(c, kPrompt);
+    for (k::PairSplit &sp : cd.pf_split_lane) sp.error = wires_.at(c, kPrompt);
+    mlp_->set_wires(c, wires_.at(c, kMlpSum), wires_.at(c, kPromptMlp), wire_bufs_);
+    head_->set_wires(c, wires_.at(c, kPick), wire_bufs_);
+    if (moe_) moe_->set_wires(c, wires_.at(c, kMoeSum), wire_bufs_);
+    if (mtp_) mtp_->set_wires(c, wires_.at(c, kMtp), wire_bufs_);
+  }
+}
+
 uint32_t Model::wire_errors() {
   uint32_t e = 0;
-  for (size_t c = 0; c < cards_.size(); ++c) {
-    uint32_t w = 0;
-    fab_.compute(c).memcpy(&w, cards_[c]->wire.error, 4).wait();
-    e |= w | mlp_->wire_error(static_cast<int>(c)) | head_->wire_error(static_cast<int>(c)) | (moe_ ? moe_->wire_error(static_cast<int>(c)) : 0u);
-  }
-  if (mtp_) e |= mtp_->wire_error();
-  if (dflash_) e |= dflash_->wire_error();
+  for (int w = 0; w < kWires; ++w) e |= wire_counts_[static_cast<size_t>(w)].n > 0 || wires_.any(1u << w) ? 1u << w : 0u;
   return e;
+}
+
+bool Model::wires_take(const char *call, const std::vector<int> &slots) {
+  if (!wires_.any(kAllWires)) return false;
+  bool model = false;
+  std::string s = "qwen35: waits between the cards expired:";
+  for (const WireWords::Hit &h : wires_.take(kAllWires)) {
+    core::WireTimeouts &n = wire_counts_[static_cast<size_t>(h.wire)];
+    ++n.n;
+    s += std::string(" ") + n.wire + " on card " + std::to_string(h.card) + ",";
+    model = model || (kDrafterWires >> h.wire & 1) == 0;
+  }
+  s += std::string(" in a ") + call + " of slots";
+  for (const int slot : slots) s += " " + std::to_string(slot);
+  std::fprintf(stderr, "%s\n", s.c_str());
+  return model;
+}
+
+void Model::wires_reset(bool prompt) {
+  try {
+    for (size_t c = 0; c < cards_.size(); ++c) {
+      fab_.compute(c).wait_and_throw();
+      if (cards_[c]->side) cards_[c]->side->wait_and_throw();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a store to another card may still be on the link after its kernel ended
+    wire_bufs_.reset(fab_);
+    if (prompt) pf_wire_bufs_.reset(fab_);
+    if (dflash_) dflash_->reset_wires();
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "qwen35: after an expired wait the cards could not be readied again (%s): the server ends\n", e.what());
+    throw;
+  }
+}
+
+void Model::wires_broken(const char *call, const std::vector<int> &slots, bool prompt) {
+  wires_reset(prompt);
+  if (!wire_throw_) return;
+  save_seq();
+  for (const int s : slots) seqs_[static_cast<size_t>(s)].broken = true;
+  throw util::WireTimeoutError(std::string("qwen35: a wait between the cards expired in a ") + call, slots, prompt);
+}
+
+void Model::wires_check_step(const std::vector<SeqRows> &segs) {
+  if (!wires_.any(kAllWires)) return;
+  std::vector<int> slots;
+  for (const SeqRows &g : segs) slots.push_back(g.slot);
+  if (wires_take("step", slots)) wires_broken("step", slots, false);
+  else wires_reset(false);  // the drafter's guesses only
+}
+
+void Model::wires_check_prompt(bool end) {
+  if (!wires_.any(kAllWires)) return;
+  std::vector<int> slots;
+  for (const auto &sg : pf_.segs) slots.push_back(sg.slot);
+  if (slots.empty()) slots.push_back(pf_.slot);
+  const bool model = wires_take("prompt call", slots);
+  if (!end && (!model || !wire_throw_)) return;  // the call goes on: its rows stay
+  if (!model) return wires_reset(false);
+  if (wire_throw_) {
+    pf_.active = true;  // (at the call's end it is off already)
+    prefill_abort();    // marks the slots
+  }
+  wires_broken("prompt call", slots, true);
+}
+
+void Model::wires_check_draft(const std::vector<DSeg> &segs) {
+  if (!wires_.any(kAllWires)) return;
+  std::vector<int> slots;
+  for (const DSeg &g : segs) slots.push_back(g.slot);
+  wires_take("draft", slots);
+  wires_reset(false);  // the guesses may be wrong; the verify takes none but the model's own tokens
 }
 
 }  // namespace xenithium::arch::qwen35

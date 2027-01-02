@@ -674,6 +674,17 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
   return last;
 }
 
+sycl::event pair_split_wait_sent(sycl::queue &q, const PairSplit &sp, uint32_t seq) {
+  if (seq == 0 || seq >= kPairSplitSeqs || !sp.flags || !sp.error) throw std::invalid_argument("pair_split_wait_sent: seq / flags");
+  const uint32_t *lines = sp.flags + kPairSplitRecvWord;
+  return sp.cards == kWireCardsMax ? flag_wait_others(q, lines, sp.card, sp.cards, seq, sp.wait_cycles, sp.error, sp.wait_span)
+                                   : flag_wait(q, lines, seq, sp.wait_cycles, sp.error, sp.wait_span);
+}
+const float *pair_split_sent_rows(const PairSplit &sp, int from, int n) {
+  if (sp.bf16 || !sp.recv || n > sp.n_max || from < 0 || from >= sp.cards || from == sp.card)
+    throw std::invalid_argument("pair_split_sent_rows: another card's rows on the fp32 wire (from card " + std::to_string(from) + ")");
+  return sp.cards == kWireCardsMax ? sp.recv + quad_slot(sp, from) : sp.recv;
+}
 sycl::event pair_split_wait(sycl::queue &q, const PairSplit &sp, uint32_t seq) {
   if (seq == 0 || seq >= kPairSplitSeqs || !sp.flags || !sp.error) throw std::invalid_argument("pair_split_wait: seq / flags");
   if (sp.cards == kWireCardsMax)  // every other card's rows

@@ -3,6 +3,10 @@
 // (XEN_TEST_MODEL overrides the path; absent = those checks are skipped, not passed).
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <random>
+#include <set>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <future>
@@ -28,6 +32,7 @@
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen3_tts/arch.hpp"
 #include "xenithium/arch/qwen38/decode_ksplits.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
@@ -41,6 +46,8 @@
 #include "xenithium/model/row_reader.hpp"
 #include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/options.hpp"
+#include "xenithium/model/kv_block_cache.hpp"
+#include "xenithium/model/kv_host_pages.hpp"
 #include "xenithium/model/kv_pages.hpp"
 
 namespace fs = std::filesystem;
@@ -660,6 +667,79 @@ void real_model_llama() {
       if (!ck.find(a)) ++w4_bad;
   }
   expect(w4 == 52 * 4 && w4_bad == 0, "llama: dense plan has 208 w4 matrices (q|k|v, o, gate|up, down per layer), all ct_zp g32");
+}
+
+// The Qwen3-TTS voice-design checkpoint (arch qwen3_tts): config.json + speech_tokenizer/config.json select the module,
+// both checkpoints validate, every tensor is classified, and the budget's KV and codec rows match the headers.
+void real_model_qwen3_tts() {
+  namespace tts = xenithium::arch::qwen3_tts;
+  const char *env = std::getenv("XEN_TEST_MODEL_QWEN3_TTS");
+  const char *home = std::getenv("HOME");
+  const std::string dir = env ? env : std::string(home ? home : "") + "/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign";
+  if (!fs::exists(dir + "/config.json")) {
+    std::printf("[SKIP] real qwen3_tts model: %s not present\n", dir.c_str());
+    return;
+  }
+  const auto cfg = m::ModelConfig::load(dir);
+  const auto arch = m::open_arch(cfg);
+  expect(arch->id() == "qwen3_tts", "qwen3_tts: config.json (model_type qwen3_tts) selects arch qwen3_tts");
+  const auto c = tts::Config::parse(cfg);
+  expect(c.talker.layers == 28 && c.talker.hidden == 2048 && c.talker.q_heads == 16 && c.talker.kv_heads == 8 && c.talker.head_dim == 128 &&
+             c.talker.inter == 6144 && c.talker.vocab == 3072 && c.text_vocab == 151936 && c.code_groups == 16,
+         "qwen3_tts: the talker (28 x 2048, 16 / 8 heads x 128, SwiGLU 6144, codec vocab 3072, 16 codes per frame)");
+  expect(c.predictor.layers == 5 && c.predictor.hidden == 1024 && c.predictor.vocab == 2048 && c.codec.eos == 2150 && c.codec.languages.size() == 10,
+         "qwen3_tts: the code predictor (5 x 1024, 2048 codes) and the control ids (eos 2150, 10 languages)");
+  const auto &d = c.codec_decoder;
+  expect(d.quantizers == 16 && d.codebook_size == 2048 && d.vq_dim() == 256 && d.layers == 8 && d.sliding_window == 72 && d.samples_per_frame == 1920 &&
+             d.sample_rate == 24000 && d.block_out(3) == 96,
+         "qwen3_tts: the codec decoder (16 codebooks of 2048 x 256, 8-layer window-72 transformer, 1920 samples per frame at 24 kHz)");
+  const auto ck = m::Checkpoint::open(dir);
+  expect(ck.size() == 404, "qwen3_tts: 404 tensors in model.safetensors (got " + std::to_string(ck.size()) + ")");
+  std::vector<std::string> warn;
+  const auto problems = arch->validate(ck, &warn);
+  expect(problems.empty(), "qwen3_tts: validate() finds no problems in either checkpoint (" + std::to_string(problems.size()) + ")");
+  for (size_t i = 0; i < problems.size() && i < 5; ++i) std::printf("    %s\n", problems[i].c_str());
+  expect(std::ranges::any_of(warn, [](const std::string &w) { return w.find("227 encoder tensors") != std::string::npos; }),
+         "qwen3_tts: the speech encoder's 225 tensors and the 2 quantizer input projections are reported as not loaded");
+  size_t other = 0, attn = 0, mtp = 0;
+  for (const auto &t : ck.tensors()) {
+    const auto r = arch->classify(t.name);
+    other += r.comp == m::Component::other;
+    attn += r.comp == m::Component::attention;
+    mtp += r.comp == m::Component::mtp;
+  }
+  expect(other == 0 && attn == 28 * 6 && mtp == 88,
+         "qwen3_tts: every tensor classified; 168 talker attention tensors, 88 code predictor tensors (" + std::to_string(attn) + ", " + std::to_string(mtp) + ")");
+  expect(tts::codec_decoder_tensors(d).size() == 269, "qwen3_tts: the codec decoder loads 269 tensors");
+  m::DeployParams p;
+  p.cards = 1;
+  p.dense_bytes = 2;
+  const auto b = arch->budget(ck, p);
+  expect(b.kv_bytes_per_token == 28.0 * 2 * 8 * 128 * 2, "qwen3_tts: talker KV bf16 = 114,688 B/token (" + std::to_string(b.kv_bytes_per_token) + ")");
+  double codec = -1;
+  for (const auto &r : b.rows)
+    if (r.name == "codec decoder") codec = r.resident_bytes;
+  expect(codec == 456243972.0, "qwen3_tts: the codec decoder row holds its 269 F32 tensors' 456,243,972 bytes");
+  bool two_cards_refused = false;
+  try {
+    m::DeployParams two = p;
+    two.cards = 2;
+    (void)arch->budget(ck, two);
+  } catch (const std::runtime_error &) {
+    two_cards_refused = true;
+  }
+  expect(two_cards_refused, "qwen3_tts: a two-card budget is refused (one card holds the model)");
+  const auto plan = arch->dense_plan(ck, p);
+  size_t specs = 0, appended = 0, bf16_mats = 0;
+  for (const auto &sp : plan) {
+    ++specs;
+    appended += sp.append.size();
+    bf16_mats += sp.store == m::DenseSpec::Store::bf16;
+  }
+  // every tensor once: 404 names, 3 appended per layer (k, v, up) over 33 layers
+  expect(specs + appended == 404 && appended == 33 * 3 && bf16_mats == 33 * 4 + 2 + 1 + 1 + 15,
+         "qwen3_tts: the dense plan stores every tensor once (q|k|v and gate|up appended), 151 bf16 matrices (" + std::to_string(specs) + " specs, " +
+             std::to_string(bf16_mats) + " bf16)");
 }
 
 // The dense Qwen3.8-27B (arch qwen35, compressed-tensors int4): config selects the module, the
@@ -1313,6 +1393,131 @@ void mtp35_plan() {
   }
 }
 
+// index-only pages: a slot's old pages leave the pool for ids past it and come back (model/kv_pages.hpp), beside the host
+// pages that then hold them (model/kv_host_pages.hpp)
+void kv_index_only_pages() {
+  constexpr int kPool = 12;
+  m::KvPages p(2, 8, kPool, true);
+  m::KvHostPages host(2, 5);
+  expect(p.reserve(0, 6 * 64) && p.reserve(1, 4 * 64) && host.put(0, 2), "kv index-only: slot 0 holds 6 pages, slot 1 4; 2 host pages for slot 0");
+  std::vector<int32_t> ids;
+  for (const int32_t h : host.pages_of(0)) ids.push_back(kPool + h);
+  p.clear_dirty();
+  p.leave_pool(0, 0, ids);
+  expect(p.held_pages(0) == 6 && p.pool_pages_of(0) == 4 && p.free_tokens() == 4 * 64 && p.page(0, 0) == ids[0] && p.page(0, 1) == ids[1] && p.dirty_lo() == 0 && p.dirty_hi() == 2,
+         "kv index-only: 2 pages leave the pool: still held, their pool pages free, the entries dirty");
+  const std::span<const int32_t> more = host.grow(0, 3);
+  expect(more.size() == 3 && host.held_pages(0) == 5 && host.free_pages() == 0 && host.grow(0, 1).empty() && host.held_pages(0) == 5,
+         "kv index-only: the host pages grow behind the slot's, all or nothing");
+  bool refused = false;
+  try {
+    p.leave_pool(0, 0, ids);  // out already
+  } catch (const std::logic_error &) {
+    refused = true;
+  }
+  expect(refused && !p.share(1, 0, 1), "kv index-only: a page leaves once, and has no pool page to share");
+  expect(p.reserve(1, 8 * 64) && p.free_tokens() == 0 && !p.return_to_pool(0, 6) && p.page(0, 0) == ids[0], "kv index-only: no return without free pages (nothing changed)");
+  p.release(1);
+  expect(p.return_to_pool(0, 6) && p.pool_pages_of(0) == 6 && p.free_tokens() == 6 * 64, "kv index-only: back in the pool");
+  bool distinct = true;
+  std::vector<int> seen(kPool, 0);
+  for (int i = 0; i < 6; ++i) distinct &= seen.at(static_cast<size_t>(p.page(0, i)))++ == 0;
+  expect(distinct, "kv index-only: every page back is its own");
+  p.leave_pool(0, 0, ids);
+  p.trim(0, 64);
+  expect(p.held_pages(0) == 1 && p.pool_pages_of(0) == 0 && p.free_tokens() == kPool * 64, "kv index-only: a trim keeps the entry and frees pool pages only");
+  p.release(0);
+  const std::vector<int32_t> aside = p.set_aside(3);
+  expect(aside.size() == 3 && p.free_tokens() == (kPool - 3) * 64 && p.set_aside(kPool).empty(), "kv index-only: pages set aside leave the free list, all or nothing");
+}
+
+// The block cache (model/kv_block_cache.hpp) against a plain model of it: per layer the blocks with a place and the step
+// each was last read in; a fill takes a free place or the least recently read one's.
+void kv_block_cache() {
+  constexpr int kLayers = 3, kPages = 6, kPlaces = 20, kBlocks = kPages * m::KvBlockCache::kPageBlocks, kSteps = 400;
+  m::KvBlockCache cache(kLayers, kPages, kPlaces);
+  std::mt19937 rng(90210);
+  std::vector<std::map<int32_t, int>> last(kLayers);              // [layer] block -> the last step that read it
+  std::vector<std::map<int32_t, int32_t>> at(kLayers);            // [layer] place -> block, as the caller's entries say
+  bool places_ok = true, lru_ok = true, budget_ok = true, misses_ok = true;
+  size_t evictions = 0;
+  for (int step = 1; step <= kSteps; ++step) {
+    std::vector<std::set<int32_t>> read(kLayers), missed(kLayers);
+    for (int l = 0; l < kLayers; ++l)
+      for (int i = 0; i < 12; ++i) {
+        const auto b = static_cast<int32_t>(rng() % 3 ? rng() % 24 : rng() % kBlocks);  // some blocks are read often
+        cache.touch(l, b);
+        read[l].insert(b);
+        if (last[l].contains(b)) last[l][b] = step;
+        else missed[l].insert(b);
+      }
+    if (rng() % 5 == 0) {
+      cache.end_step();
+      continue;
+    }
+    const size_t most = 1 + rng() % 30;
+    const std::vector<m::KvBlockCache::Fill> fills = cache.take_fills(most);
+    budget_ok &= fills.size() <= most;
+    for (const auto &f : fills) {
+      auto &seen = last[static_cast<size_t>(f.layer)];
+      auto &entry = at[static_cast<size_t>(f.layer)];
+      misses_ok &= missed[static_cast<size_t>(f.layer)].erase(f.block) == 1;
+      if (f.evicted == m::KvBlockCache::kNone) {
+        lru_ok &= seen.size() < kPlaces && !entry.contains(f.place);
+      } else {
+        ++evictions;
+        const int oldest = std::ranges::min_element(seen, {}, [](const auto &x) { return x.second; })->second;
+        lru_ok &= seen.size() == kPlaces && entry[f.place] == f.evicted && seen[f.evicted] == oldest && oldest < step;
+        seen.erase(f.evicted);
+      }
+      entry[f.place] = f.block;
+      seen[f.block] = step;
+    }
+    if (step % 50 == 0) {  // a sequence ends: its host page is another's next
+      const int32_t page = static_cast<int32_t>(rng() % kPages);
+      cache.forget(std::span(&page, 1));
+      for (int l = 0; l < kLayers; ++l) {
+        std::erase_if(at[l], [&](const auto &x) { return x.second / m::KvBlockCache::kPageBlocks == page; });
+        std::erase_if(last[l], [&](const auto &x) { return x.first / m::KvBlockCache::kPageBlocks == page; });
+      }
+    }
+    for (int l = 0; l < kLayers; ++l)
+      for (int32_t b = 0; b < kBlocks; ++b) {
+        const int32_t place = cache.place_of(l, b);
+        places_ok &= place == m::KvBlockCache::kNone ? !last[l].contains(b) : at[l].contains(place) && at[l][place] == b;
+      }
+  }
+  expect(places_ok && cache.hits() > 0 && cache.misses() > 0, "kv block cache: every block's place == what its fills left, " + std::to_string(kSteps) + " steps");
+  expect(lru_ok && evictions > 100, "kv block cache: a fill takes a free place or the least recently read block's, never one of this step (" + std::to_string(evictions) + " evictions)");
+  expect(budget_ok && misses_ok, "kv block cache: fills are this step's missed blocks, once each, within the budget");
+}
+
+// Copies made as pages leave the pool (KvBlockCache::fill_free): the first blocks get the free places, none is taken away.
+void kv_block_cache_fill_free() {
+  constexpr int kPlaces = 8;
+  using Blocks = std::vector<int32_t>;
+  m::KvBlockCache cache(2, 4, kPlaces);
+  auto fill = [&](int layer, const Blocks &blocks) {
+    std::vector<m::KvBlockCache::Fill> fills;
+    cache.fill_free(layer, blocks, fills);
+    cache.end_step();
+    return fills;
+  };
+  auto placed = [&](int layer, const Blocks &blocks) { return std::ranges::count_if(blocks, [&](int32_t b) { return cache.place_of(layer, b) != m::KvBlockCache::kNone; }); };
+
+  const auto first = fill(1, {15, 14, 13, 12, 11, 10, 9, 8, 7, 6});
+  const bool all_free = std::ranges::all_of(first, [](const auto &x) { return x.layer == 1 && x.evicted == m::KvBlockCache::kNone; });
+  expect(first.size() == kPlaces && all_free && placed(1, {15, 14, 13, 12, 11, 10, 9, 8}) == kPlaces && placed(1, {7, 6}) == 0 && placed(0, {15, 8}) == 0,
+         "kv block cache: pages that leave fill the free places of their layer, the first blocks named");
+  expect(fill(1, {40}).empty(), "kv block cache: a full layer keeps its blocks when pages leave");
+  cache.touch(1, 40);
+  const auto missed = cache.take_fills(4);
+  expect(missed.size() == 1 && missed[0].block == 40 && missed[0].evicted == 15, "kv block cache: a missed block takes the place of a filled one no step read, the first filled");
+  const int32_t page = 2;  // blocks 32 .. 47
+  cache.forget(std::span(&page, 1));
+  expect(fill(1, {1, 2}).size() == 1 && placed(1, {1}) == 1, "kv block cache: a forgotten block's place is free again");
+}
+
 // the shared KV pool's host table (model/kv_pages.hpp)
 void kv_pages() {
   {  // fixed layout: the identity table, every page owned from the start, release keeps them
@@ -1811,6 +2016,7 @@ int main() {
     real_model_qwen35();
     real_model_llama();
     real_model_flint();
+    real_model_qwen3_tts();
     decode_floor_bytes();
     real_model_qwen35_gptq();
     dflash_gptq_dequant();
@@ -1820,6 +2026,9 @@ int main() {
     mtp35_plan();
     select_share();
     kv_pages();
+    kv_index_only_pages();
+    kv_block_cache();
+    kv_block_cache_fill_free();
     kv_lend();
     kv_lend_regions();
     seq_reader();

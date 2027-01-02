@@ -48,8 +48,8 @@ struct Available {
 enum class CardFigures : uint8_t { measured, idle };
 
 struct ReadOptions {
-  int cards = 2;       // the setup's card count (TP1 / TP2 / TP4)
-  int first_card = 0;  // TP1: the card it runs on (--card)
+  int cards = 2;  // the setup's card count (TP1 / TP2 / TP4)
+  std::string_view card_spec{};  // XEN_CARD's value: the cards it names, expanded for `cards` (util::card_plan)
   std::string_view emu_card{};  // XEN_EMU_CARD's value: the memory each card has as the card it is emulated as
   CardFigures figures = CardFigures::measured;
   // The PCI addresses ("0000:0a:00.0") of the devices the setup opens, in the server's order: the Level Zero loader's list
@@ -58,19 +58,9 @@ struct ReadOptions {
   std::vector<std::string> pci{};
 };
 
-// One Battlemage device as sysman reports it.
-struct DeviceReading {
-  uint32_t domain = 0, bus = 0, device = 0, function = 0;
-  uint32_t pci_id = 0;
-  double size_gib = 0, free_gib = 0;
-};
-
-// The setup's cards out of the devices sysman read (read_available's second half, apart from the driver so a host test can
-// feed it): a card named by address takes that device (none found: the card table's figure), else the device at its index.
-[[nodiscard]] Available available_from(const std::vector<DeviceReading> &found, const ReadOptions &opt);
-
-// The setup's cards and the host RAM. A card sysman cannot read (no driver stack, fewer cards visible than the setup
-// names) takes the card table's idle figure, marked so.
+// The setup's cards and the host RAM. The cards are the server's: indices into the Level Zero loader's device list
+// (ZE_AFFINITY_MASK applied), each read from sysman by its PCI address. A card sysman cannot read (no driver stack,
+// fewer cards visible than the setup names) takes the card table's idle figure, marked so.
 [[nodiscard]] Available read_available(const ReadOptions &opt);
 
 // The host's RAM now (/proc/meminfo).

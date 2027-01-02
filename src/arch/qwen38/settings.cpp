@@ -89,6 +89,8 @@ std::vector<st::Rule> option_rules() {
       {.id = "prefill-merge.not-one-card", .keys = {"XEN_PREFILL_MERGE"}, .when = st::is_not("XEN_Q38_TP", "1"),
        .why = "needs two or four cards: a shared call splits its rows between them"},
       {.id = "prefill-merge.not-with-mtp", .keys = {"XEN_PREFILL_MERGE"}, .when = st::empty("XEN_MTP"), .why = "not with the MTP drafter (XEN_MTP): it reads one prompt per call"},
+      {.id = "index-split.not-one-card", .keys = {"XEN_INDEX_SPLIT"}, .when = st::is_not("XEN_Q38_TP", "1"),
+       .why = "only with TP2 or TP4 (one card holds every index key)", .unsupported = st::Unsupported::refused},
       {.id = "qsa-prefill.xmx-needs-int8-kv", .keys = {"XEN_QSA_PREFILL"}, .when = st::one_of("XEN_KV", {"int8", "int8-v4"}),
        .why = "xmx needs the int8 or int8-v4 KV (XEN_KV); with bf16 simd is the only kernel", .unsupported = st::Unsupported::refused},
       {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
@@ -107,6 +109,8 @@ std::vector<st::Rule> option_rules() {
       {.id = "prefill-gemm.needs-long-chunks", .keys = {"XEN_PREFILL_GEMM"},
        .when = st::any_of({st::is("XEN_PREFILL_CHUNK", "0"), st::at_least("XEN_PREFILL_CHUNK", kOneDnnMinChunk)}),
        .why = "qwen38: only with a prefill chunk of 2,048+"},
+      {.id = "prefill-long-parts.needs-parts", .keys = {"XEN_PREFILL_LONG_PARTS"}, .when = st::is_not("XEN_PREFILL_PART_MS", "0"),
+       .why = "needs prompt calls in parts (XEN_PREFILL_PART_MS 0 turns them off)"},
       {.id = "prefill-wire.two-cards", .keys = {"XEN_PREFILL_WIRE"}, .when = st::is_not("XEN_Q38_TP", "1"), .why = "TP1 has no two-card sums"},
 
       // ---- refuses ----
@@ -124,6 +128,9 @@ std::vector<st::Rule> option_rules() {
        .when = st::all_of({st::is_not("XEN_TP_SPLIT", "even"), st::is_not("XEN_Q38_TP", "2")}),
        .why = "a split other than even is built for two cards (one card holds every expert whole, four cards take equal parts): set XEN_TP_SPLIT even, "
               "or XEN_Q38_TP 2"},
+      {.id = "kv-host-gib.one-ram-tier", .kind = st::RuleKind::refuses, .keys = {"XEN_KV_HOST_GIB", "XEN_KV_OFFLOADING_SIZE"},
+       .when = st::all_of({st::at_least("XEN_KV_HOST_GIB", 1e-9), st::at_least("XEN_KV_OFFLOADING_SIZE", 1e-9)}),
+       .why = "both keep conversations in pinned host memory, and two pools would hold the same bytes: set one of them to 0"},
   };
 }
 
@@ -159,9 +166,10 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.arch = "qwen38";
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
-           C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::kv_offload, C::yarn, C::step_graphs, C::han_mask,
+           C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::kv_offload, C::yarn, C::step_graphs, C::deny_tokens,
            C::lm_head_formats, C::int4_prefill_numerics, C::tower_placement};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER", "XEN_KV_COMMIT_DEBUG", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_INT8", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_PREFILL_MERGE", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER", "XEN_KV_COMMIT_DEBUG", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_INT8", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_PREFILL_MERGE", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE",
+             "XEN_KV_HOST_GIB", "XEN_PREFIX_CACHE_DISK", "XEN_PREFIX_CACHE_DISK_GIB", "XEN_PREFIX_CACHE_DISK_MAX_AGE", "XEN_PREFILL_LONG_PARTS"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

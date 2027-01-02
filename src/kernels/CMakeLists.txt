@@ -11,9 +11,9 @@ xenithium_kernel_family(gemm
   XL      w4a16_rows.cpp onednn_pf.cpp
   REF     lora_ref.cpp w4a16_ref.cpp)
 xenithium_kernel_family(attention
-  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp mla.cpp csa.cpp csa_proj.cpp csa_index.cpp
+  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp qsa_index_split.cpp kv_copy.cpp kv_block_copy.cpp slot_attn.cpp mla.cpp csa.cpp csa_proj.cpp csa_index.cpp
   XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf_xmx.cpp qsa_pf_xmx_tiles.cpp
-  REF     qsa_ref.cpp mla_ref.cpp csa_ref.cpp gqa_ref.cpp)
+  REF     qsa_ref.cpp mla_ref.cpp csa_ref.cpp gqa_ref.cpp slot_attn_ref.cpp kv_copy_ref.cpp)
 xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp kda.cpp
   XL      gdn_scan.cpp gdn_core16.cpp gdp_rows.cpp
@@ -57,6 +57,8 @@ if(NOT XENITHIUM_W8_FP_FAST)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_fp8.cpp ${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_i8.cpp
                               PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 endif()
+# slot_attn runs its host references' IEEE operations on the card (no contraction, no reassociation, no fast exp)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/attention/slot_attn.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
 # Weight packers and the exact CPU references: host code shared by kernels, loaders and tests. Position-independent:
 # the shared kernel library links the few packers its kernels call (bf16 conversions, the W4 row packer).

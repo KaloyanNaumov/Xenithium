@@ -61,13 +61,14 @@ void add(std::vector<Attr> &v, const char *key, AttrValue x) { v.push_back({key,
 void add_count(std::vector<Attr> &v, const char *key, uint64_t n) { add(v, key, static_cast<int64_t>(n)); }
 
 // What the engine counted for the request alone, as xenithium.* attributes. An event that did not happen to the request is left
-// out (absent = none), except the prefill and decode shape, which every request that ran has. Seconds are float seconds, as vLLM's.
-void add_facts(std::vector<Attr> &a, const RequestTrace &r) {
+// out (absent = none), except the prefill and decode shape, which every request that ran has. Seconds are float seconds.
+void add_facts(std::vector<Attr> &a, const RequestTrace &r, std::optional<double> ttft_s) {
   const core::RequestFacts &f = *r.facts;
   // the queue, split: the wait for a slot (submit to admission: gen_ai.latency.time_in_queue) and the stall in the prefill (admitted,
   // first token not yet: time other requests' calls and steps took between this request's own prefill calls)
-  if (r.queue_s) add(a, "xenithium.queue.waiting_s", *r.queue_s);
-  if (r.ttft_s && r.queue_s) add(a, "xenithium.queue.prefill_stall_s", std::max(0.0, *r.ttft_s - *r.queue_s - f.prefill_s));
+  const std::optional<double> &queue_s = r.clock.queue_s;
+  if (queue_s) add(a, "xenithium.queue.waiting_s", *queue_s);
+  if (ttft_s && queue_s) add(a, "xenithium.queue.prefill_stall_s", std::max(0.0, *ttft_s - *queue_s - f.prefill_s));
   add_count(a, "xenithium.prefill.calls", f.prefill_calls);
   add_count(a, "xenithium.prefill.rows", f.prefill_rows);
   add(a, "xenithium.prefill.compute_s", f.prefill_s);
@@ -262,8 +263,8 @@ void random_bytes(uint8_t *p, size_t n) {
 
 Span build_span(const RequestTrace &r, const RandomFill &fill) {
   Span s;
-  s.name = "llm_request";  // vLLM's span name
-  s.kind = 2;              // SPAN_KIND_SERVER, as vLLM
+  s.name = "llm_request";
+  s.kind = 2;  // SPAN_KIND_SERVER
   if (r.parent) {
     s.trace_id = r.parent->trace_id;
     s.parent_span_id = r.parent->parent_id;
@@ -273,45 +274,51 @@ Span build_span(const RequestTrace &r, const RandomFill &fill) {
     draw_nonzero(s.trace_id, fill);
   }
   draw_nonzero(s.span_id, fill);
-  s.end_ns = r.end_unix_ns;
-  const auto e2e_ns = static_cast<uint64_t>(std::llround(std::max(0.0, r.e2e_s) * 1e9));
-  s.start_ns = r.end_unix_ns > e2e_ns ? r.end_unix_ns - e2e_ns : 0;
 
-  // vLLM's set (OutputProcessor.do_tracing), in its order; seconds, as it writes them.
+  const RequestClock &c = r.clock;
+  const auto since_submit_s = [&](RequestClock::time_point t) { return std::max(0.0, std::chrono::duration<double>(t - c.submitted).count()); };
+  const double e2e_s = since_submit_s(r.finished);
+  const auto e2e_ns = static_cast<uint64_t>(std::llround(e2e_s * 1e9));
+  s.end_ns = r.end_unix_ns;
+  s.start_ns = r.end_unix_ns > e2e_ns ? r.end_unix_ns - e2e_ns : 0;
+  std::optional<double> ttft_s, last_s;
+  if (c.first_token) ttft_s = since_submit_s(*c.first_token);
+  if (c.last_token) last_s = since_submit_s(*c.last_token);
+
   std::vector<Attr> &a = s.attrs;
-  if (r.ttft_s) add(a, "gen_ai.latency.time_to_first_token", *r.ttft_s);
-  add(a, "gen_ai.latency.e2e", r.e2e_s);
-  if (r.queue_s) add(a, "gen_ai.latency.time_in_queue", *r.queue_s);
-  add(a, "gen_ai.usage.prompt_tokens", r.prompt_tokens);
-  add(a, "gen_ai.usage.completion_tokens", r.completion_tokens);
-  // The same two counts under the names newer conventions and backends (Langfuse v4) read as usage; the pair above is vLLM's.
-  add(a, "gen_ai.usage.input_tokens", r.prompt_tokens);
-  add(a, "gen_ai.usage.output_tokens", r.completion_tokens);
-  if (r.ttft_s && r.queue_s) add(a, "gen_ai.latency.time_in_model_prefill", std::max(0.0, *r.ttft_s - *r.queue_s));
-  if (r.ttft_s) add(a, "gen_ai.latency.time_in_model_decode", std::max(0.0, r.e2e_s - *r.ttft_s));
-  if (r.ttft_s && r.queue_s) add(a, "gen_ai.latency.time_in_model_inference", std::max(0.0, r.e2e_s - *r.queue_s));
+  if (ttft_s) add(a, "gen_ai.latency.time_to_first_token", *ttft_s);
+  add(a, "gen_ai.latency.e2e", e2e_s);
+  if (c.queue_s) add(a, "gen_ai.latency.time_in_queue", *c.queue_s);
+  if (ttft_s && c.queue_s) add(a, "gen_ai.latency.time_in_model_prefill", std::max(0.0, *ttft_s - *c.queue_s));
+  if (ttft_s && last_s) add(a, "gen_ai.latency.time_in_model_decode", std::max(0.0, *last_s - *ttft_s));
+  if (last_s && c.queue_s) add(a, "gen_ai.latency.time_in_model_inference", std::max(0.0, *last_s - *c.queue_s));
+  // Both spellings of the token usage: backends read one or the other.
+  const auto prompt_tokens = static_cast<int64_t>(c.prompt_tokens);
+  add(a, "gen_ai.usage.prompt_tokens", prompt_tokens);
+  add(a, "gen_ai.usage.completion_tokens", c.completion_tokens);
+  add(a, "gen_ai.usage.input_tokens", prompt_tokens);
+  add(a, "gen_ai.usage.output_tokens", c.completion_tokens);
   add(a, "gen_ai.request.id", r.request_id);
   if (r.top_p != 0) add(a, "gen_ai.request.top_p", r.top_p);
   if (r.max_tokens > 0) add(a, "gen_ai.request.max_tokens", r.max_tokens);
   if (r.temperature != 0) add(a, "gen_ai.request.temperature", r.temperature);
   if (r.n > 0) add(a, "gen_ai.request.n", static_cast<int64_t>(r.n));
-  // The model's name under the gen_ai conventions (vLLM defines both names, do_tracing sets neither): trace UIs show it.
   if (!r.model.empty()) {
     add(a, "gen_ai.request.model", r.model);
     add(a, "gen_ai.response.model", r.model);
   }
-  // Only this engine knows these.
+  // Only this engine counts these.
   add(a, "xenithium.finish_reason", r.finish);
-  add(a, "xenithium.steps", r.steps);
-  add(a, "xenithium.prefix_cache.hit_tokens", r.cached_tokens);
-  if (r.spec_steps > 0) {
-    add(a, "xenithium.spec.steps", r.spec_steps);
-    add(a, "xenithium.spec.proposed_tokens", r.drafted_tokens);
-    add(a, "xenithium.spec.accepted_tokens", r.accepted_tokens);
-    add(a, "xenithium.spec.depth_mean", static_cast<double>(r.drafted_tokens) / static_cast<double>(r.spec_steps));
+  add(a, "xenithium.steps", c.steps);
+  add(a, "xenithium.prefix_cache.hit_tokens", static_cast<int64_t>(c.cached_tokens));
+  if (r.spec_steps > 0) add(a, "xenithium.spec.steps", r.spec_steps);
+  if (c.drafted_tokens > 0) {
+    add(a, "xenithium.spec.drafted_tokens", c.drafted_tokens);
+    add(a, "xenithium.spec.accepted_tokens", c.accepted_tokens);
+    if (r.spec_steps > 0) add(a, "xenithium.spec.depth_mean", static_cast<double>(c.drafted_tokens) / static_cast<double>(r.spec_steps));
     if (r.spec_depth_max > 0) add(a, "xenithium.spec.depth_max", r.spec_depth_max);
   }
-  if (r.facts) add_facts(a, r);
+  if (r.facts) add_facts(a, r, ttft_s);
   if (r.finish == "error") {
     s.error = true;
     s.status_message = "the request ended in an error";
@@ -408,9 +415,10 @@ bool normalize_endpoint(std::string_view url, std::string &out, std::string &err
 
 // ---- exporter --------------------------------------------------------------------------------------------------------
 
-bool http_send(const std::string &url, const std::string &content_type, const std::string &body, std::string &err) {
+bool http_send(const std::string &url, const std::string &content_type, const std::string &body, std::chrono::milliseconds timeout,
+               std::string &err) {
   try {
-    const http::Response r = http::request("POST", url, body, 30.0, content_type);
+    const http::Response r = http::request("POST", url, body, std::chrono::duration<double>(timeout).count(), content_type);
     if (r.status >= 200 && r.status < 300) return true;
     err = "HTTP " + std::to_string(r.status);
     return false;
@@ -448,6 +456,7 @@ void Exporter::stop() {
     std::lock_guard<std::mutex> lk(mu_);
     if (stop_) return;
     stop_ = true;
+    stop_by_ = std::chrono::steady_clock::now() + o_.export_timeout;
   }
   cv_.notify_all();
   if (th_.joinable()) th_.join();
@@ -476,6 +485,17 @@ void Exporter::loop() {
     cv_.wait_for(lk, o_.delay, [this] { return stop_ || kick_ || q_.size() >= o_.batch_size; });
     bool failed_at_stop = false;
     while (!q_.empty()) {
+      // While stopping, a send gets what is left of the one limit the whole stop has.
+      std::chrono::milliseconds limit = o_.export_timeout;
+      if (stop_) {
+        limit = std::min(limit, std::chrono::duration_cast<std::chrono::milliseconds>(stop_by_ - std::chrono::steady_clock::now()));
+        if (limit.count() <= 0) {
+          std::fprintf(stderr, "otel: shutdown: %zu span(s) not sent in time\n", q_.size());
+          st_.failed += q_.size();
+          q_.clear();
+          break;
+        }
+      }
       std::vector<Span> batch;
       const size_t n = std::min(q_.size(), o_.batch_size);
       batch.reserve(n);
@@ -485,7 +505,7 @@ void Exporter::loop() {
       }
       sending_ = true;
       lk.unlock();
-      const bool ok = send_batch(batch);
+      const bool ok = send_batch(batch, limit);
       lk.lock();
       sending_ = false;
       if (ok) {
@@ -508,11 +528,11 @@ void Exporter::loop() {
   }
 }
 
-bool Exporter::send_batch(const std::vector<Span> &batch) {
+bool Exporter::send_batch(const std::vector<Span> &batch, std::chrono::milliseconds timeout) {
   const bool pb = o_.protocol == Protocol::protobuf;
   const std::string body = pb ? encode_protobuf(batch, o_.resource) : encode_json(batch, o_.resource);
   std::string err;
-  const bool ok = o_.sender(o_.url, pb ? "application/x-protobuf" : "application/json", body, err);
+  const bool ok = o_.sender(o_.url, pb ? "application/x-protobuf" : "application/json", body, timeout, err);
   if (ok != last_ok_) {  // one line per change of state, not per batch
     if (ok) std::fprintf(stderr, "otel: exports to %s work again\n", o_.url.c_str());
     else std::fprintf(stderr, "otel: export to %s failed (%s): %zu span(s) dropped; further failures are counted, not logged\n", o_.url.c_str(), err.c_str(), batch.size());

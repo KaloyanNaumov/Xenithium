@@ -1055,16 +1055,16 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
   // grid splits: the most any row can use (positions < pos_bound); idle work-groups return at once. Windowed: one per
   // tile slot (gqa_win_splits)
   const int ns = s.window > 0 ? gqa_win_splits(s.window) : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
+  // page selection once a segment's context can pass the budget (below it every segment keeps all
+  // its pages: the dense launch, bit for bit)
+  const bool selects = !step.kv_only && step.select > 0, sel = selects && step.pos_bound > step.select * kPage;
+  if (selects && s.head_dim != kD) throw std::invalid_argument("gqa_decode: page selection is built for head_dim 256");
+  if (sel) gqa_select_check(s, c, step.select, step.pos_bound, sc);
   GqaEvents e;
   e.qkv = w.dense() ? dense_gemm(q, rows, x, w.qkv_d, sc.y, qkv_ks) : w4a16_gemm_rows(q, rows, x, w.qkv.w, w.qkv.scales, sc.y, w.qkv.n, w.qkv.k, qkv_ks);
   if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, rows, x, w, sc.y);  // before the norms / rope
   e.prep = prep_kv(q, s, rows, w, c, rope, sw, sc, true);
   if (step.kv_only) return e;
-  // page selection once a segment's context can pass the budget (below it every segment keeps all
-  // its pages: the dense launch, bit for bit)
-  const bool sel = step.select > 0 && step.pos_bound > step.select * kPage;
-  if (step.select > 0 && s.head_dim != kD) throw std::invalid_argument("gqa_decode: page selection is built for head_dim 256");
-  if (sel && (!c.kmin || !sc.sel_key)) throw std::invalid_argument("gqa_decode: page selection needs the cache's bounds and the selection scratch");
   if (sel) gqa_select(q, s, rows, c, step.pos, step.stride, step.seg_rows, sc.q, step.select, step.pos_bound, sc, step.select_slots);
   {
     const int seg = seg_size(rows, step.seg_rows);
@@ -1301,15 +1301,19 @@ void gqa_sdpa_scratch_bind(const GqaShape &s, int rows_max, int tokens, void *ba
   sc.sdpa_tokens = tokens;
 }
 
-sycl::event gqa_attn_sdpa(sycl::queue &q, const GqaShape &s, int m, int pos0, const GqaCache &c, const float *y, int ldy, const bf16 *qb,
-                          bf16 *attn, const GqaRowsScratch &sc) {
+void gqa_attn_sdpa_check(const GqaShape &s, int m, int pos0, const GqaCache &c, const GqaRowsScratch &sc) {
   if (s.head_dim != kD || !s.gate || s.window > 0) throw std::invalid_argument("gqa_attn_sdpa: head_dim 256 with the gate, no window");
   if (c.ring_pages > 0) throw std::invalid_argument("gqa_attn_sdpa: no KV ring");
   if (s.kv != QsaKv::i8 && s.kv != QsaKv::bf16) throw std::invalid_argument("gqa_attn_sdpa: int8 or bf16 KV");
   if (m < 1 || pos0 < 0) throw std::invalid_argument("gqa_attn_sdpa: rows / position");
-  const int S = pos0 + m, hq = s.hq(), hkv = s.hkv(), grp = s.grp(), ld = sc.sdpa_tokens;
-  if (!sc.sdpa_kv || !sc.sdpa_q || !sc.sdpa_o || S > ld)
+  if (!sc.sdpa_kv || !sc.sdpa_q || !sc.sdpa_o || pos0 + m > sc.sdpa_tokens)
     throw std::invalid_argument("gqa_attn_sdpa: the sdpa scratch is missing or holds fewer tokens than pos0 + m");
+}
+
+sycl::event gqa_attn_sdpa(sycl::queue &q, const GqaShape &s, int m, int pos0, const GqaCache &c, const float *y, int ldy, const bf16 *qb,
+                          bf16 *attn, const GqaRowsScratch &sc) {
+  gqa_attn_sdpa_check(s, m, pos0, c, sc);
+  const int S = pos0 + m, hq = s.hq(), hkv = s.hkv(), grp = s.grp(), ld = sc.sdpa_tokens;
   const bool i8 = s.kv == QsaKv::i8;
   // per kv head: gather (the first head's launch also converts q), oneDNN; the next head's gather reuses the K | V scratch
   // after the previous oneDNN call on the in-order queue
@@ -1351,6 +1355,22 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   if (s.kv == QsaKv::i8v4 && (s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_rows: int8-v4 KV (V rotated, vrot.hpp) is built for head_dim 256 with the gate");
   if (qsa_kv_v4(s.kv) && attn != kGqaAttnFa && attn != kGqaAttnBatch)  // the fa body and the decode-kernel batch path
     throw std::invalid_argument("gqa_rows: int8-v4 KV runs the fa body (attention 3) or the batch path (0)");
+  const bool fl = s.head_dim == 128 && (s.grp() == 8 || s.grp() == 16);  // arch flint (grp 8) / Muse (grp 16; 8 on four cards): the fa body takes the window / ring
+  if (block && (s.window > 0 || w.sinks) && !(fl && attn == kGqaAttnFa))
+    throw std::invalid_argument("gqa_rows: a window / sinks run on the batch body (attention 0) or, at grp 8 / 16, the fa body (3)");
+  if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
+    throw std::invalid_argument("gqa_rows: the KV ring must hold the window and the chunk (ring_pages >= (window + m - 2) / 64 + 2)");
+  // page sets once the call's context passes the budget (under it every row block would keep all its
+  // pages: the dense body, bit for bit)
+  const GqaPageSets *page_sets = select.pages > 0 && (pos0 + m + kPage - 1) / kPage > select.pages ? &sc.sel : nullptr;
+  const int select_block_rows = s.muse ? kGqaMuseSelRows : gqa_attn_fa_rows(s, rows_per_group);
+  // The body's own checks before the first launch: a refused call has launched nothing (gqa.hpp).
+  if (page_sets) gqa_select_rows_check(s, m, pos0, select_block_rows, c, select, sc.sel);
+  if (trained) gqa_attn_fa_trained_check(s, c, *trained);
+  else if (attn == kGqaAttnFa) gqa_attn_fa_check(s, m, c, rows_per_group, p_lo, qk, fl && w.sinks, page_sets);
+  if (attn == kGqaAttnSdpa) gqa_attn_sdpa_check(s, m, pos0, c, sc);
+  if (attn == kGqaAttnStaged) gqa_attn_staged_check(s, c, rows_per_group);
+  if (attn == kGqaAttnBlock) gqa_attn_rows_check(s);
   const int ldy = w.qkv.n, hq = s.hq(), ok = s.o_k();
   GqaEvents e;
   if (!sc.qkv_ready) {
@@ -1360,18 +1380,7 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   const GqaScratch all{sc.y, sc.q, sc.part, sc.attn, sc.partial};
   if (!sc.prep_ready) e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, all);
   if (c.kmin) gqa_bounds_range(q, s, c, pos0, m);  // the chunk's pages' key bounds
-  const bool fl = s.head_dim == 128 && (s.grp() == 8 || s.grp() == 16);  // arch flint (grp 8) / Muse (grp 16; 8 on four cards): the fa body takes the window / ring
-  if (block && (s.window > 0 || w.sinks) && !(fl && attn == kGqaAttnFa))
-    throw std::invalid_argument("gqa_rows: a window / sinks run on the batch body (attention 0) or, at grp 8 / 16, the fa body (3)");
-  if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
-    throw std::invalid_argument("gqa_rows: the KV ring must hold the window and the chunk (ring_pages >= (window + m - 2) / 64 + 2)");
-  // page sets once the call's context passes the budget (under it every row block would keep all its
-  // pages: the dense body, bit for bit)
-  const GqaPageSets *page_sets = nullptr;
-  if (select.pages > 0 && (pos0 + m + kPage - 1) / kPage > select.pages) {
-    gqa_select_rows(q, s, m, pos0, s.muse ? kGqaMuseSelRows : gqa_attn_fa_rows(s, rows_per_group), c, sc.q, select, sc.sel);
-    page_sets = &sc.sel;
-  }
+  if (page_sets) gqa_select_rows(q, s, m, pos0, select_block_rows, c, sc.q, select, sc.sel);
   // arch muse_glimmer on two cards, the o projection sent (rows_o): the fa body runs per row range, the peer's rows first,
   // so their copy starts before the card attends its own. A row's bits do not depend on the rows it shares a work-group
   // with, as the position words are per 4 rows a range starts at a multiple of 4. (Four cards keep one attention call.)

@@ -122,15 +122,12 @@ struct SamplingParams {
   // This request's reasoning-token budget (the request's `thinking_token_budget`): >= 0 = that many tokens, -1 = no
   // budget for it, -2 = the engine-wide BatchConfig::thinking_budget (none when that is 0).
   int32_t thinking_budget = -2;
-  // The Han mask (text/han_mask): the target's picks of this request never take a Han token. The server resolves it per
-  // request (the flag, the default, the auto rule) and the model applies it on the device (StepModel::han_slot): the
-  // device pick stays the device pick (greedy() is unchanged). A model without the mask ignores it.
-  bool cjk_mask = false;
   // Whether this request may be drafted for (Xenithium's own request field `xen_speculative`, not a vLLM one: vLLM has no
   // per-request speculative setting). false: its decode steps carry one row, no drafts, whatever the drafter's global state;
   // true (the default) follows the drafter's runtime state (Engine::spec_set). An engine without a drafter ignores it.
   bool speculative = true;
   SteerParams steer;
+  bool deny_tokens = false;  // the picks never take one of the ids the model was given to deny (StepModel::deny_tokens)
   // Prefix cache: where the conversation's fixed head ends (the server: the system message with the tools, when the
   // prompt starts with one). Every conversation with the same head renders the same tokens up to here, so a snapshot
   // here is continued by the next one (a new chat of the same agent, the next step of a stateless agent). -1 = none.
@@ -199,6 +196,9 @@ struct Event {
   // Once, on the request's last event, when it ran on a slot (null on every other event, and on a request that never ran): what the
   // engine counted for this request alone (core/request_facts.hpp). A pointer, so an event of a step carries 16 bytes for it.
   std::shared_ptr<const RequestFacts> facts;
+  // A speech model's step (StepModel::frame_width > 0): the frame its fed token completed, frame_width codes, code 0
+  // first. Empty on a text model's events and on a speech request's first event (its prompt completes no frame).
+  std::vector<int32_t> frame;
 };
 
 class EventSink {
@@ -362,11 +362,17 @@ struct Stats {
   // state, in place from a snapshot, a copy into another slot); snapshots held now.
   uint64_t prefix_queries = 0, prefix_hits = 0;
   uint64_t prefix_live = 0, prefix_restores = 0, prefix_forks = 0;
+  uint64_t prefix_disk_restores = 0;  // requests continued from a disk checkpoint
   uint64_t prefix_holds = 0;  // requests that waited for a running request's prefill of their common prefix
   uint32_t prefix_snapshots = 0;
   // The pinned host RAM those snapshots fill (snapshots x StepModel::snap_host_bytes); nullopt = the model does not
   // report its snapshots' bytes (no prefix cache, the stub engine).
   std::optional<uint64_t> prefix_host_bytes;
+  // Sequences in host memory (StepModel::kv_host_tokens; 0 = no host pool): its size, the tokens held there, the
+  // sequences moved out and back (a fork from one counts as back), and those dropped there for newer ones.
+  int64_t kv_host_tokens = 0, kv_host_used_tokens = 0;
+  uint64_t kv_host_moves_out = 0, kv_host_moves_in = 0, kv_host_drops = 0;
+  uint64_t preemptions_paused = 0;  // of the preemptions, requests whose KV waited there (nothing recomputed)
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
   // The n-gram table's row cache (qwen38 --ple-cache-gib): rows asked for that it held / did not, rows it pushed out, bytes held.
@@ -451,6 +457,26 @@ struct ModelInfo {
   std::optional<std::vector<std::string>> steering;
 };
 
+// What an operator may change while the engine serves (POST /xenithium/v1/control).
+struct ControlValues {
+  double prefill_stall_ms = 0;  // BatchConfig's
+  double prefill_part_ms = 0;
+  bool drafting = true;       // false: no drafts of any source; the drafter stays loaded and follows the requests
+  int max_draft_tokens = 0;   // the most drafts a request verifies per step while drafting (0 without a drafter)
+  bool exchange_paused = false;  // no new round of the expert exchange
+  bool operator==(const ControlValues &) const = default;
+};
+
+// The controls of an engine that has them: the limits are fixed from start() on, so a caller can judge a change before
+// asking for it.
+struct Controls {
+  ControlValues start;  // as start() found them
+  ControlValues asked;  // after the last change asked for
+  uint64_t revision = 0, applied_revision = 0;  // that change, and the last one the step thread took
+  int draft_tokens_limit = 0;    // 0: no drafter
+  std::string exchange_missing;  // why no expert exchange runs; empty: one does
+};
+
 class Engine {
  public:
   virtual ~Engine() = default;
@@ -528,6 +554,10 @@ class Engine {
   }
   // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
   virtual bool ready() const { return true; }
+  // Runtime controls; nullopt: this engine has none. control() asks for `next` as a whole (within the limits above) and
+  // returns its revision; the step thread takes it between two steps, at once when it is idle. The caller never waits.
+  virtual std::optional<Controls> controls() const { return std::nullopt; }
+  virtual uint64_t control(const ControlValues& next) { (void)next; return 0; }
 };
 
 }  // namespace xenithium::core

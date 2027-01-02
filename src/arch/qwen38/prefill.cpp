@@ -257,6 +257,9 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after,
                      std::span<const pf_merge::Member> members) {
+  // (the prompt kernels read K / V in the pool only: old pages come back first)
+  if (members.empty()) kv_return_old_pages(slot_);
+  for (const pf_merge::Member &mb : members) kv_return_old_pages(mb.slot);
   if (members.empty()) kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter)
   for (const pf_merge::Member &mb : members) kv_need(mb.slot, mb.pos + mb.rows);
   g_pf_mode.store(util::dbg::pf_profile_acquire(), std::memory_order_relaxed);  // the profile mode of this call (debug.set pf_profile: between calls only)
@@ -841,6 +844,11 @@ void Model::pf_lane_attention(int lane, int layer) {
   // path: four cards, or two with ModelOptions::prefill_owner_rows_tp2.)
   const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
   const uint32_t sel_seq = sel_owner ? pf_seq_.select(lane) : 0;
+  // The index keys split by blocks: each card scores every row of the lane over its own blocks, the lists go to the rows'
+  // owners, which merge them and share the selection as above.
+  const bool lists_to_owner = sel_owner && qs_.shape.idx_ways() > 1;
+  const uint32_t list_seq = lists_to_owner ? pf_seq_.lists(lane) : 0;
+  k::PairSplitSend index_send[kMaxCards];
   uint64_t *sel_span[kMaxCards] = {};  // the selection wait's stamp words
   if (sel_owner && pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord) {
     PfRun::SplitSpan span;
@@ -924,6 +932,10 @@ void Model::pf_lane_attention(int lane, int layer) {
           k::pair_split_share(fab_.compute(c), &*Kc.pf.side, c, m, shares, Kc.pf.sel[lane], sel_seq, after);
         };
         sc.between = &between[c];
+        if (lists_to_owner) {
+          index_send[c] = {&*K.pf.side, &K.pf.sel[lane], list_seq};  // (the recv lines; the share raises the out lines)
+          sc.index_send = &index_send[c];
+        }
       }
     }
   }
@@ -1607,11 +1619,7 @@ void Model::pf_finish() {
       k::copy_by_kernel(q, hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
     }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
-    if (head_->han_mask_on()) {  // the prompt's rows (the last one's pick is the first token) carry the slot's Han flag
-      uint8_t han_rows[4];
-      std::fill_n(han_rows, rows, han_of(R.slot));
-      head_->set_han_rows(han_rows, rows);
-    }
+    if (deny_) deny_->mark(0, rows, R.slot);
     head_->lm_pick(rows);
     head_->wait();
     if (on_rows) on_rows(row_base + 4 * s, rows);
@@ -2055,22 +2063,18 @@ void Model::pf_finish_members() {
     }
   }
   head_->final_mix(count, per_card([&](int c) { return cards_[static_cast<size_t>(c)]->pf.xa; }));
-  if (head_->han_mask_on()) {  // row i is member i's first token: its slot's Han flag
-    uint8_t han_rows[pf_merge::kMaxMembers] = {};
-    for (int i = 0; i < count; ++i) han_rows[i] = han_of(R.members[static_cast<size_t>(i)].slot);
-    head_->set_han_rows(han_rows, count);
-  }
+  for (int i = 0; deny_ && i < count; ++i) deny_->mark(i, 1, R.members[static_cast<size_t>(i)].slot);
   head_->lm_pick(count);
   head_->wait();
   pf_mark(4);
-  wires_check_prompt(true);
+  wires_check_prompt(true);  // (as pf_finish: every card was just waited for)
   if (dflash_) {
     std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
     k::PairRowsWire pw[kMaxCards];
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       pw[c] = K.pf.pw;
-      pw[c].error = wires_.at(c, wires::kDrafterContext);  // it runs behind the call: its error is read at the next one
+      pw[c].error = wires_.at(c, wires::kDrafterContext);  // (as pf_finish)
       pw[c].split = false;
       pw[c].send = nullptr;
       lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};

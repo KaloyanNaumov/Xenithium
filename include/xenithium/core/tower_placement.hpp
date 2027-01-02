@@ -80,7 +80,7 @@ class TowerPlacement {
   TowerPlacement(TowerPort &port, TowerOptions opts, std::function<double()> clock_s, bool starts_on_card = false);
 
   struct Set {
-    std::string policy;  // "" = unchanged
+    std::string policy{};  // "" = unchanged
     double demote_idle_s = -1;  // < 0 = unchanged
     int card_reserve_mib = -1;  // < 0 = unchanged
     int host_threads = -1;       // < 0 = unchanged

@@ -8,6 +8,7 @@
 #include "xenithium/arch/nemochonk/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #include "xenithium/arch/qwen38/serve.hpp"
+#include "xenithium/arch/qwen3_tts/serve.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/settings/check.hpp"
@@ -21,6 +22,7 @@ const std::vector<BackendEntry> &backend_registry() {
       arch::glm53::serve_entry(),
       arch::deepseek41::serve_entry(),
       arch::nemochonk::serve_entry(),
+      arch::qwen3_tts::serve_entry(),
   };
   return entries;
 }
@@ -90,7 +92,7 @@ memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std
         check_lora(e, opt, arch_id);
         memory::Demand demand = e.demand(opt, cfg, arch_id);
         const memory::Available available =
-            memory::read_available({.cards = demand.cards, .first_card = opt.card, .emu_card = opt.emu_card, .figures = figures});
+            memory::read_available({.cards = demand.cards, .card_spec = opt.cards, .emu_card = opt.emu_card, .figures = figures});
         // what follows the memory (an auto step width) is resolved against the free memory just read, as the load does,
         // and the plan is the resolved options' demand fitted to those same figures
         const Options resolved = e.resolve ? e.resolve(opt, cfg, arch_id, available) : opt;

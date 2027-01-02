@@ -22,6 +22,7 @@
 #include <thread>
 #include <utility>
 
+#include "kv_tier.hpp"
 #include "model_internal.hpp"
 #include "xenithium/arch/qwen38/wires.hpp"
 #include "xenithium/rt/launch_profile.hpp"
@@ -65,7 +66,11 @@ void Model::wires_taint(uint64_t slots) {
 
 void Model::wires_reset(bool step, bool prompt) {
   try {
-    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+    if (kv_tier_) kv_tier_->settle();  // the block copies of the steps before
+    for (int c = 0; c < nc_; ++c) {
+      fab_.compute(c).wait_and_throw();
+      if (auto &side = cards_[static_cast<size_t>(c)]->pf.side) side->wait_and_throw();
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a store to another card may still be on the link after its kernel ended
     if (step) dec_wire_bufs_.reset(fab_);
     if (prompt) pf_wire_bufs_.reset(fab_);
@@ -97,7 +102,8 @@ std::string Model::wires_lines(const std::vector<WireWords::Hit> &hits) {
       return l;
     };
     s += (s.empty() ? "" : "; ") + std::string(sel ? "selection" : "lane") + " lines " + std::to_string(lane) + " on card " + std::to_string(h.card) + ": sums" +
-         line(k::kPairSplitRecvWord) + ", shares" + line(k::kPairSplitOutWord) + ", last sent " + std::to_string(sel ? pf_seq_.last_select(lane) : pf_seq_.last_lane(lane));
+         line(k::kPairSplitRecvWord) + ", shares" + line(k::kPairSplitOutWord) + ", last sent " +
+         (sel ? std::to_string(pf_seq_.last_lists(lane)) + " and " + std::to_string(pf_seq_.last_select(lane)) : std::to_string(pf_seq_.last_lane(lane)));
   }
   return s;
 }
@@ -114,7 +120,7 @@ void Model::wires_check_step(const std::vector<SeqRows> &segs, std::chrono::stea
   ++wire_steps_;
   wire_fault(false);
   const bool idle = !pf_run_;  // no prompt call between its parts: its wires are idle too
-  const uint32_t mask = wires::kStep | wires::kPicks | wires::kDrafter | (idle ? wires::kContext : 0u);
+  const uint32_t mask = wires::kStep | wires::kPicks | wires::kLists | wires::kDrafter | (idle ? wires::kContext : 0u);
   const uint64_t drafted = draft_slots_ | (idle ? ctx_slots_ : 0);
   draft_slots_ = 0;
   if (idle) ctx_slots_ = 0;
@@ -128,7 +134,7 @@ void Model::wires_check_step(const std::vector<SeqRows> &segs, std::chrono::stea
   }
   wires_count(r.hits);
   const auto in = [&](uint32_t m) { return std::ranges::any_of(r.hits, [m](const WireWords::Hit &h) { return (m >> h.wire & 1) != 0; }); };
-  const bool bad = in(wires::kStep | wires::kPicks);
+  const bool bad = in(wires::kStep | wires::kPicks | wires::kLists);
   if (!bad) r.detail = "the drafter's guesses only: the answers go on, no state is kept from its slots";
   const std::string what = wires::text(r);
   std::fprintf(stderr, "%s\n", what.c_str());
@@ -142,7 +148,7 @@ void Model::wires_check_step(const std::vector<SeqRows> &segs, std::chrono::stea
 void Model::wires_check_prompt(bool end) {
   PfRun &R = *pf_run_;
   if (end) wire_fault(true);
-  const uint32_t mask = wires::kPrompt | wires::kContext | (end ? wires::kPicks | wires::kDrafter : 0u);
+  const uint32_t mask = wires::kPrompt | wires::kLists | wires::kContext | (end ? wires::kPicks | wires::kDrafter : 0u);
   if (!wires_.any(mask)) {
     ctx_slots_ = 0;
     return;
@@ -161,8 +167,8 @@ void Model::wires_check_prompt(bool end) {
                   .ms = since(R.wire_t0),
                   .limit_ms = limit_ms(cards_[0]->pf.pw.wait_cycles),
                   .detail = wires_lines(r.hits)};
+  if (R.members.empty()) r.seqs.push_back({R.slot, R.m, R.pos0});
   for (const pf_merge::Member &mb : R.members) r.seqs.push_back({mb.slot, mb.rows, mb.pos});
-  if (r.seqs.empty()) r.seqs.push_back({R.slot, R.m, R.pos0});
   wires_count(r.hits);
   const bool bad = std::ranges::any_of(r.hits, [](const WireWords::Hit &h) { return (wires::kDrafter >> h.wire & 1) == 0; });
   const std::string what = wires::text(r);
@@ -175,7 +181,7 @@ void Model::wires_check_prompt(bool end) {
   }
   std::vector<int> slots;
   for (const auto &q : r.seqs) slots.push_back(q.slot);
-  prefill_abort();  // waits for every queue, marks the slots
+  prefill_abort();  // marks the slots
   if (end) step_parity_ ^= 1;  // the head holds the call's indices already, as after a good call
   wires_reset(false, true);
   throw util::WireTimeoutError(what, std::move(slots), true);

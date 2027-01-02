@@ -22,20 +22,18 @@ class RouteRecord {
   static constexpr double kHalfLifePeriods = 60;
 
   // path: the ranking file (read at construction when it exists; written by save). Empty path = scores kept in memory
-  // only (tests). A file of another shape is not read and never overwritten (status says why; ok false). A file that is
-  // empty or torn (what a power loss leaves) is no state: it is moved aside as `path`.damaged, the record starts from
-  // zero (or a seed), `damaged()` says so and the next save writes a good file; the record stays ok.
+  // only (tests). A file of another shape is not read and never overwritten (status says why; ok false). An empty,
+  // zeroed or cut file (a power loss) holds no state: it is moved aside as `path`.damaged and the record starts anew.
   RouteRecord(int layers, int experts, std::string path, double every_s = 60, double half_life_periods = kHalfLifePeriods);
 
   bool ok() const { return ok_; }
   bool loaded() const { return loaded_; }      // the scores came from the file
-  bool damaged() const { return damaged_; }    // the file was empty or torn: treated as no state
   bool seeded() const { return seeded_; }      // the scores came from seed() instead
-  const std::string &damage() const { return damage_; }  // what the damaged file looked like
   // Starts a record that has no state from `scores` (the checkpoint's own ranking): only before any read was counted,
   // and only when the file gave none. False (nothing taken) otherwise or when the shape differs.
   bool seed(const std::vector<double> &scores);
   const std::string &status() const { return status_; }
+  const std::string &damage() const { return damage_; }  // non-empty: the file was damaged and counts as no state
   const std::string &path() const { return path_; }
   int layers() const { return L_; }
   int experts() const { return E_; }
@@ -49,8 +47,7 @@ class RouteRecord {
   // True when a period has passed since the last fold (the caller then brings its counts in and calls save).
   bool due() const;
   // Folds the period's reads into the scores (score x decay + reads; nothing when there were none) and writes the file
-  // (a temporary file, synced, renamed over the old one, the folder synced: a crash or a power loss leaves the old file or
-  // the new one, never an empty or a torn one). Returns false on a write error
+  // (write_route_counts: a crash or a power loss leaves the old file or the new one). Returns false on a write error
   // (status has it; the scores are kept and the next save tries again).
   bool save();
   // Frozen (eplb.pause): the record stands still. Counts added meanwhile are dropped, save() writes nothing and does not
@@ -67,7 +64,7 @@ class RouteRecord {
   std::string path_;
   double every_s_, decay_;
   bool frozen_ = false;
-  bool ok_ = true, loaded_ = false, damaged_ = false, seeded_ = false;
+  bool ok_ = true, loaded_ = false, seeded_ = false;
   std::string status_, damage_;
   std::vector<double> score_, period_;
   std::vector<uint32_t> seen_;

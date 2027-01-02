@@ -9,8 +9,8 @@
 // Where the semantics differ from plain JSON
 // Schema: object properties appear in schema order (each optional one may be skipped, every
 // required one must appear), and additionalProperties defaults to false; an object schema without
-// a "properties" keyword accepts any object. An additional property never has a declared name. anyOf / oneOf beside
-// properties / required / additionalProperties apply to the same object: each branch is joined with them. Whitespace is allowed between tokens inside the value, at
+// a "properties" keyword accepts any object. An additional property never has a declared name. anyOf / oneOf
+// beside properties / required / additionalProperties apply to the same object: each branch is joined with them. Whitespace is allowed between tokens inside the value, at
 // most 32 bytes per run (a greedy model would otherwise emit whitespace until max_tokens), and not
 // before or after the root value. A string's "pattern" (json_regex.hpp) is matched on its decoded value; there a
 // \uXXXX escape may not be a surrogate (a character outside the BMP is written as its UTF-8 bytes), and the bytes
@@ -21,9 +21,11 @@
 // refuses, a pattern next to (or around) $ref, two different patterns on one string, a pattern no string of the
 // allowed lengths matches, more than 128 different patterns or 16384 DFA states in one schema (enum / const
 // patterns count), more pattern work than a budget (~0.4 s), enum/const sets over 64 values, more than 64
-// properties in one object, property names that need JSON escapes, nesting over 24, a $ref that leads only back to
-// itself, more than 256 alternatives at one place (nested anyOf / oneOf counted together). A mask whose work passes a
-// bound (about a second) ends the request with an error: the engine's step waits for every mask.
+// properties in one object, property names that need JSON escapes, nesting over 24, a $ref that leads back to
+// itself without a value in between, an anyOf / oneOf of over 256 schemas, nested ones with more than 1024 alternatives together.
+// The alternatives open at one point of the output are bounded too (nested lists multiply): past 1024 the
+// constraint fails (TokenConstraint::failed) with the reason, as how many stay open depends on the text written. So does a
+// mask whose work passes a bound (about a second): the engine's step waits for every mask.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 

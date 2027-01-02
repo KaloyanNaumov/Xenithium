@@ -24,6 +24,8 @@
 // KV lending: a shared, unscrambled pool has a limit: pages >= limit are lent (their memory holds other
 // data, model/kv_lend.hpp) and never handed out. reserve / unshare take pages below it only; set_limit raises it, or
 // lowers it to no less than high_water (the pages from there up are free).
+// Index-only pages (kernels::QsaTier): a slot's old logical pages may name ids past the pool, whose K / V are elsewhere
+// (leave_pool / return_to_pool). They stay among the slot's held pages and hold no pool page.
 #pragma once
 
 #include <algorithm>
@@ -31,6 +33,7 @@
 #include <functional>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -144,6 +147,12 @@ class KvPages {
     for (int i = 0; i < held_.at(static_cast<size_t>(slot)); ++i) h = std::max(h, table_[row + i] + 1);
     return h;
   }
+  // of them, the ones that hold a pool page (the others are index-only)
+  int pool_pages_of(int slot) const {
+    int n = 0;
+    for (int i = 0; i < held_pages(slot); ++i) n += in_pool(page(slot, i));
+    return n;
+  }
   static int pages_for(int64_t tokens) { return static_cast<int>((std::max<int64_t>(tokens, 0) + kPageTokens - 1) / kPageTokens); }
 
   bool reserve(int slot, int64_t tokens) {
@@ -196,6 +205,44 @@ class KvPages {
     h = keep;
     if (!scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
   }
+  // The slot's logical pages [first, first + ids.size()) name the index-only pages `ids` (>= pool_pages()) from now on;
+  // their pool pages are free. The caller has copied what they held, and no kernel that reads the old table runs.
+  void leave_pool(int slot, int first, std::span<const int32_t> ids) {
+    check(slot);
+    const int n = static_cast<int>(ids.size());
+    if (!shared_ || first < 0 || first + n > held_[static_cast<size_t>(slot)]) throw std::invalid_argument("kv pages: the slot holds no such pages to move out");
+    const size_t row = static_cast<size_t>(slot) * slot_pages_ + static_cast<size_t>(first);
+    for (int i = 0; i < n; ++i) {
+      int32_t &entry = table_[row + i];
+      if (!in_pool(entry) || in_pool(ids[static_cast<size_t>(i)])) throw std::logic_error("kv pages: a pool page leaves the pool for an index-only id");
+      drop(entry);
+      entry = ids[static_cast<size_t>(i)];
+    }
+    if (n > 0) mark(row, row + n);
+    if (!scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
+  }
+  // The slot's index-only pages among its first n get pool pages again; false (nothing changed): too few are free.
+  [[nodiscard]] bool return_to_pool(int slot, int n) {
+    check(slot);
+    const size_t row = static_cast<size_t>(slot) * slot_pages_;
+    const int last = std::min(n, held_[static_cast<size_t>(slot)]);
+    int out = 0;
+    for (int i = 0; i < last; ++i) out += !in_pool(table_[row + i]);
+    if (out > free_below_limit()) return false;
+    for (int i = 0; i < last; ++i)
+      if (!in_pool(table_[row + i])) table_[row + i] = take_page();
+    if (out > 0) mark(row, row + last);
+    return true;
+  }
+  // n pool pages for another use than a slot's sequence (the VRAM copies of blocks in host memory), kept until the pool
+  // is rebuilt; empty: too few are free
+  [[nodiscard]] std::vector<int32_t> set_aside(int n) {
+    std::vector<int32_t> pages;
+    if (!shared_ || n > free_below_limit()) return pages;
+    for (int i = 0; i < n; ++i) pages.push_back(take_page());
+    return pages;
+  }
+  bool in_pool(int32_t page) const { return page < pool_pages_; }
   // dst's logical pages [0, n) become src's physical pages [0, n) (n <= src's held pages); dst's own pages
   // there are let go, its pages past n kept. Returns false (nothing changed) on the fixed layout or a bad n.
   bool share(int dst, int src, int n) {
@@ -204,6 +251,8 @@ class KvPages {
     if (!shared_ || dst == src || n < 1 || n > held_[static_cast<size_t>(src)] || n > slot_pages_) return false;
     int &hd = held_[static_cast<size_t>(dst)];
     const size_t rd = static_cast<size_t>(dst) * slot_pages_, rs = static_cast<size_t>(src) * slot_pages_;
+    for (int i = 0; i < n; ++i)
+      if (!in_pool(table_[rs + i])) return false;  // no pool page to share
     for (int i = 0; i < n; ++i) {
       const int32_t p = table_[rs + i];
       ++ref_[static_cast<size_t>(p)];  // first: dst may already hold p
@@ -242,7 +291,7 @@ class KvPages {
   // holders of physical page p (tests, gauges)
   int holders(int32_t p) const { return shared_ ? ref_.at(static_cast<size_t>(p)) : 1; }
   bool page_shared(int slot, int i) const {
-    return shared_ && i >= 0 && i < held_.at(static_cast<size_t>(slot)) && ref_[static_cast<size_t>(table_[static_cast<size_t>(slot) * slot_pages_ + i])] > 1;
+    return shared_ && i >= 0 && i < held_.at(static_cast<size_t>(slot)) && in_pool(page(slot, i)) && ref_[static_cast<size_t>(table_[static_cast<size_t>(slot) * slot_pages_ + i])] > 1;
   }
   int shared_pages(int slot) const {
     int n = 0;
@@ -258,7 +307,7 @@ class KvPages {
     const size_t row = static_cast<size_t>(slot) * slot_pages_;
     for (int i = std::max(from, 0); i < held_[static_cast<size_t>(slot)]; ++i) {
       const int32_t p = table_[row + i];
-      if (ref_[static_cast<size_t>(p)] < 2) continue;
+      if (!in_pool(p) || ref_[static_cast<size_t>(p)] < 2) continue;
       if (free_.empty() || free_.back() >= limit_) throw std::runtime_error("kv pages: no free page for a copy-on-write");
       const int32_t np = free_.back();
       free_.pop_back();
@@ -284,7 +333,14 @@ class KvPages {
   void check(int slot) const {
     if (slot < 0 || slot >= slots_) throw std::invalid_argument("kv pages: no such slot");
   }
+  int32_t take_page() {
+    const int32_t p = free_.back();
+    free_.pop_back();
+    ref_[static_cast<size_t>(p)] = 1;
+    return p;
+  }
   void drop(int32_t p) {  // one holder lets go of physical page p
+    if (!in_pool(p)) return;  // index-only: its K / V are in host memory, freed there
     if (--ref_[static_cast<size_t>(p)] == 0) free_.push_back(p);
   }
   void mark(size_t lo, size_t hi) {

@@ -6,6 +6,7 @@
 
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
@@ -21,6 +22,7 @@
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
+#include "xenithium/kernels/moe/tp_blob.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/fused.hpp"
 
@@ -52,6 +54,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   ModelVram v{.state_bytes = dec.state_bytes() + pf.state_bytes(),
               .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows, opt.head_rescore).card_bytes() +
                                HeadCands::card_bytes(d.vocab_per_card, d.buf_rows)};
+  if (opt.deny_tokens) v.scratch_bytes += TokenDeny::card_bytes(cfg.vocab);
   if (dec_owner_rows(opt, d.cards)) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)
@@ -141,7 +144,7 @@ ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, cons
                    .router_n = moe_router_n(cfg),
                    .gdn = gdn_shape(cfg, cards),
                    .gdn_qkvz_n = gdn_qkvz_n(cfg, cards),
-                   .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split),
+                   .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split, opt.index_split),
                    .ple = ple_shape(cfg),
                    .ple_kv_n = ple_kv_n(cfg),
                    .expert_table_entries = moe.per_card(),
@@ -208,7 +211,7 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
   z.qsa_q = R8 * static_cast<size_t>(qsh.attn_hq()) * k::kQsaDim * 2;
   z.qsa_iq = R8 * k::kQsaIdxHeads * k::kQsaIdxDim * 2;
   z.qsa_nblk = R8 * 4;
-  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity), d.buf_rows) * 4;
+  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity), d.buf_rows, qsh.idx_ways()) * 4;
   z.qsa_cand_key = R8 * kQsaSelectChunks * k::kQsaTopBlocks * 4;
   z.qsa_cand_id = R8 * kQsaSelectChunks * k::kQsaTopBlocks * 4;
   z.qsa_cand_n = R8 * kQsaSelectChunks * 4;
@@ -222,6 +225,15 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
     z.kv_pair_region_words = k::qsa_pair_words(d.buf_rows, qsh.hq());
     z.qsa_pend = k::qsa_pair_floats(d.buf_rows, qsh.hq()) * 4;
     z.qsa_pair_inbox = z.kv_pair_region_words * static_cast<size_t>(z.kv_pair_regions) * 4;
+  }
+  if (qsh.idx_ways() > 1) {  // the index keys split by blocks
+    z.index_rows = std::max(d.buf_rows, k::kQsaRowsBatch);
+    const size_t rows = static_cast<size_t>(z.index_rows);
+    z.index_nblk = R8 * 4;
+    z.index_sel = R8 * k::kQsaTopBlocks * 4;
+    z.index_sel_n = R8 * 4;
+    z.index_lists = static_cast<size_t>(qsh.idx_ways()) * rows * k::kQsaListWords * 4;
+    z.index_inbox = k::qsa_index_mail_words(qsh.idx_ways(), z.index_rows) * 4;
   }
   if (opt.kv_v_mean) z.qsa_v_mean = static_cast<size_t>(d.qsa_layers) * static_cast<size_t>(qsh.hkv()) * k::kQsaDim * 4;
   // PLE
@@ -256,6 +268,7 @@ size_t DecodeBytes::scratch_bytes() const {
   sum += buf(qsa_y) + buf(qsa_yi) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_cand_key) + buf(qsa_cand_id) + buf(qsa_cand_n) + buf(qsa_sel) +
          buf(qsa_sel_n) + buf(qsa_part) + buf(qsa_attn) + buf(qsa_partial);
   if (kv_pair_regions > 0) sum += buf(qsa_pend) + qsa_pair_inbox;
+  if (index_rows > 0) sum += buf(index_nblk) + buf(index_sel) + buf(index_sel_n) + buf(index_lists) + index_inbox;
   if (qsa_v_mean > 0) sum += kVMeanBuffers * buf(qsa_v_mean);
   sum += buf(ple_emb) + buf(ple_kv) + buf(ple_gated);
   return sum + expert_table;
@@ -361,7 +374,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.qsa_nblk = rr * 4;
   z.qsa_sel = rr * k::kQsaTopBlocks * 4;
   z.qsa_sel_n = rr * 4;
-  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity)) / k::kQsaRows * B * 4;
+  z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity), k::kQsaRowsBatch, qsh.idx_ways()) * 4;
   // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): simd, its partials at the
   // 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head); xmx ends a row in its work-group (no
   // partials at that tiling), q's codes for the batch instead; both, 64 rows' at the decode's tiling
@@ -451,37 +464,36 @@ size_t fork_pages_bytes(const ModelDims &d) { return 2 * static_cast<size_t>(d.c
 
 // ---- the cold experts --------------------------------------------------------------------------------------------
 
-std::string moe_cpu_static_refusal(const Config &cfg, const ModelOptions &opt, int cards) {
-  const k::MoeShape s = model_moe_shape(cfg, opt, cards);
+std::optional<std::string> moe_cpu_refusal(const Config &cfg, const ModelOptions &opt, int cards) {
   if (!opt.moe_tp) return "needs the expert TP layout";
+  kernels::MoeShape s = model_moe_shape(cfg, opt, cards);
   if (s.rot) return "its kernels read bf16 activations, and these experts are rotated";
   if (s.a8) return "W4A8 decode experts (--decode-moe w4a8): its kernels read bf16 activations, not int8";
   if (s.w8()) return "its kernels read int4 experts, not FP8 or int8";
   // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
   // experts then stream over PCIe as at moe_cpu off)
-  for (int c = 0; c < cards; ++c)
-    if (k::moe_tp_piece(k::moe_even_spans(cfg.moe_inter, cards)[c]) != k::kMoeSpanHalf)
-      return "its kernels read 64-column halves; TP4's experts are in 32-column quarters";
+  for (s.card = 0; s.card < cards; ++s.card)
+    if (k::moe_tp_piece(s.span()) != k::kMoeSpanHalf) return "its kernels read 64-column halves; TP4's experts are in 32-column quarters";
   if (k::kMoeCpuRows * cfg.topk > k::kMoeCpuMax) return "top-k past the pool's request size";
-  if (k::moe_cpu_detect(opt.moe_cpu.mode) == k::MoeCpuIsa::none)
-    return opt.moe_cpu.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + opt.moe_cpu.mode;
-  return {};
+  const std::string &mode = opt.moe_cpu.mode;
+  if (k::moe_cpu_detect(mode) == k::MoeCpuIsa::none)
+    return mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + mode;
+  return std::nullopt;
 }
 
-bool moe_cpu_wanted(const Config &cfg, const ModelOptions &opt, int cards) {
-  return !opt.moe_cpu.mode.empty() && opt.moe_cpu.mode != "off" && moe_cpu_static_refusal(cfg, opt, cards).empty();
+bool moe_cpu_runs(const Config &cfg, const ModelOptions &opt, int cards) {
+  return opt.moe_cpu.mode != "off" && !opt.moe_cpu.mode.empty() && !moe_cpu_refusal(cfg, opt, cards);
 }
 
 bool cold_flags_on(const Config &cfg, const ModelOptions &opt, int cards, bool staged, bool fetched) {
-  return staged || fetched || moe_cpu_wanted(cfg, opt, cards);
+  return staged || fetched || moe_cpu_runs(cfg, opt, cards);
 }
 
 ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   ColdBytes z;
   const kernels::MoeShape moe = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
   z.blob = expert_card_strides(cfg, moe);
-  // the exchange and the fetch run only without the MoE CPU path: the one that runs, not the one asked for (a refused CPU path leaves them on)
-  const bool cpu_off = !moe_cpu_wanted(cfg, opt, cards);
+  const bool cpu_off = !moe_cpu_runs(cfg, opt, cards);  // the exchange and the fetch run only without the MoE CPU path
   const size_t experts = static_cast<size_t>(cfg.experts);
   if (opt.moe_tp && opt.prefill_cold_stage > 0) {
     z.stage_blobs = opt.prefill_cold_stage;
@@ -504,7 +516,7 @@ int64_t ColdBytes::blobs() const { return int64_t{stage_blobs} + spare_blobs + i
 
 int prefill_fetch_blobs(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total) {
   if (opt.prefill_fetch >= 0) return opt.prefill_fetch;
-  if (cards != 1 || !opt.moe_tp || opt.moe_cpu.mode != "off" || cold_total <= 0) return 0;
+  if (cards != 1 || !opt.moe_tp || cold_total <= 0 || moe_cpu_runs(cfg, opt, cards)) return 0;
   const double per_layer = static_cast<double>(cold_total) / std::max(1, cfg.layers);
   int n = static_cast<int>(std::ceil(per_layer * kPfFetchAutoMargin)) - std::max(0, opt.prefill_cold_stage);
   n = (n + 7) / 8 * 8;

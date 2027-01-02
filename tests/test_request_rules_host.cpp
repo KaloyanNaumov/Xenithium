@@ -80,9 +80,7 @@ struct Fixture {
     cfg.port = 0;
     cfg.sse_keepalive_ms = 0;
     cfg.eos_ids = {byte_tokenizer::kEos};
-    cfg.cjk_mask = true;
-    cfg.cjk_mask_default = text::han::Mode::automatic;
-    cfg.cjk_mask_set = std::make_shared<const text::han::Mask>(text::han::build(tok, tok.vocab_size()));
+    cfg.cjk_mask = server::Config::CjkMask::automatic;
     srv = std::make_unique<server::Server>(cfg, *rec, tok, chat.get());
     if (!srv->listen(err)) std::printf("listen: %s\n", err.c_str()), std::exit(1);
     rec->start(srv->sink());
@@ -143,11 +141,11 @@ void messages_fields(const std::string &dir) {
   expect(budget(R"(,"thinking":{"type":"enabled","budget_tokens":1024},"thinking_token_budget":7)") == 7, "messages: the request's own thinking_token_budget wins");
   expect(budget("") == -2 && budget(R"(,"thinking":{"type":"disabled"})") == -2, "messages: no cap sent, the server's default");
   auto p = f.submitted("/v1/messages", "{" + kUser + R"(,"cjk_mask":false,"xen_speculative":false})", st);
-  expect(p.size() == 1 && !p[0].cjk_mask && !p[0].speculative, "messages: cjk_mask and xen_speculative are read");
+  expect(p.size() == 1 && !p[0].deny_tokens && !p[0].speculative, "messages: cjk_mask and xen_speculative are read");
   p = f.submitted("/v1/messages", "{" + kUser + R"(,"vllm_xargs":{"cjk_mask":false}})", st);
-  expect(p.size() == 1 && !p[0].cjk_mask, "messages: ... and vllm_xargs");
+  expect(p.size() == 1 && !p[0].deny_tokens, "messages: ... and vllm_xargs");
   p = f.submitted("/v1/messages", "{" + kUser + "}", st);
-  expect(p.size() == 1 && p[0].cjk_mask, "messages: without them the mask is on");
+  expect(p.size() == 1 && p[0].deny_tokens, "messages: without them the mask is on");
 }
 
 void required_calls(const std::string &dir) {

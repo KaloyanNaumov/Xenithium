@@ -16,6 +16,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +43,7 @@ namespace {
 
 namespace st = settings;
 
+constexpr std::string_view kContextKey = "XEN_CONTEXT";
 
 int refuse(const std::string &message) {
   std::fprintf(stderr, "%s\n", message.c_str());
@@ -206,6 +208,11 @@ int parse(int argc, char **argv, serve::Options &o, std::vector<std::string> &co
   o.plan = m.plan;
   if (o.model_dir.empty()) return refuse("--model DIR is required (the tokenizer and chat format come from it, also with --stub)");
   command_line = flag_ids(m.flags);
+  if (!m.settings && std::ranges::find(command_line, kContextKey) == command_line.end())
+    if (const std::optional<st::ContextFit> fit = st::context_for_unset(model::arch_settings_of(o.model_dir))) {
+      o.context = fit->context;
+      std::fprintf(stderr, "%s\n", fit->note.c_str());
+    }
   if (!m.settings)
     for (const std::string &id : command_line) provenance.sources.emplace(id, server::SettingSource::flag);
   return -1;

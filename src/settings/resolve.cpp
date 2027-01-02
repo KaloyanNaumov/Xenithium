@@ -25,6 +25,7 @@ namespace fs = std::filesystem;
 constexpr std::string_view kModelFileKey = "XEN_MODEL_ENV";
 constexpr std::string_view kExplicitPresetKey = "XEN_PRESET_EXPLICIT";
 constexpr std::string_view kModelKey = "XEN_MODEL";
+constexpr std::string_view kContextKey = "XEN_CONTEXT";
 // The card count a setup file is picked for when no layer names one.
 constexpr std::string_view kDefaultSetup = "2";
 // The setup key of the open profile (no checkpoint this engine serves): the MoE runtime's, as the script read it.
@@ -135,6 +136,7 @@ class Resolver {
     merge();
     post_steps();
     r_.profile = in_.profile_of ? in_.profile_of(r_.values.at(std::string(kModelKey))) : Profile{};
+    fit_default_context();
     fill_options();
     return std::move(r_);
   }
@@ -307,6 +309,17 @@ class Resolver {
     r_.notes.push_back("start-server: per-setup settings from " + shown(setup));
   }
 
+  // A max context no layer set, past the model's limit: context_for_unset's. A value a file, the environment or a flag
+  // set is still judged by the rules.
+  void fit_default_context() {
+    const std::string key(kContextKey);
+    if (r_.origins[key].layer != LayerKind::defaults) return;
+    if (const std::optional<ContextFit> fit = context_for_unset(r_.profile)) {
+      r_.values[key] = std::to_string(fit->context);
+      r_.notes.push_back(fit->note);
+    }
+  }
+
   void merge() {
     for (const Setting &s : catalog().all()) {
       const std::string id(s.id());
@@ -418,6 +431,14 @@ std::string_view layer_name(LayerKind k) {
 }
 
 Resolved resolve(const ResolveInput &in) { return Resolver(in).run(); }
+
+std::optional<ContextFit> context_for_unset(const Profile &p) {
+  int64_t context = 0;
+  if (p.max_context <= 0 || !parse_value(catalog().default_of(*catalog().find(kContextKey)), context) || context <= p.max_context) return std::nullopt;
+  return ContextFit{.context = p.max_context,
+                    .note = "server: max context " + std::to_string(p.max_context) + ", this model's limit (the default " + std::to_string(context) +
+                            " is past it)"};
+}
 
 std::vector<std::pair<std::string, std::string>> process_environment() {
   std::vector<std::pair<std::string, std::string>> out;

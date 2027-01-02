@@ -38,6 +38,7 @@
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "xenithium/memory/kv_sizing.hpp"  // the extensible pool's measured size
 #include "xenithium/util/host_mem.hpp"
+#include "kv_tier.hpp"
 #include "model_internal.hpp"
 #include "steer.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
@@ -77,7 +78,7 @@ double onednn_cap_gib(const load::DenseStore &dense, int cards) {
 
 // One 64-token page of one QSA layer: K, V, their scales and the indexer's compressed keys (bf16, or int8 codes + scales).
 size_t qsa_page_bytes(const k::QsaShape &s, k::QsaIndexKeys ik) {
-  return k::qsa_page_kv_bytes(s) + k::qsa_page_v_bytes(s) + (k::qsa_page_scale_floats(s) + k::qsa_page_vscale_floats(s)) * 4 + k::qsa_page_index_bytes(ik);
+  return k::qsa_page_kv_bytes(s) + k::qsa_page_v_bytes(s) + (k::qsa_page_scale_floats(s) + k::qsa_page_vscale_floats(s)) * 4 + (ik == k::QsaIndexKeys::int8 ? k::qsa_page_index_bytes(ik) : k::qsa_page_kc_elems(s) * 2);
 }
 }  // namespace
 
@@ -275,6 +276,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (nc_ == 1 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP1 needs the expert TP layout (every expert whole on the card)");
   if (nc_ == 4 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP4 needs the expert TP layout (every expert in quarters; there is no EP4)");
   if (nc_ != 2 && opt.calib) throw std::invalid_argument("qwen38 model: calibration runs at TP2");
+  if (opt.index_split == k::QsaIndexSplit::blocks && opt.qsa_index_keys == k::QsaIndexKeys::int8)
+    throw std::invalid_argument("qwen38 model: the index keys split by blocks are bf16 (--qsa-index-keys bf16)");
+  if (opt.index_split == k::QsaIndexSplit::blocks && nc_ == 1)
+    throw std::invalid_argument("qwen38 model: the index keys split by blocks need two or four cards (one card holds every key)");
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
@@ -346,24 +351,25 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
   for (int c = 0; c < nc_; ++c) head_->set_wire_error(c, wires_.at(c, wires::kPick));
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
+  if (opt.deny_tokens) head_->set_deny((deny_ = std::make_unique<TokenDeny>(fab, head_->vocab_per_card(), opt.slots)).get());
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, moe_sh);  // moe_sh: model_moe_shape, the options' numerics, the scratch by the largest step
   // (the CPU path reads int4 experts only: setup_moe_cpu turns it off for the 8-bit formats, whatever moe_cpu asks)
   // Steps above 32 rows run the experts on bf16 activations, tensor-parallel, without rotation and without the CPU path
-  // that runs: a CPU path that refused itself (W4A8 and W4A16 alike, see moe_cpu_static_refusal) does not stop them.
+  // that runs: a CPU path that refused itself (W4A8 and W4A16 alike, see moe_cpu_refusal) does not stop them.
   if (step_cap_ > k::kStepRows32) {
     std::string clash;
     if (!opt.moe_tp) clash = "the experts' EP layout (--moe-tp 0)";
     else if (ms_.shape.rot) clash = "rotated experts (a checkpoint baked in the Hadamard basis, or moe_rotate)";
     else if (ms_.shape.a8) clash = "W4A8 decode experts (--decode-moe w4a8)";
-    else if (moe_cpu_wanted(cfg_, opt, nc_)) clash = "the MoE CPU path (--moe-cpu " + opt.moe_cpu.mode + ")";
+    else if (moe_cpu_runs(cfg_, opt, nc_)) clash = "the MoE CPU path (--moe-cpu " + opt.moe_cpu.mode + ")";
     if (!clash.empty())
       throw std::invalid_argument("qwen38 model: refused: " + std::to_string(step_cap_) + "-row steps (--step-rows " + std::to_string(step_cap_) +
                                   ") run the experts on bf16 activations, tensor-parallel, without rotation and without the CPU path; they conflict with " +
                                   clash + ". Take --step-rows 32 or drop that switch");
   }
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
-  qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt_.kv_split);
+  qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt_.kv_split, opt.index_split);
   if (opt.kv_v_mean && opt.kv != k::QsaKv::i8v4)
     throw std::invalid_argument("qwen38 model: V centring (kv_v_mean) is a form of the int8-v4 KV; load with that KV or without the centring");
   // the MTP layer's prompt rows run on the target's kernel: its own KV dtype must have that form too
@@ -553,6 +559,20 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       sc.pair.error = wires_.at(c, wires::kDecodeKvPair);
       dec_wire_bufs_.mailbox(static_cast<size_t>(c), sc.pair.inbox, z.qsa_pair_inbox);
       sc.pair.rows_max = R8;
+    }
+    if (z.index_rows > 0) {  // the index keys split by blocks: a layer's exchange, its mailbox linked below
+      k::QsaIndexScratch &x = sc.index;
+      x.nblk = static_cast<int32_t *>(dev(z.index_nblk));
+      x.sel = static_cast<int32_t *>(dev(z.index_sel));
+      x.sel_n = static_cast<int32_t *>(dev(z.index_sel_n));
+      x.lists = static_cast<uint32_t *>(dev(z.index_lists));
+      auto *inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, z.index_inbox));
+      K.mem.push_back(inbox);
+      k::qsa_index_mail_init(q, inbox, qsh.idx_ways(), z.index_rows);
+      x.mail.inbox[static_cast<size_t>(c)] = inbox;
+      x.mail.error = wires_.at(c, wires::kIndexLists);
+      for (WireBufs *bufs : {&dec_wire_bufs_, &pf_wire_bufs_}) bufs->mailbox(static_cast<size_t>(c), inbox, z.index_inbox);  // a step's, and a prompt call's without lanes
+      x.mail.rows_max = z.index_rows;
     }
     if (z.qsa_v_mean > 0) {  // int8-v4 V centring: the means (set by calibrate_v_means) and the calibration's sums
       K.v_mean = static_cast<float *>(dev(z.qsa_v_mean));
@@ -756,6 +776,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     q.wait();
     cards_.push_back(std::move(card));
   }
+  if (qs_.shape.idx_ways() > 1)  // the index split: every card's inbox on every card
+    for (auto &K : cards_)
+      for (size_t o = 0; o < cards_.size(); ++o) K->qsc.index.mail.inbox[o] = cards_[o]->qsc.index.mail.inbox[o];
   for (int c = 0; c < nc_ && nc_ == 2; ++c) {  // the two-card wires (TP2)
     Card &K = *cards_[static_cast<size_t>(c)];
     K.pw.peer_inbox = cards_[static_cast<size_t>(1 - c)]->pw.inbox;
@@ -802,9 +825,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       s.error = wires_.at(c, wires::kLaneSum + j);
       if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(pz.split_stage));
     }
-    for (int j = 0; j < pz.sel_lanes; ++j) {  // rows by owner: the selection's flag lines (copies only: no recv)
+    // Rows by owner: the selection's flag lines. Its copies land in sel / sel_n; the index split's lists before them land
+    // in the lane's recv, free there: its last sum was read before this lane's input was shared, and the next partials
+    // come only once this card's selection is out.
+    for (int j = 0; j < pz.sel_lanes; ++j) {
       k::PairSplit &s = K.pf.sel[j];
       s = K.pf.lane[j];
+      s.bf16 = false;  // (words, not a sum's operands)
       s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.sel_flags));
       K.mem.push_back(s.flags);
       q.memset(s.flags, 0, pz.sel_flags);
@@ -829,8 +856,14 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   for (int c = 0; c < nc_ && nc_ > 1; ++c)
     for (int j = 0; j < kPfLanesMax; ++j) {
       k::PairSplit &s = cards_[static_cast<size_t>(c)]->pf.sel[j];
-      if (nc_ == 2) s.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.sel[j].flags;
-      for (int d = 0; d < nc_ && nc_ == kMaxCards; ++d) s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
+      if (nc_ == 2) {
+        s.peer_recv = cards_[static_cast<size_t>(1 - c)]->pf.sel[j].recv;
+        s.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.sel[j].flags;
+      }
+      for (int d = 0; d < nc_ && nc_ == kMaxCards; ++d) {
+        s.recv_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].recv;
+        s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
+      }
     }
   if (nc_ == kMaxCards) {  // the four-card wires (TP4): every card's inbox in each, by the host
     k::WireQuad dq, mq, rq, mrq;  // decode pair / decode MoE / rows pair / rows MoE inboxes
@@ -1002,7 +1035,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         pf_hits_ = nullptr;
       }
     } else {
-      if (rec_->damaged()) {  // empty or torn (a power loss): no state, not "off": record from here, seeded by the checkpoint's ranking when it has one
+      if (!rec_->damage().empty()) {  // empty or torn (a power loss): no state, not "off": record from here, seeded by the checkpoint's ranking when it has one
         std::vector<double> seed;
         std::string note;
         const bool have = model::read_checkpoint_ranking(dir, L, cfg_.experts, seed, note) && rec_->seed(seed);
@@ -1130,6 +1163,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     for (int c = 0; c < nc_; ++c) one += static_cast<double>(snap_bytes(c));
     snap_cap_ = std::min(snap_cap_, util::snap_capacity(opt.snap_gib, one));
   }
+  kv_host_alloc();
+  kv_tier_setup();
   if (opt.verify_experts) ls_.blob_mismatches = experts_->verify();
   const int per = experts_->per_card();
   if (per != dims.expert_table_entries)
@@ -1154,7 +1189,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           if (opt.moe_tp) experts_->blob(l, i, &hot, c);
           cf[static_cast<size_t>(l) * per + i] = hot ? 0 : 1;
         }
-      if (moe_cpu_wanted(cfg_, opt, nc_)) {
+      if (moe_cpu_runs(cfg_, opt, nc_)) {
         // The CPU path's fixed set (flag 2), per layer pct % of its cold experts interleaved in ranking order
         // (most routed first; no ranking: by id), so the set carries about pct % of the cold reads. A row hands its
         // set experts to the pool by its own count (MoeCpuLink::min_cold): batch-invariant, unlike a per-step pick.
@@ -1216,6 +1251,14 @@ Model::~Model() {
     std::fprintf(stderr, "qwen38: expert cache: %d of %d slots held, %lld experts moved in %lld rounds (%lld put off), %lld let go to lending, %.1f ms of host time\n",
                  xc_->used(), xc_->slots(), static_cast<long long>(xc_st_.moves), static_cast<long long>(xc_st_.rounds), static_cast<long long>(xc_st_.deferred),
                  static_cast<long long>(xc_st_.released), xc_st_.host_ms);
+  }
+  if (kv_tier_) {
+    const KvTier::Stats st = kv_tier_->stats();
+    std::fprintf(stderr, "qwen38: KV tier: %llu old blocks read from VRAM, %llu from host memory (%.2f %%); %llu copied in %llu rounds, %llu steps not looked at, "
+                 "%.2f ms of worker time a round\n", static_cast<unsigned long long>(st.hits), static_cast<unsigned long long>(st.misses),
+                 100.0 * static_cast<double>(st.misses) / static_cast<double>(std::max<uint64_t>(st.hits + st.misses, 1)), static_cast<unsigned long long>(st.fills),
+                 static_cast<unsigned long long>(st.rounds), static_cast<unsigned long long>(st.skipped), st.worker_ms / static_cast<double>(std::max<uint64_t>(st.rounds, 1)));
+    kv_tier_.reset();
   }
   for (int c = 0; c < kMaxCards; ++c) {
     for (void *p : x_spare_mem_[c]) fab_.release(p);
@@ -1291,6 +1334,7 @@ void Model::begin_sequence() {
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
   if (!saves_.empty()) save_unkeep(slot_);
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
+  kv_host_drop(slot_);
 }
 
 // The prompt's cold-expert stage on card c (MoeRowsScratch::stage): z.stage_blobs blobs of the card's z.blob, the
@@ -1648,6 +1692,7 @@ void Model::kv_release(int slot) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   if (!saves_.empty()) save_unkeep(slot);
   kvp_.release(slot);
+  kv_host_drop(slot);
 }
 
 void Model::kv_need(int slot, int64_t tokens) {
@@ -1709,11 +1754,13 @@ constexpr size_t kKvChunkBytes = size_t{64} << 20;
 
 void Model::kv_pool_alloc(int pool_pages) {
   const int slot_pages = static_cast<int>(cap_ / k::kQsaPage);
+  kv_old_pages_.assign(static_cast<size_t>(opt_.slots), 0);
   if (kvp_.shared() && pool_pages != kvp_.pool_pages()) kvp_ = model::KvPages(opt_.slots, slot_pages, pool_pages, true, opt_.kv_pool_scramble);
   const size_t PP = static_cast<size_t>(kvp_.pool_pages());
+  if (opt_.kv_tier.on()) kv_index_pages_ = static_cast<int>(opt_.kv_host_gib * kGiB / kv_page_bytes_all());
   // An extensible pool (kv_pool_fill, shared): each array is one virtual reservation for slots x context pages (MP) with
   // PP pages committed now; the tree step area sits after the largest pool, so no address moves when the pool grows.
-  const bool ext = opt_.kv_pool_fill && kvp_.shared() && !opt_.kv_pool_scramble;
+  const bool ext = opt_.kv_pool_fill && kvp_.shared() && !opt_.kv_pool_scramble && !opt_.kv_tier.on();
   const size_t MP = ext ? static_cast<size_t>(opt_.slots) * static_cast<size_t>(slot_pages) : PP;
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
@@ -1755,7 +1802,7 @@ void Model::kv_pool_alloc(int pool_pages) {
         cc.kc8 = static_cast<int8_t *>(arr(k::kQsaPageKc8Bytes, 0));
         cc.kcs = static_cast<float *>(arr(k::kQsaPageKcsBytes, 0));
       } else {
-        cc.kc = static_cast<bf16 *>(arr(k::kQsaPageKcBytes, 0));
+        cc.kc = static_cast<bf16 *>(arr(k::qsa_page_kc_elems(s) * 2, static_cast<size_t>(kv_index_pages_) * k::qsa_page_kc_elems(s) * 2));  // (+ the index-only pages: no extensible pool then)
       }
       cc.tree_row0 = area ? static_cast<int>(MP * s.hkv() * s.page_tokens()) : -1;
     };
@@ -2078,6 +2125,8 @@ void Model::commit_rows(const std::vector<int> &n) {
     if (n[i] < 1 || n[i] > sq.run_rows) throw std::invalid_argument("qwen38 model: commit takes 1..rows of the verify");
     if (sq.run_tree && n[i] > 1) throw std::logic_error("qwen38 model: a tree segment kept past its root needs its path (commit_batch(n, paths))");
   }
+  if (kv_tier_)
+    for (const int slot : batch_slots_) kv_move_old_pages(slot);
   for (size_t i = 0; i < n.size(); ++i) {
     Seq &sq = seqs_[static_cast<size_t>(batch_slots_[i])];
     sq.path = 0, sq.run_tree = false;  // (commit_batch(n, paths) sets the path after this)
@@ -2296,13 +2345,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // to the cards.
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
   if (steer_) steer_plan(segs);
-  // the Han flags are pinned writes: this block must stay after head_->set_ids (it waits the cards' queues)
-  if (head_->han_mask_on()) {  // each row carries its slot's Han flag (the pick's rows are the segments' rows in order)
-    uint8_t han_rows[Head::kRows];
-    for (int i = 0, r0 = 0; i < ns; r0 += segs[static_cast<size_t>(i)].rows, ++i)
-      std::fill_n(han_rows + r0, segs[static_cast<size_t>(i)].rows, han_of(segs[static_cast<size_t>(i)].slot));
-    head_->set_han_rows(han_rows, rows);
-  }
+  // the deny flags are pinned writes: after head_->set_ids (it waits the cards' queues)
+  if (deny_)
+    for (int i = 0, r = 0; i < ns; r += segs[static_cast<size_t>(i)].rows, ++i) deny_->mark(r, segs[static_cast<size_t>(i)].rows, segs[static_cast<size_t>(i)].slot);
   t_.replayed = opt_.graphs && !profiling_;
   t_.record = 0;
   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept
@@ -2350,6 +2395,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   load_tick();  // the cards' expert reads into the measured load (once a period)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
   cache_tick();     // the decode expert cache's next stage (the same boundary)
+  kv_tier_step_done(segs, rows);
   if (xs_on_) {     // XEN_EXPERT_STATS: the reads histogram classed every few steps
     ++xs_pending_steps_;
     xs_pending_rows_ += static_cast<uint64_t>(rows);
@@ -2696,6 +2742,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           qsc.sel_parity = pair_parity_;
         }
         if (attn_hc) qsc.pending = &attn_sum[c];
+        if (kv_tier_ && c == 0 && !qst.every) kv_tier_->keep_selection(qsa_ord_[static_cast<size_t>(l)], step_parity_, rows, qsc);
         const auto e = k::qsa_decode(q, qs_.shape_of(c), rows, K.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, qst, qsc, pair_wire, pair_parity_, K.ya);
         mark(c, StepProfile::qsa, e.qkv, attn_hc ? e.o : e.reduce);
         dec_stamp(c, StepProfile::qsa);
@@ -3424,10 +3471,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   }
   auto refuse = [&](const std::string &why) { ls_.moe_cpu = "off (" + why + ")"; };
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
-  if (const std::string why = moe_cpu_static_refusal(cfg_, opt, nc_); !why.empty()) return refuse(why);  // the checks the VRAM plan shares
-  // (and each card's own span: the CPU kernels read 64-k half blocks)
-  for (int c = 0; c < nc_; ++c)
-    if (k::moe_tp_piece(ms_.shape_of(c).span()) != k::kMoeSpanHalf) return refuse("its kernels read 64-column halves; this card's experts are in 32-column quarters");
+  if (const auto why = moe_cpu_refusal(cfg_, opt, nc_)) return refuse(*why);
   if (!experts_ || ls_.cold[0] == 0) return refuse("every expert is in VRAM");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
@@ -3649,6 +3693,8 @@ void Model::exchange_apply(int c, const XUpd *u, int n) {
     if (cold) cold[x.idx] = static_cast<uint8_t>(x.flag);
   });
 }
+
+void Model::pause_exchange(bool paused) { x_paused_ = paused; }  // (the load keeps being measured, as under eplb.pause)
 
 void Model::exchange_step_stage1() {
   const int per = experts_->per_card();
@@ -4057,6 +4103,11 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
   return out;
 }
 
-uint32_t Model::wire_errors() { return wires_.any(~0u) ? 1u : 0u; }
+uint32_t Model::wire_errors() {
+  uint32_t e = 0;
+  for (int w = 0; w < wires::kWires; ++w) e |= wires_.any(1u << w) ? 1u << wires::kind_of(w) : 0u;
+  for (size_t i = 0; i < wire_counts_.size(); ++i) e |= wire_counts_[i].n > 0 ? 1u << i : 0u;
+  return e;
+}
 
 }  // namespace xenithium::arch::qwen38

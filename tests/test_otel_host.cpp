@@ -2,23 +2,20 @@
 //
 //   traceparent: the W3C header's valid forms, the invalid ones (version ff, upper case, zero ids, wrong lengths, bad
 //     separators), a later version with extra fields, an absent header, tracestate riding with a valid parent only;
-//   span assembly from a fake request record: vLLM's names and values (gen_ai.latency.* seconds, the usage tokens, the
-//     request id, the sampling only when sent), the engine's own xenithium.* attributes, the parent's ids or a new trace, a
-//     generator that gives zeros, an error status; no text in a span;
-//   what the engine counted for the request alone (core::RequestFacts): every xenithium.* attribute of the table with its value,
-//     left out when the event did not happen to the request or the engine sent no facts; gen_ai.usage.input_tokens / output_tokens
-//     beside the prompt / completion pair;
-//   the wire: one OTLP request with two spans against a golden of each form. The protobuf golden's bytes were written by
-//     the official opentelemetry-proto classes; the JSON golden parses (ids hex to bytes, as OTLP/JSON writes them) to the
-//     same official message;
+//   span assembly from a fake request record: the attribute names and values, the parent's ids or a new trace, a
+//     generator that gives zeros, what is left out, the error status; no text in a span;
+//   the wire: one OTLP request with two spans against a golden of each form. The protobuf golden's bytes are what the
+//     official opentelemetry-proto classes write for that message; the JSON golden parses to the same message;
+//   the endpoint and protocol text: http only, a missing path gets /v1/traces, grpc refused with its reason;
 //   the exporter: a full queue drops and counts without blocking the caller while a send is stuck, batches split at the
 //     batch size, a failing sender counts what it lost and the thread keeps going, stop() sends what is queued;
-//   the endpoint and protocol text: http only, a missing path gets /v1/traces, grpc refused with its reason;
+//   the exit: stop() has one limit for all that is left, and a receiver that never answers does not hold it past it;
 //   the server end to end over a socket with the stub engine: a request with a traceparent sends one span parented on it
 //     (its usage, ids and times as the response says), a malformed header starts a new trace, a "not sampled" parent sends
-//     none and is counted, /metrics has the exporter's counters only when it is on, protobuf is the default body.
+//     none and is counted, /metrics has the exporter's counters only when it is on, protobuf is the default body, the
+//     other generation endpoints send theirs, a local OTLP receiver gets a span over the default sender, and with no
+//     endpoint nothing is sent.
 // No GPU, no collector, no network: the sender is a function.
-// Copyright 2026 Kaloyan Naumov. Apache-2.0 (see LICENSE).
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -41,6 +38,7 @@
 #include <thread>
 #include <vector>
 
+#include "xenithium/core/request_facts.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/server/otel.hpp"
 #include "xenithium/server/server.hpp"
@@ -156,25 +154,31 @@ std::string str(const otel::Span &s, const char *k) {
 }
 bool near(double a, double b) { return a - b < 1e-9 && b - a < 1e-9; }
 
+// Submitted at an arbitrary point of the monotonic clock: queued 250 ms, first token at 750 ms, last at 2250 ms, done at 2500 ms.
+xenithium::server::RequestClock::time_point at_ms(int ms) {
+  return xenithium::server::RequestClock::time_point{} + std::chrono::seconds(100) + std::chrono::milliseconds(ms);
+}
+
 otel::RequestTrace fake_request() {
   otel::RequestTrace r;
   r.request_id = "chatcmpl-0123";
   r.model = "test-model";
-  r.prompt_tokens = 120;
-  r.completion_tokens = 48;
-  r.cached_tokens = 64;
-  r.queue_s = 0.25;
-  r.ttft_s = 0.75;
-  r.e2e_s = 2.5;
+  r.clock.submitted = at_ms(0);
+  r.clock.first_token = at_ms(750);
+  r.clock.last_token = at_ms(2250);
+  r.clock.queue_s = 0.25;
+  r.clock.prompt_tokens = 120;
+  r.clock.cached_tokens = 64;
+  r.clock.completion_tokens = 48;
+  r.clock.steps = 20;
+  r.clock.drafted_tokens = 60;
+  r.clock.accepted_tokens = 28;
+  r.finished = at_ms(2500);
   r.end_unix_ns = 1'700'000'002'500'000'000ull;
   r.temperature = 0.6;
   r.top_p = 0.95;
   r.max_tokens = 256;
   r.n = 1;
-  r.steps = 20;
-  r.spec_steps = 20;
-  r.drafted_tokens = 60;
-  r.accepted_tokens = 28;
   r.finish = "stop";
   return r;
 }
@@ -189,30 +193,24 @@ otel::RandomFill counting_fill() {
 void test_span() {
   otel::RequestTrace r = fake_request();
   otel::Span s = otel::build_span(r, counting_fill());
-  expect(s.name == "llm_request" && s.kind == 2 && !s.error && !s.has_parent, "span: vLLM's name llm_request, kind SERVER, no parent without a traceparent");
+  expect(s.name == "llm_request" && s.kind == 2 && !s.error && !s.has_parent, "span: named llm_request, kind SERVER, no parent without a traceparent");
   expect(s.trace_id[0] == 1 && s.trace_id[15] == 16 && s.span_id[0] == 17 && s.span_id[7] == 24, "span: a new trace takes its ids from the generator");
   expect(s.end_ns == r.end_unix_ns && s.start_ns == r.end_unix_ns - 2'500'000'000ull, "span: ends when the request did, starts e2e before");
   expect(near(dbl(s, "gen_ai.latency.time_to_first_token"), 0.75) && near(dbl(s, "gen_ai.latency.e2e"), 2.5) && near(dbl(s, "gen_ai.latency.time_in_queue"), 0.25),
          "span: gen_ai.latency.time_to_first_token / e2e / time_in_queue in seconds");
-  expect(near(dbl(s, "gen_ai.latency.time_in_model_prefill"), 0.5) && near(dbl(s, "gen_ai.latency.time_in_model_decode"), 1.75) &&
-             near(dbl(s, "gen_ai.latency.time_in_model_inference"), 2.25),
-         "span: prefill = first token - admission, decode = end - first token, inference = end - admission (vLLM's three)");
-  expect(i64(s, "gen_ai.usage.prompt_tokens") == 120 && i64(s, "gen_ai.usage.completion_tokens") == 48 && str(s, "gen_ai.request.id") == "chatcmpl-0123",
-         "span: gen_ai.usage.prompt_tokens / completion_tokens and gen_ai.request.id");
+  expect(near(dbl(s, "gen_ai.latency.time_in_model_prefill"), 0.5) && near(dbl(s, "gen_ai.latency.time_in_model_decode"), 1.5) &&
+             near(dbl(s, "gen_ai.latency.time_in_model_inference"), 2.0),
+         "span: prefill = first token - admission, decode = last token - first token, inference = last token - admission");
+  expect(i64(s, "gen_ai.usage.prompt_tokens") == 120 && i64(s, "gen_ai.usage.completion_tokens") == 48 && i64(s, "gen_ai.usage.input_tokens") == 120 &&
+             i64(s, "gen_ai.usage.output_tokens") == 48 && str(s, "gen_ai.request.id") == "chatcmpl-0123",
+         "span: the token usage under both spellings, and gen_ai.request.id");
   expect(near(dbl(s, "gen_ai.request.temperature"), 0.6) && near(dbl(s, "gen_ai.request.top_p"), 0.95) && i64(s, "gen_ai.request.max_tokens") == 256 &&
              i64(s, "gen_ai.request.n") == 1,
          "span: gen_ai.request.temperature / top_p / max_tokens / n");
   expect(str(s, "gen_ai.request.model") == "test-model" && str(s, "gen_ai.response.model") == "test-model", "span: the model's name under gen_ai.request.model and gen_ai.response.model");
   expect(str(s, "xenithium.finish_reason") == "stop" && i64(s, "xenithium.steps") == 20 && i64(s, "xenithium.prefix_cache.hit_tokens") == 64 &&
-             i64(s, "xenithium.spec.steps") == 20 && i64(s, "xenithium.spec.proposed_tokens") == 60 && i64(s, "xenithium.spec.accepted_tokens") == 28 &&
-             near(dbl(s, "xenithium.spec.depth_mean"), 3.0),
-         "span: xenithium.* carry the finish, the steps, the prefix-cache hit tokens and the draft counts (depth mean = proposed / steps)");
-
-  expect(i64(s, "gen_ai.usage.input_tokens") == 120 && i64(s, "gen_ai.usage.output_tokens") == 48 && i64(s, "gen_ai.usage.input_tokens") == i64(s, "gen_ai.usage.prompt_tokens") &&
-             i64(s, "gen_ai.usage.output_tokens") == i64(s, "gen_ai.usage.completion_tokens"),
-         "span: gen_ai.usage.input_tokens / output_tokens carry the same counts as prompt_tokens / completion_tokens (vLLM's pair stays)");
-  expect(!find(s, "xenithium.prefill.calls") && !find(s, "xenithium.decode.steps") && !find(s, "xenithium.queue.prefill_stall_s") && !find(s, "xenithium.spec.depth_max"),
-         "span: without the engine's facts the per-request attributes are left out, not written as zeros");
+             i64(s, "xenithium.spec.drafted_tokens") == 60 && i64(s, "xenithium.spec.accepted_tokens") == 28,
+         "span: xenithium.* carry the finish, the steps, the prefix-cache hit tokens and the draft counts");
 
   bool texty = false;
   for (const otel::Attr &a : s.attrs)
@@ -220,18 +218,19 @@ void test_span() {
   expect(!texty, "span: no attribute holds a body of text (strings are ids, names and a finish reason)");
 
   otel::RequestTrace p = fake_request();
-  p.temperature = 0, p.top_p = 0, p.max_tokens = 0, p.spec_steps = 0, p.drafted_tokens = 0, p.accepted_tokens = 0, p.ttft_s.reset(), p.queue_s.reset();
+  p.temperature = 0, p.top_p = 0, p.max_tokens = 0, p.clock.drafted_tokens = 0, p.clock.accepted_tokens = 0;
+  p.clock.first_token.reset(), p.clock.last_token.reset(), p.clock.queue_s.reset();
   p.finish = "error";
   otel::TraceContext tc;
-  otel::parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", tc);
+  expect(otel::parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", tc), "span: the parent used below reads");
   tc.state = "vendor=x";
   p.parent = tc;
   otel::Span q = otel::build_span(p, counting_fill());
   expect(q.has_parent && q.trace_id == tc.trace_id && q.parent_span_id == tc.parent_id && q.trace_state == "vendor=x" && q.span_id != tc.parent_id,
          "span: parented on the request's traceparent: its trace id, its parent span id, its tracestate, a span id of its own");
   expect(!find(q, "gen_ai.request.temperature") && !find(q, "gen_ai.request.top_p") && !find(q, "gen_ai.request.max_tokens") && !find(q, "gen_ai.latency.time_to_first_token") &&
-             !find(q, "gen_ai.latency.time_in_queue") && !find(q, "gen_ai.latency.time_in_model_prefill") && !find(q, "xenithium.spec.steps") && find(q, "gen_ai.latency.e2e"),
-         "span: what the request did not send or never reached is left out (sampling not sent, no first token, no drafts), as vLLM leaves out zero sampling");
+             !find(q, "gen_ai.latency.time_in_queue") && !find(q, "gen_ai.latency.time_in_model_prefill") && !find(q, "xenithium.spec.drafted_tokens") && !find(q, "gen_ai.latency.time_in_model_decode") && find(q, "gen_ai.latency.e2e"),
+         "span: what the request did not send or never reached is left out (sampling not set, no first token, no drafts)");
   expect(q.error && !q.status_message.empty(), "span: a request that ended in an error has the ERROR status");
   otel::Span z = otel::build_span(fake_request(), [](uint8_t *p, size_t n) { std::fill(p, p + n, uint8_t{0}); });
   const auto nonzero = [](const auto &a) { return std::any_of(a.begin(), a.end(), [](uint8_t b) { return b != 0; }); };
@@ -256,7 +255,7 @@ core::RequestFacts fake_facts() {
 
 void test_facts() {
   otel::RequestTrace r = fake_request();  // queue 0.25 s, first token 0.75 s, e2e 2.5 s
-  r.spec_depth_max = 5;
+  r.spec_steps = 20, r.spec_depth_max = 5;
   r.facts = fake_facts();
   const otel::Span s = otel::build_span(r, counting_fill());
   expect(i64(s, "xenithium.kv.reload.ram.count") == 2 && i64(s, "xenithium.kv.reload.ram.bytes") == 3'000'000'000ll && near(dbl(s, "xenithium.kv.reload.ram.wait_s"), 0.125),
@@ -273,7 +272,7 @@ void test_facts() {
          "facts: the decode steps, the request's own rows per step (3.5) and the batch's rows per step (9)");
   expect(near(dbl(s, "xenithium.queue.waiting_s"), 0.25) && near(dbl(s, "xenithium.queue.prefill_stall_s"), 0.0),
          "facts: the queue split: waiting for a slot 0.25 s; the stall in the prefill is (first token - admission) - its own calls = 0.5 - 0.5 = 0");
-  expect(i64(s, "xenithium.preemptions") == 1 && i64(s, "xenithium.spec.depth_max") == 5, "facts: preemptions and the deepest draft one step carried");
+  expect(i64(s, "xenithium.preemptions") == 1 && i64(s, "xenithium.spec.depth_max") == 5 && i64(s, "xenithium.spec.steps") == 20 && near(dbl(s, "xenithium.spec.depth_mean"), 3.0), "facts: preemptions and the deepest draft one step carried");
 
   otel::RequestTrace q = fake_request();  // queue 0.25 s, first token 0.75 s
   core::RequestFacts f;
@@ -286,7 +285,7 @@ void test_facts() {
              i64(t, "xenithium.decode.steps") == 0 && find(t, "xenithium.prefill.calls"),
          "facts: what did not happen to the request is left out (no reload, no save wait, no exchange round, no preemption); the prefill and decode shape is always there");
   otel::RequestTrace u = fake_request();
-  u.ttft_s.reset();
+  u.clock.first_token.reset();
   u.facts = f;
   expect(!find(otel::build_span(u, counting_fill()), "xenithium.queue.prefill_stall_s"), "facts: no first token, no prefill stall to state");
   otel::RequestTrace over = fake_request();
@@ -313,7 +312,7 @@ void test_facts() {
 constexpr const char *kGoldenJson =
     R"JSON({"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"xenithium"}},{"key":"service.version","value":{"stringValue":"v0.1.0-1-gabc1234"}},{"key":"process.pid","value":{"intValue":"4242"}}]},"scopeSpans":[{"scope":{"name":"xenithium.server"},"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"b7ad6b7169203331","traceState":"vendor=x","parentSpanId":"00f067aa0ba902b7","name":"llm_request","kind":2,"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001500000000","attributes":[{"key":"gen_ai.request.id","value":{"stringValue":"chatcmpl-abc"}},{"key":"gen_ai.usage.prompt_tokens","value":{"intValue":"12"}},{"key":"gen_ai.latency.e2e","value":{"doubleValue":1.5}},{"key":"xenithium.flag","value":{"boolValue":true}}],"status":{"message":"the request ended in an error","code":2}},{"traceId":"11111111111111111111111111111111","spanId":"2222222222222222","name":"llm_request","kind":2,"startTimeUnixNano":"5","endTimeUnixNano":"9","attributes":[{"key":"neg","value":{"intValue":"-5"}},{"key":"quarter","value":{"doubleValue":0.25}},{"key":"text","value":{"stringValue":"a\"b\\cé"}}]}]}]}]})JSON";
 
-// the official opentelemetry-proto classes' serialization of the same message (tests/data/otel/golden.py's recipe)
+// the official opentelemetry-proto classes' deterministic serialization of the same message
 constexpr const char *kGoldenProtobufHex =
     "0ae3030a590a1b0a0c736572766963652e6e616d65120b0a0978656e69746869756d0a260a0f736572766963652e76657273696f6e12130a1176302e312e302d312d67616263313233340a120a0b70726f636573732e70696412031892211285030a120a1078656e69746869756d2e73657276657212f2010a100af7651916cd43dd8448eb211c80319c1208b7ad6b71692033311a0876656e646f723d78220800f067aa0ba902b72a0b6c6c6d5f7265717565737430023900002a36fe9c971741002f928ffe9c97174a230a1167656e5f61692e726571756573742e6964120e0a0c63686174636d706c2d6162634a200a1a67656e5f61692e75736167652e70726f6d70745f746f6b656e731202180c4a1f0a1267656e5f61692e6c6174656e63792e653265120921000000000000f83f4a140a0e78656e69746869756d2e666c6167120210017a21121d746865207265717565737420656e64656420696e20616e206572726f721802127a0a1011111111111111111111111111111111120822222222222222222a0b6c6c6d5f7265717565737430023905000000000000004109000000000000004a120a036e6567120b18fbffffffffffffffff014a140a0771756172746572120921000000000000d03f4a110a047465787412090a076122625c63c3a9";
 
@@ -378,7 +377,7 @@ void test_endpoint() {
   expect(otel::normalize_endpoint("http://collector:4318/", out, err) && out == "http://collector:4318/v1/traces", "endpoint: so does one with only a slash");
   expect(otel::normalize_endpoint("http://collector:4318/custom/path", out, err) && out == "http://collector:4318/custom/path", "endpoint: a path of its own is kept");
   expect(!otel::normalize_endpoint("https://collector:4318/v1/traces", out, err) && err.find("https://") != std::string::npos, "endpoint: https is refused with its reason");
-  expect(!otel::normalize_endpoint("collector:4317", out, err) && err.find("http://") != std::string::npos, "endpoint: a bare host:port (vLLM's gRPC form) is refused");
+  expect(!otel::normalize_endpoint("collector:4317", out, err) && err.find("http://") != std::string::npos, "endpoint: a bare host:port (the gRPC form) is refused");
   expect(!otel::normalize_endpoint("http://", out, err) && !otel::normalize_endpoint("http:///v1/traces", out, err), "endpoint: no host is refused");
   otel::Protocol p = otel::Protocol::json;
   expect(otel::parse_protocol("", p, err) && p == otel::Protocol::protobuf && otel::parse_protocol("http/protobuf", p, err) && p == otel::Protocol::protobuf,
@@ -402,7 +401,7 @@ struct Sink {
   std::vector<std::string> bodies, types, urls;
   bool block = false, entered = false, fail = false;
   otel::Sender sender() {
-    return [this](const std::string &url, const std::string &type, const std::string &body, std::string &err) {
+    return [this](const std::string &url, const std::string &type, const std::string &body, std::chrono::milliseconds, std::string &err) {
       std::unique_lock<std::mutex> lk(mu);
       entered = true;
       cv.notify_all();
@@ -615,7 +614,60 @@ void test_real_post() {
   expect(ex.flush(seconds(10)) && ex.stats().failed == 1 && ex.stats().exported == 2, "post: a 400 from the collector counts the span failed");
   col.status = 200;
   std::string err;
-  expect(!otel::http_send("http://127.0.0.1:1/v1/traces", "application/json", "{}", err) && !err.empty(), "post: a collector that is not there is a failure with a reason (" + err + ")");
+  expect(!otel::http_send("http://127.0.0.1:1/v1/traces", "application/json", "{}", seconds(5), err) && !err.empty(),
+         "post: a collector that is not there is a failure with a reason (" + err + ")");
+}
+
+// ---------------------------------------------------------------- the exit
+
+void test_stop_bound() {
+  using namespace std::chrono;
+  {  // two sends could follow each other: the whole stop has one limit, not each send
+    otel::ExporterOptions o;
+    o.url = "http://collector.invalid:4318/v1/traces";
+    o.batch_size = 1;
+    o.export_timeout = milliseconds(500);
+    std::atomic<int> sends{0};
+    o.sender = [&sends](const std::string &, const std::string &, const std::string &, milliseconds limit, std::string &err) {
+      ++sends;
+      std::this_thread::sleep_for(std::min(limit, milliseconds(300)));  // a slow collector: 300 ms for one export
+      if (limit >= milliseconds(300)) return true;
+      err = "timeout";
+      return false;
+    };
+    otel::Exporter ex(std::move(o));
+    for (int i = 0; i < 5; ++i) ex.submit(tiny(i));
+    while (sends == 0) std::this_thread::sleep_for(milliseconds(5));
+    const auto t0 = steady_clock::now();
+    ex.stop();
+    const auto took = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    const otel::ExporterStats st = ex.stats();
+    expect(took < 900 && st.exported + st.failed == 5 && st.failed >= 3,
+           "exit: 5 spans at 300 ms each under a 500 ms limit: stop returns in " + std::to_string(took) + " ms, " + std::to_string(st.exported) +
+               " sent, " + std::to_string(st.failed) + " counted failed");
+  }
+  {  // a receiver that accepts and never answers, the real sender and the default limit
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a);
+    ::listen(fd, 8);
+    socklen_t len = sizeof a;
+    ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len);
+    otel::ExporterOptions o;
+    o.url = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port)) + "/v1/traces";
+    o.delay = milliseconds(20);
+    otel::Exporter ex(std::move(o));
+    ex.submit(tiny(1));
+    std::this_thread::sleep_for(milliseconds(300));
+    const auto t0 = steady_clock::now();
+    ex.stop();
+    const double took = duration<double>(steady_clock::now() - t0).count();
+    ::close(fd);
+    expect(otel::kExportTimeout == seconds(10) && took < 11.0 && ex.stats().failed == 1,
+           "exit: against a receiver that never answers stop returns within the 10 s export timeout (" + std::to_string(took) + " s)");
+  }
 }
 
 // ---------------------------------------------------------------- the server end to end
@@ -796,7 +848,7 @@ void test_server_end_to_end() {
     start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
       cfg.otlp_traces_endpoint = "http://collector.invalid:4318/v1/traces";
       cfg.otlp_protocol = otel::Protocol::json;
-      cfg.otel_service_name = "xenithium-test";
+      cfg.otel_service_name = "serving-test";
       cfg.otel_flush_ms = 30;
       cfg.otel_sender = sink.sender();
       cfg.build = "v0.0.0-test";
@@ -838,7 +890,7 @@ void test_server_end_to_end() {
         if (k && sv && *k == "service.name") service = *sv;
         if (k && sv && *k == "service.version") version = *sv;
       }
-      expect(service == "xenithium-test" && version == "v0.0.0-test", "server: the resource carries service.name (OTEL_SERVICE_NAME's value) and the build as service.version");
+      expect(service == "serving-test" && version == "v0.0.0-test", "server: the resource carries service.name (the configured one) and the build as service.version");
       expect(sink.urls[0] == "http://collector.invalid:4318/v1/traces" && sink.types[0] == "application/json", "server: the body goes to the configured endpoint");
     }
     bool no_text = true;
@@ -867,6 +919,95 @@ void test_server_end_to_end() {
                m.body.find("xenithium:otel_spans_failed_total{model_name=\"test-model\"} 0") != std::string::npos &&
                m.body.find("xenithium:otel_spans_unsampled_total{model_name=\"test-model\"} 1") != std::string::npos,
            "server: /metrics counts the exporter: 3 exported, 0 dropped, 0 failed, 1 unsampled");
+  }
+  {  // the default body is protobuf: the parent's ids are in its bytes
+    Sink sink;
+    core::StubEngine stub(sc);
+    Running r;
+    start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
+      cfg.otlp_traces_endpoint = "http://collector.invalid:4318/v1/traces";
+      cfg.otel_flush_ms = 30;
+      cfg.otel_sender = sink.sender();
+    });
+    call(r.srv->port(), "POST", "/v1/chat/completions", chat_headers + "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n", body);
+    for (int i = 0; i < 200; ++i) {
+      {
+        std::lock_guard<std::mutex> lk(sink.mu);
+        if (!sink.bodies.empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::lock_guard<std::mutex> lk(sink.mu);
+    const bool got = !sink.bodies.empty();
+    expect(got && sink.types[0] == "application/x-protobuf" && hex(sink.bodies[0]).find("0af7651916cd43dd8448eb211c80319c") != std::string::npos &&
+               hex(sink.bodies[0]).find("b7ad6b7169203331") != std::string::npos && sink.bodies[0].find("xenithium") != std::string::npos,
+           "server: with no protocol set the body is protobuf (application/x-protobuf) and carries the parent's ids and service.name xenithium");
+  }
+  {  // the other generation endpoints: a span each, with its response's id; a stream the client reads to the end too
+    Sink sink;
+    core::StubEngine stub(sc);
+    Running r;
+    start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
+      cfg.otlp_traces_endpoint = "http://collector.invalid:4318/v1/traces";
+      cfg.otlp_protocol = otel::Protocol::json;
+      cfg.otel_flush_ms = 30;
+      cfg.otel_sender = sink.sender();
+    });
+    const int port = r.srv->port();
+    const Reply c = call(port, "POST", "/v1/completions", chat_headers, "{\"prompt\":\"Tracing\",\"max_tokens\":4,\"n\":2}");
+    const Reply resp = call(port, "POST", "/v1/responses", chat_headers, "{\"input\":\"Tracing\",\"max_output_tokens\":4}");
+    const Reply msg = call(port, "POST", "/v1/messages", chat_headers, "{\"messages\":[{\"role\":\"user\",\"content\":\"Tracing\"}],\"max_tokens\":4}");
+    const Reply streamed = call(port, "POST", "/v1/chat/completions", chat_headers,
+                                "{\"messages\":[{\"role\":\"user\",\"content\":\"Tracing\"}],\"max_tokens\":4,\"stream\":true}");
+    expect(c.status == 200 && resp.status == 200 && msg.status == 200 && streamed.status == 200 && wait_spans(sink, 4),
+           "server: completions, responses, messages and a chat stream are served and four spans are sent");
+    const std::vector<json::Value> spans = sent_spans(sink);
+    if (spans.size() == 4) {
+      const auto id_of = [](const Reply &x) {
+        json::Value v;
+        json::parse(x.body, v);
+        return v.get_string("id") ? *v.get_string("id") : std::string("?");
+      };
+      expect(attr_str(spans[0], "gen_ai.request.id") == id_of(c) && attr_num(spans[0], "gen_ai.request.n") == 2 && attr_num(spans[0], "gen_ai.usage.completion_tokens") == 8,
+             "server: a completions request with n 2 sends one span with both choices' tokens");
+      expect(attr_str(spans[1], "gen_ai.request.id") == id_of(resp) && attr_str(spans[2], "gen_ai.request.id") == id_of(msg) &&
+                 attr_str(spans[3], "gen_ai.request.id").rfind("chatcmpl-", 0) == 0,
+             "server: the responses, messages and streamed chat spans carry their response ids");
+    }
+  }
+  {  // a local OTLP receiver over the default sender: the span leaves the server on a socket
+    Collector col;
+    core::StubEngine stub(sc);
+    Running r;
+    start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
+      cfg.otlp_traces_endpoint = "http://127.0.0.1:" + std::to_string(col.port) + "/v1/traces";
+      cfg.otel_flush_ms = 30;
+    });
+    call(r.srv->port(), "POST", "/v1/chat/completions", chat_headers, body);
+    bool got = false;
+    for (int i = 0; i < 200 && !got; ++i) {
+      {
+        std::lock_guard<std::mutex> lk(col.mu);
+        got = !col.bodies.empty() && col.bodies[0].find("llm_request") != std::string::npos;
+      }
+      if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::lock_guard<std::mutex> lk(col.mu);
+    expect(got && col.heads[0].rfind("POST /v1/traces HTTP/1.1", 0) == 0 && col.heads[0].find("Content-Type: application/x-protobuf") != std::string::npos,
+           "server: a local receiver gets the request's span as POST /v1/traces, application/x-protobuf");
+  }
+  {  // off by default: no series, nothing sent, a traceparent changes nothing
+    Sink sink;
+    core::StubEngine stub(sc);
+    {
+      Running r;
+      start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) { cfg.otel_sender = sink.sender(); });
+      const Reply a = call(r.srv->port(), "POST", "/v1/chat/completions", chat_headers + "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n", body);
+      const Reply m = call(r.srv->port(), "GET", "/metrics");
+      expect(a.status == 200 && m.status == 200 && m.body.find("otel_spans") == std::string::npos, "server: without an endpoint /metrics has no tracing series");
+    }  // the server is gone: an exporter would have flushed on the way out
+    std::lock_guard<std::mutex> lk(sink.mu);
+    expect(!sink.entered, "server: without an endpoint nothing is ever sent");
   }
   {  // the engine's facts reach the span: on the last event, and on the cancelled event of a choice the server ended on a stop string
     core::StubConfig fc = sc;
@@ -947,37 +1088,6 @@ void test_server_end_to_end() {
       expect(attr_num(spans[0], "xenithium.prefill.calls") < 0 && attr_num(spans[0], "xenithium.decode.steps") < 0 && attr_num(spans[0], "gen_ai.usage.output_tokens") == 6,
              "server facts: an engine without facts leaves the per-request attributes out and keeps the usage pair");
   }
-  {  // the default body is protobuf: the parent's ids are in its bytes
-    Sink sink;
-    core::StubEngine stub(sc);
-    Running r;
-    start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
-      cfg.otlp_traces_endpoint = "http://collector.invalid:4318/v1/traces";
-      cfg.otel_flush_ms = 30;
-      cfg.otel_sender = sink.sender();
-    });
-    call(r.srv->port(), "POST", "/v1/chat/completions", chat_headers + "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n", body);
-    for (int i = 0; i < 200; ++i) {
-      {
-        std::lock_guard<std::mutex> lk(sink.mu);
-        if (!sink.bodies.empty()) break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    std::lock_guard<std::mutex> lk(sink.mu);
-    const bool got = !sink.bodies.empty();
-    expect(got && sink.types[0] == "application/x-protobuf" && hex(sink.bodies[0]).find("0af7651916cd43dd8448eb211c80319c") != std::string::npos &&
-               hex(sink.bodies[0]).find("b7ad6b7169203331") != std::string::npos && sink.bodies[0].find("xenithium") != std::string::npos,
-           "server: with no protocol set the body is protobuf (application/x-protobuf) and carries the parent's ids and service.name xenithium");
-  }
-  {  // off by default: no series, no thread
-    core::StubEngine stub(sc);
-    Running r;
-    start(r, stub, tok, chat.get(), [](xenithium::server::Config &) {});
-    call(r.srv->port(), "POST", "/v1/chat/completions", chat_headers + "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n", body);
-    const Reply m = call(r.srv->port(), "GET", "/metrics");
-    expect(m.status == 200 && m.body.find("otel_spans") == std::string::npos, "server: without --otlp-traces-endpoint /metrics has no otel series and a traceparent changes nothing");
-  }
   std::filesystem::remove_all(dir);
 }
 
@@ -991,6 +1101,7 @@ int main() {
   test_endpoint();
   test_exporter();
   test_real_post();
+  test_stop_bound();
   test_server_end_to_end();
   std::printf("%s (%d failures)\n", g_failures == 0 ? "ALL PASS" : "FAILED", g_failures);
   return g_failures == 0 ? 0 : 1;

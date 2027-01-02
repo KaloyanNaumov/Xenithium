@@ -45,7 +45,8 @@ int main() {
 
   expect((w::kStep & w::kPrompt) == 0 && (w::kPicks & (w::kStep | w::kPrompt | w::kDrafter)) == 0 && (w::kDrafter & (w::kStep | w::kPrompt)) == 0 &&
              (w::kContext & (w::kStep | w::kPrompt | w::kPicks | w::kDrafter)) == 0 &&
-             (w::kStep | w::kPrompt | w::kPicks | w::kDrafter | w::kContext) == (1u << w::kWires) - 1,
+             (w::kLists & (w::kStep | w::kPrompt | w::kPicks | w::kDrafter | w::kContext)) == 0 &&
+             (w::kStep | w::kPrompt | w::kPicks | w::kLists | w::kDrafter | w::kContext) == (1u << w::kWires) - 1,
          "every wire belongs to a step, a prompt call, the pick, the drafter or its context");
   std::set<std::string> kinds;
   for (int i = 0; i < w::kWires; ++i) kinds.insert(w::kKinds[static_cast<size_t>(w::kind_of(i))]);

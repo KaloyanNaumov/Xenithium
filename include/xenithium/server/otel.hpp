@@ -1,21 +1,19 @@
 // Xenithium · request tracing as OpenTelemetry: one span per finished request, exported over OTLP/HTTP.
 //
-// Names follow vLLM's request tracing (vllm/tracing, OutputProcessor.do_tracing): the flag `--otlp-traces-endpoint`, the
-// span `llm_request` of kind SERVER, the parent read from the W3C `traceparent` / `tracestate` headers, and the attributes
-// under `gen_ai.*` (`gen_ai.latency.*` in seconds, `gen_ai.usage.*` in tokens, `gen_ai.request.id`). What only this engine
-// knows is `xenithium.*`. No prompt or completion text ever goes into a span.
+// The span is `llm_request` of kind SERVER, parented on the request's W3C `traceparent` / `tracestate` headers, with its
+// attributes under `gen_ai.*` (latencies in seconds, token usage, the request id, the sampling) and what only this engine
+// counts under `xenithium.*`. No prompt or completion text ever goes into a span.
 //
 // The wire is OTLP/HTTP with a protobuf body (the OTLP default) or a JSON body (`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=
-// http/json`), both written here: the bundle gains no library. gRPC (vLLM's default) and https:// are not supported.
+// http/json`), both written here, so no library is added. gRPC and https:// are not supported.
 //
 // The exporter never blocks the caller: submit() puts the span on a bounded queue and a thread of its own batches and
-// POSTs it; a full queue drops the new span and counts it (`xenithium:otel_spans_dropped_total`). Like OpenTelemetry's
-// BatchSpanProcessor (the one vLLM uses) it holds 2048 spans, sends up to 512 per request at least every 5 s and gives
-// one export 30 s; a failed export drops its batch (no retry) and counts it.
+// POSTs it; a full queue drops the new span and counts it. The limits are those of OpenTelemetry's batch span processor:
+// 2048 spans held, up to 512 per request, at least every 5 s, 10 s for one export; a failed export drops its batch (no
+// retry) and counts it. At shutdown the same 10 s are all there is for everything still to be sent.
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -31,6 +29,7 @@
 #include <vector>
 
 #include "xenithium/core/request_facts.hpp"
+#include "xenithium/server/request_timings.hpp"
 
 namespace xenithium::server::otel {
 
@@ -76,27 +75,22 @@ struct Span {
 
 // What the server knows of a finished request (a record the tests can fake).
 struct RequestTrace {
-  std::string request_id;  // the response id (chatcmpl-..., cmpl-..., resp_...)
+  std::string request_id;  // the response id (chatcmpl-..., cmpl-..., resp_..., msg_...)
   std::string model;
-  int64_t prompt_tokens = 0, completion_tokens = 0;
-  int64_t cached_tokens = 0;           // prompt tokens the prefix cache served
-  std::optional<double> queue_s;       // submit to admission
-  std::optional<double> ttft_s;        // submit to the first token (the queue included)
-  double e2e_s = 0;                    // submit to the last event
-  uint64_t end_unix_ns = 0;            // when it finished (the span ends here and starts e2e_s before)
-  double temperature = 0, top_p = 0;   // the request's sampling; 0 = not sent (vLLM omits those)
+  RequestClock clock;                    // the same summary the requests log and the answer's timings read
+  RequestClock::time_point finished{};   // when the answer ended
+  uint64_t end_unix_ns = 0;              // that moment as Unix time: the span ends here, finished - submitted after it starts
+  double temperature = 0, top_p = 0;     // the sampling the request ran with; 0 = not set (left out)
   int64_t max_tokens = 0;
   int n = 1;
-  int64_t steps = 0;                   // engine steps that gave it tokens
-  int64_t spec_steps = 0;              // of them, speculative steps
-  int64_t drafted_tokens = 0, accepted_tokens = 0;  // drafts proposed / accepted over those steps
-  int64_t spec_depth_max = 0;          // the most drafts one step of it carried
+  int64_t spec_steps = 0;                // of its engine steps, the speculative ones
+  int64_t spec_depth_max = 0;            // the most drafts one step of it carried
   // What the engine counted for the request alone (core/request_facts.hpp), summed over its choices; null when the engine sent none
   // (a request cancelled before its last event reached the server, an engine without them): the xenithium.* attributes that come
   // from them are then left out, not written as zeros.
   std::optional<core::RequestFacts> facts;
-  std::string finish;                  // "stop", "length", "abort" or "error"
-  std::optional<TraceContext> parent;  // the request's traceparent, when it sent a valid one
+  std::string finish;                    // "stop", "length", "abort" or "error"
+  std::optional<TraceContext> parent;    // the request's traceparent, when it sent a valid one
 };
 
 using RandomFill = std::function<void(uint8_t *, size_t)>;
@@ -132,10 +126,15 @@ enum class Protocol : uint8_t { protobuf, json };
 
 // ---- the exporter ------------------------------------------------------------------------------------------------------
 
-// Sends one request body; false + `err` on a connection failure or a status other than 2xx.
-using Sender = std::function<bool(const std::string &url, const std::string &content_type, const std::string &body, std::string &err)>;
-// The real sender: POST over util/http (plain http://, 30 s).
-[[nodiscard]] bool http_send(const std::string &url, const std::string &content_type, const std::string &body, std::string &err);
+// One export's limit, and the limit of the whole of stop(): OpenTelemetry's default export timeout.
+inline constexpr std::chrono::milliseconds kExportTimeout{10'000};
+
+// Sends one request body within `timeout`; false + `err` on a connection failure, a timeout or a status other than 2xx.
+using Sender = std::function<bool(const std::string &url, const std::string &content_type, const std::string &body,
+                                  std::chrono::milliseconds timeout, std::string &err)>;
+// The real sender: POST over util/http (plain http://).
+[[nodiscard]] bool http_send(const std::string &url, const std::string &content_type, const std::string &body, std::chrono::milliseconds timeout,
+                             std::string &err);
 
 struct ExporterOptions {
   std::string url;  // normalized
@@ -144,6 +143,7 @@ struct ExporterOptions {
   size_t queue_capacity = 2048;
   size_t batch_size = 512;
   std::chrono::milliseconds delay{5000};  // the longest a span waits for a full batch
+  std::chrono::milliseconds export_timeout = kExportTimeout;
   Sender sender = http_send;
 };
 
@@ -163,7 +163,8 @@ class Exporter {
 
   // Never blocks on the network or on the thread's export; false = dropped (the queue was full).
   bool submit(Span s);
-  // Sends what is queued (one pass, not looped) and joins the thread. Idempotent.
+  // Sends what is queued (one pass) and joins the thread; returns within export_timeout, what is not sent by then is
+  // counted failed. Idempotent.
   void stop();
   // Waits until the queue is empty and no export is in flight, up to `limit`; for tests and the shutdown.
   bool flush(std::chrono::milliseconds limit);
@@ -172,13 +173,14 @@ class Exporter {
 
  private:
   void loop();
-  bool send_batch(const std::vector<Span> &batch);
+  bool send_batch(const std::vector<Span> &batch, std::chrono::milliseconds timeout);
 
   ExporterOptions o_;
   mutable std::mutex mu_;
   std::condition_variable cv_, idle_cv_;
   std::deque<Span> q_;
   bool stop_ = false, sending_ = false, kick_ = false;
+  std::chrono::steady_clock::time_point stop_by_{};  // set with stop_
   ExporterStats st_;
   bool last_ok_ = true;  // the log line is on a change of state, not per batch
   std::thread th_;

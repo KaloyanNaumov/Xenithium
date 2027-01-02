@@ -133,12 +133,11 @@ Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
     for (void *p : {(void *)k.res, (void *)k.xn, (void *)k.logits, (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step,
-                    (void *)k.wire.error, k.sel_scratch, (void *)k.tiles, (void *)k.han_bits})
+                    ext_words_ ? nullptr : (void *)k.wire.error, k.sel_scratch, (void *)k.tiles})
       if (p) fab_.release(p);
   for (const bf16 *one : embed_one_)
     if (one) fab_.release(const_cast<bf16 *>(one));
   if (ids_host_) fab_.release(ids_host_);
-  if (han_host_) fab_.release(han_host_);
 }
 
 void Head::set_ids(const int32_t *ids, int rows) {
@@ -188,60 +187,27 @@ void Head::set_mode(HeadMode m, int tiles) {
   tiles_ = tiles;
 }
 
-void Head::han_run(size_t c, int rows, float *logits) {
-  kernels::han_mask(fab_.compute(c), logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].han_bits, han_host_);
-}
-
-void Head::set_han_mask(const std::vector<uint64_t> &bits) {
-  if (bits.empty()) return;
-  const size_t bytes = bits.size() * sizeof(uint64_t);
-  if (static_cast<int64_t>(bits.size()) * 64 < static_cast<int64_t>(vpc_) * static_cast<int64_t>(cards_.size()))
-    throw std::invalid_argument("qwen35 head: the Han mask does not cover the vocabulary");
-  if (!han_host_) {
-    han_host_ = static_cast<uint8_t *>(fab_.alloc_host(4096));
-    std::memset(han_host_, 0, 4096);
-    han_shadow_.assign(kRows, 0);
-  }
-  for (size_t c = 0; c < cards_.size(); ++c) {
-    Card &k = cards_[c];
-    if (!k.han_bits) k.han_bits = static_cast<uint64_t *>(fab_.alloc(c, card_alloc_bytes(bytes)));
-    fab_.compute(c).memcpy(k.han_bits, bits.data(), bytes).wait();
-  }
-}
-
-void Head::set_han_rows(const uint8_t *flags, int rows) {
-  if (!han_host_) return;
-  if (rows < 1 || rows > rows_) throw std::invalid_argument("qwen35 head: rows");
-  if (std::memcmp(han_shadow_.data(), flags, static_cast<size_t>(rows)) == 0) return;
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();  // an earlier pick may still read the flags
-  std::memcpy(han_host_, flags, static_cast<size_t>(rows));
-  std::memcpy(han_shadow_.data(), flags, static_cast<size_t>(rows));
-}
-
-void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits, bool han) {
+void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits, TokenDeny *deny) {
   auto &q = fab_.compute(c);
   Events &e = ev_[c];
-  const bool mask = han && han_host_;
   if (mode_ == HeadMode::int8 && !lm8_.empty()) e.lm = kernels::dense_gemm(q, rows, x, lm8_[c], logits);
   else e.lm = lm_gemm(q, rows, x, lm_[c], logits);
-  if (mask) han_run(c, rows, logits);  // before the shortlist: the tiles are picked from the masked row
   e.selmax = e.sel = e.rescore = e.lm;
   const bool rescore = mode_ == HeadMode::rescore;
   if (rescore) {
     Card &k = cards_[c];
+    if (deny) deny->apply(c, logits, rows);  // a denied id must not take a tile
     e.sel = kernels::head_select_tiles(q, logits, vpc_, rows, vpc_, tiles_, k.sel_scratch, k.tiles, &e.selmax);
     e.rescore = kernels::dense_gemm_tiles(q, rows, x, lm8_[c], logits, k.tiles, tiles_ * kernels::head_select_parts(vpc_));
   }
   // after every GEMM (including the rescore patch) and before the pick
-  const bool soft = soft_cap_ > 0.f || soft_mult_ != 1.f;
-  if (soft) e.soft = softcap(q, logits, rows * vpc_, soft_cap_, soft_mult_);
-  // the rescore wrote the selected tiles from the unmasked int8 rows, and the soft cap would make a denied -inf finite
-  if (mask && (rescore || soft)) han_run(c, rows, logits);
+  if (soft_cap_ > 0.f || soft_mult_ != 1.f) e.soft = softcap(q, logits, rows * vpc_, soft_cap_, soft_mult_);
+  if (deny) deny->apply(c, logits, rows);  // after the rescore (its int8 rows rewrote the tiles) and the cap (it maps -inf to -cap)
 }
 
 void Head::lm_pick(int rows) {
   const size_t C = cards_.size();
-  for (size_t c = 0; c < C; ++c) lm_run(c, rows, cards_[c].xn, cards_[c].logits, true);
+  for (size_t c = 0; c < C; ++c) lm_run(c, rows, cards_[c].xn, cards_[c].logits, deny_);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);
@@ -273,6 +239,19 @@ uint32_t Head::wire_error(int c) {
   uint32_t e = 0;
   if (cards_[static_cast<size_t>(c)].wire.error) fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
   return e;
+}
+
+void Head::set_wires(int c, uint32_t *word, WireBufs &bufs) {
+  const size_t i = static_cast<size_t>(c);
+  if (cards_.size() < 2) return;
+  ext_words_ = true;
+  Card &k = cards_[i];
+  if (k.wire.error) fab_.release(k.wire.error);
+  k.wire.error = word;
+  bufs.mailbox(i, k.wire.inbox, kPickWireInboxBytes);
+  bufs.zero(i, k.wire.step, sizeof(int32_t));
+  bufs.zero(i, k.res, static_cast<size_t>(rows_) * static_cast<size_t>(hidden_) * 2);
+  bufs.zero(i, k.xn, static_cast<size_t>(rows_) * static_cast<size_t>(hidden_) * 2);
 }
 
 }  // namespace xenithium::arch::qwen35

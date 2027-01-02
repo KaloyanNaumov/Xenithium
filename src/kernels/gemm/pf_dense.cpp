@@ -999,7 +999,6 @@ int32_t *ks_scratch(sycl::queue &q, size_t ints) {
   }
   return b.first;
 }
-constexpr int kA8rKs = kPfA8rKs;  // k parts of the split direct per-row body
 sycl::event launch_direct_a8r_ks(sycl::queue &q, const Args &A0, int ks) {
   Args A = A0;
   A.ks = ks;

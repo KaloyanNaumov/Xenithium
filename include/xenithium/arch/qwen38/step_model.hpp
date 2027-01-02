@@ -16,7 +16,7 @@ namespace xenithium::arch::qwen38 {
 
 class StepModelAdapter final : public core::StepModel {
  public:
-  explicit StepModelAdapter(Model &m) : m_(m) {}
+  explicit StepModelAdapter(Model &m) : m_(m), long_parts_(m.cards() == kMaxCards) {}
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
@@ -41,9 +41,10 @@ class StepModelAdapter final : public core::StepModel {
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }
-  // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
-  // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
-  bool prefill_long_parts() const override { return m_.cards() == 4; }
+  // While others decode, every prompt call is a whole prefill_chunk call run in parts of whole layers (serve.cpp
+  // prefill_part_ms), long prompts too, instead of the stall budget's calls: four cards, or where --prefill-long-parts says.
+  bool prefill_long_parts() const override { return long_parts_; }
+  void set_long_parts(bool on) { long_parts_ = on; }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
@@ -175,8 +176,13 @@ class StepModelAdapter final : public core::StepModel {
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
-  bool han_mask(const std::vector<uint64_t> &bits) override { return m_.set_han_mask(bits), true; }
-  void han_slot(int slot, bool on) override { m_.set_han_slot(slot, on); }
+  bool deny_tokens(std::span<const uint64_t> bits) override {
+    if (m_.token_deny()) m_.token_deny()->set(bits);
+    return m_.token_deny() != nullptr;
+  }
+  void deny_slot(int slot, bool on) override {
+    if (m_.token_deny()) m_.token_deny()->slot(slot, on);
+  }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   int32_t prefill_pick() override;
@@ -214,6 +220,8 @@ class StepModelAdapter final : public core::StepModel {
   int64_t vram_free_bytes() override { return m_.vram_free_bytes(); }
   int64_t kv_page_bytes() const override { return m_.kv_extensible() ? m_.kv_page_bytes_of(0) : 0; }
   int64_t kv_committed_bytes() const override { return m_.kv_committed_bytes(); }
+  std::string expert_exchange_missing() const override { return m_.exchange_stats().on ? std::string() : m_.load_stats().exchange; }
+  void pause_expert_exchange(bool paused) override { m_.pause_exchange(paused); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     m_.spill_poll();  // pages of finished KV saves go back to the pool (lending moves the limit over them)
     const int p = m_.snap_prepin(1);
@@ -236,6 +244,15 @@ class StepModelAdapter final : public core::StepModel {
   void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
   void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
   void snap_free(int id) override { m_.snap_free(id); }
+  std::string snap_disk_key() const override { return m_.snap_disk_key(); }
+  size_t snap_disk_bytes(int slot, int64_t pos) const override { return m_.snap_disk_bytes(slot, pos); }
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes) override {
+    return m_.snap_disk_export(slot, snap_id, pos, dst, bytes);
+  }
+  bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes) override {
+    return m_.snap_disk_import(slot, pos, src, bytes);
+  }
+  bool snap_savable(int slot) const override { return m_.snap_savable(slot); }
   bool snap_live(int slot) const override { return m_.live_ok(slot); }
   void resume(int slot) override { m_.use_slot(slot); }
   // KV offloading to the file-system tier (the server's --kv-offloading-size and `fs` tier; Model's spill_init,
@@ -274,6 +291,12 @@ class StepModelAdapter final : public core::StepModel {
   core::KvOffloadIo spill_io() const override { return m_.spill_io(); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }
+  // Parked sequences in host memory (ModelOptions::kv_host_gib)
+  int64_t kv_host_tokens() const override { return m_.kv_host_tokens(); }
+  int64_t kv_host_free_tokens() const override { return m_.kv_host_free_tokens(); }
+  int64_t kv_host_held_tokens(int slot) const override { return m_.kv_host_held_tokens(slot); }
+  bool kv_move_out(int slot, int64_t tokens) override { return m_.kv_move_out(slot, tokens); }
+  void kv_move_in(int slot, int64_t tokens) override { m_.kv_move_in(slot, tokens); }
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated
   // by probe prefix part 0); a call under 64 rows does not.
   int snap_align() const override { return 64; }
@@ -289,6 +312,7 @@ class StepModelAdapter final : public core::StepModel {
   bool dev_lp_ = true;
   bool rows_lp_ = true;
   bool kv_only_ = true;
+  bool long_parts_;  // set_long_parts
   int step_rows_ = kernels::kStepRows16;  // set_step_rows: XEN_STEP_ROWS, or the setup's default (serve.cpp)
   bool two_deep_ = false;
   // merge the two cards' records of row r (rec = [card][n][kLpRec]) into out

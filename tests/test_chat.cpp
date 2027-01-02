@@ -478,6 +478,13 @@ void recovery_cases(const text::ChatFormat &fmt) {
                 want_of("", "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n", {}));
   recovery_case(fmt, "closing_tags_missing", false, &rq, "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n<parameter=content>\nx\n</parameter>\n",
                 want_of("", "", {{"write", "{\"path\": \"/a\", \"content\": \"x\"}"}}));
+  // An argument whose schema is a local $ref has that schema's type; references that lead only to each other name none.
+  json::Value rf;
+  check(json::parse(R"([{"type":"function","function":{"name":"find","parameters":{"type":"object","properties":{"filter":{"$ref":"#/$defs/Filter"},"loop":{"$ref":"#/$defs/A"}},
+    "$defs":{"Filter":{"type":"object","properties":{"a":{"type":"integer"}}},"A":{"anyOf":[{"$ref":"#/$defs/B"},{"$ref":"#/$defs/B"}]},"B":{"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/A"}]}}}}}])", rf), "$ref tools parse");
+  recovery_case(fmt, "ref_argument", false, &rf,
+                "<tool_call>\n<function=find>\n<parameter=filter>\n{\"a\": 1}\n</parameter>\n<parameter=loop>\n7\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "", {{"find", "{\"filter\": {\"a\": 1}, \"loop\": \"7\"}"}}));
   // ... another name stays reasoning (the reference does too), and so does a name cut off before its `>`.
   recovery_case(fmt, "call_in_thinking_unknown_name", true, t, "a <function=x> b</think>c", want_of("a <function=x> b", "c", {}));
   recovery_case(fmt, "call_in_thinking_cut_name", true, t, "a <function=termin", want_of("a <function=termin", "", {}));

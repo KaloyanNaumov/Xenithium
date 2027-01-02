@@ -78,6 +78,8 @@ struct DeployParams {
   // tokens of their kv head: qwen38 TP4's every other token per card, kernels/attention/qsa.hpp). With whole kv heads
   // per card both are the same.
   enum class KvShard : uint8_t { heads, tokens } kv_shard = KvShard::heads;
+  // A sparse attention's index keys: on every card, or each stored on one card (qwen38: ModelOptions::index_split).
+  bool index_keys_split = false;
 };
 
 // One component's cost on ONE card.

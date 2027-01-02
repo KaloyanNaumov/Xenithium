@@ -13,6 +13,18 @@ add_test(NAME settings-check-unknown-key COMMAND xenithium-settings check tests/
 set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 60
                      PASS_REGULAR_EXPRESSION "settings_unknown_key.env:2: XEN_NOT_A_SETTING is not a setting of this build")
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
+xenithium_test(qwen3-tts-codec LIBS xenithium_model)  # Qwen3-TTS codec decoder host reference vs the reference's decode, stage by stage
+target_compile_definitions(xenithium-test-qwen3-tts-codec PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data golden
+xenithium_test(qwen3-tts-speech LIBS xenithium_model)  # Qwen3-TTS talker + code predictor host reference vs the reference's greedy generation
+target_compile_definitions(xenithium-test-qwen3-tts-speech PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data golden
+xenithium_test(qwen3-tts-sampling LIBS xenithium_model)  # Qwen3-TTS prompt-row tokens, code-0 rules, the code predictor's sampler
+# Qwen3-TTS on the card: the arch's ops vs their host references, the talker + code predictor teacher-forced vs the host reference, batched == alone, the batch engine through the adapter
+xenithium_test(qwen3-tts-model GPU TIMEOUT 600 LIBS xenithium_gpu_engine)
+target_compile_definitions(xenithium-test-qwen3-tts-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data golden
+# The codec decoder on the card: its ops against their host references, its stages against the reference's decode, the
+# chunked waveform against the whole one bit for bit, and the bound
+xenithium_test(qwen3-tts-codec-gpu GPU TIMEOUT 900 LIBS xenithium_gpu_engine)
+target_compile_definitions(xenithium-test-qwen3-tts-codec-gpu PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data golden
 xenithium_test(muse_glimmer LIBS xenithium_model)  # muse_glimmer: config parse, layer pattern, arch selection, tensor roles
 xenithium_test(muse-math)  # host contract for the Muse math: norms, weightless q/k scale, NEOX RoPE, gate, softcap
 xenithium_test(muse-vision LIBS xenithium_model)  # Muse vision config + preprocessing tables (resize, grid embed, windows, rope, merge)
@@ -54,15 +66,19 @@ target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_D
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
+xenithium_test(han-mask LIBS xenithium_text)  # XENITHIUM_TOKENIZER_MODEL adds a checkpoint's vocabulary
 xenithium_test(chat LIBS xenithium_text)
-xenithium_test(han-mask LIBS xenithium_text)  # the Han mask's host half: the set (synthetic vocabulary, the real tokenizer when XEN_HAN_TOKENIZER_DIR names a folder), the gate, the auto rule over the user's own words
+xenithium_test(han-gate LIBS xenithium_text)  # when a request gets the Han mask: its flag, the server default, the auto rule over the user's own words
 target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(shared-call-cancel LIBS xenithium_serve)  # a request cancelled inside a shared prefill call: the others keep their answers, no later prompt continues from its slot
 xenithium_test(server LIBS xenithium_serve)
 xenithium_test(thinking-budget-host TIMEOUT 120 LIBS xenithium_serve xenithium_settings xenithium_text)  # the thinking budget: the cutoff closes a runaway reasoning block with the encoded --thinking-end-str, drops its pending drafts, keeps the KV state consistent; a request's own thinking_token_budget; the catalog's settings
-xenithium_test(otel-host TIMEOUT 120 LIBS xenithium_serve Threads::Threads)  # request tracing: traceparent parsing, span assembly from a fake request record, the OTLP protobuf and JSON bodies against goldens, the exporter queue (a stuck send drops and counts, never blocks), the server end to end with a fake sender
 xenithium_test(thinking-effort-host TIMEOUT 120 LIBS xenithium_serve)  # the per-effort budget table, the reasoning.effort alias, thinking_token_budget as vLLM validates it, --thinking-budget-table text
+xenithium_test(frames LIBS xenithium_serve)  # the batch engine's frame models (speech): frames on the events, batched == alone, refusals
+xenithium_test(speech_api LIBS xenithium_serve)  # POST /v1/audio/speech over a scripted speech engine and a fake hook: WAV / PCM, refusals, failures, a client leaving
+xenithium_test(otel-host TIMEOUT 120 LIBS xenithium_serve Threads::Threads)  # request tracing: traceparent, the span, the OTLP bodies, the exporter's queue, the server end to end
 target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/vision
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)
 target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -114,6 +130,7 @@ xenithium_test(card-spans LIBS xenithium_util)  # one span per card from the car
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the console and the server: free tries, growth, cap, memory, client cap
 xenithium_test(workers LIBS xenithium_util)  # host worker threads: every item once, shared callers, a throwing range, start / stop
+xenithium_test(wav LIBS xenithium_util)  # the WAV / PCM writer: header fields, sample rounding and clamping
 # the fatal-error reports' stack traces: own frames to function + file:line from a DWARF 4 and a DWARF 5 unit, damaged
 # line tables and ELF files, the crash and uncaught-exception reports end to end in child processes
 xenithium_test(stack-trace LIBS xenithium_util)
@@ -121,9 +138,16 @@ target_sources(xenithium-test-stack-trace PRIVATE stack_trace_dwarf5.cpp)
 set_source_files_properties(test_stack_trace.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=4)
 set_source_files_properties(stack_trace_dwarf5.cpp PROPERTIES COMPILE_OPTIONS -fdebug-default-version=5)
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
+# read_available's card choice against a stand-in libze_loader.so.1 (found before the system's by LD_LIBRARY_PATH)
+add_library(xenithium-fake-ze-loader SHARED fake_ze_loader.cpp)
+xenithium_host(xenithium-fake-ze-loader)
+set_target_properties(xenithium-fake-ze-loader PROPERTIES OUTPUT_NAME ze_loader VERSION 1 SOVERSION 1
+                      LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/fake_ze)
+xenithium_test(available-cards LIBS xenithium_memory)  # the free-VRAM read takes the server's cards, not sysman's first by index
+add_dependencies(xenithium-test-available-cards xenithium-fake-ze-loader)
+set_tests_properties(available-cards PROPERTIES ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:${CMAKE_CURRENT_BINARY_DIR}/fake_ze")
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
-xenithium_test(available-pick-host LIBS xenithium_memory)  # the free-VRAM read picks the devices the load opens by PCI address (ZE_AFFINITY_MASK), not sysman's first cards by index
 xenithium_test(step-rows-fit-host LIBS xenithium_memory)  # qwen38's default step rows after the plan's fit: the climb over the shapes' scratch against the free memory and the KV floor, which leg decided, the plan agreeing with the rows chosen
 xenithium_test(step-budget-host LIBS xenithium_util)  # qwen38's step budget: the gates by name, the memory leg, the refusal words, the TP4-measured ladder
 xenithium_test(owner-rows-host LIBS xenithium_util)  # a decode step's rows by owner over two or four cards: the partition, the inverse, the owner sums' slots, the two-card sum order
@@ -140,7 +164,10 @@ xenithium_test(drafter-w8a8-host LIBS xenithium_model)  # a compressed-tensors W
 xenithium_test(div-host)  # reciprocal vs true division: the a8 group scale amax / 127 against amax x (1 / 127) (the quantisers of W4A8 / W8A8 activations), and the GDN gated norm product regrouped by the fast floating point (one bf16 ulp)
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels (one thread and several), every PNG row filter, EXIF offsets, the inflate output cap
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(prefix-disk LIBS xenithium_serve)  # the prefix cache disk tier: matching, locking, caps, max age
 xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
+xenithium_test(prefix-marks LIBS xenithium_serve)  # a snapshot store full of turn marks still keeps how far a long prompt was read
+xenithium_test(http-client TIMEOUT 120 LIBS xenithium_util Threads::Threads)  # util/http's request(): its timeout ends a connect and a send that would hang
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source
@@ -219,6 +246,7 @@ xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)
+xenithium_test(slot-attn GPU LIBS xenithium_kernels)  # slot_attn (Qwen3 q / k norm, rope, per-slot KV) prep + attention vs the host references, bit for bit
 xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the host reference through the loaded adapter, zero-adapter invariance, the guards
 xenithium_test(engram GPU LIBS xenithium_kernels)  # DeepSeek-V4.1 n-gram table block vs the host reference, and its time
 xenithium_test(engram-golden GPU LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 n-gram table block on the card with the real weights vs the golden llama.cpp states (skips without them)
@@ -229,6 +257,7 @@ xenithium_test(mhc GPU LIBS xenithium_kernels)  # GLM-5.3 mHC pre / post vs the 
 add_executable(xenithium-bench-mhc bench_mhc.cpp)
 xenithium_sycl(xenithium-bench-mhc)
 target_link_libraries(xenithium-bench-mhc PRIVATE xenithium_kernels)
+xenithium_test(kv-copy GPU LIBS xenithium_kernels)  # paged KV checkpoint pack/unpack vs the exact host reference
 xenithium_test(rows16 GPU LIBS xenithium_kernels)  # the 16-row kernel shape keeps every row's bits
 xenithium_test(vision GPU TIMEOUT 900 LIBS xenithium_arch)  # the encoder kernels + the vision tower vs the reference
 target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

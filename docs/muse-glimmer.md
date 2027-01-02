@@ -97,7 +97,9 @@ Slightly fewer drafts are accepted, because the drafter picks from the int4 rows
 0.65 GiB more VRAM (the auto KV pool went from 987,000 to 885,000 tokens), and the load takes longer. It is off by default.
 
 The server accepts top-level `enable_thinking` and `thinking.type` as well as
-`chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools (or with `tool_choice: "none"`) then starts
+`chat_template_kwargs`. Disabling thinking also drops the request's
+`reasoning_effort`: the prompt then states the template's lowest (`low`), or its default (`xhigh`) when the request has
+tools. A request without tools (or with `tool_choice: "none"`) then starts
 the answer to the user at once. With tools the prompt already holds an empty message to itself, so the
 model goes straight to a tool call, a commentary or the answer.
 

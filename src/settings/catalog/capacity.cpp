@@ -9,14 +9,12 @@ namespace {
 
 constexpr Choice kSlotsChoices[] = {{"1"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}, {"64"}};
 constexpr Choice kContextChoices[] = {{"8192"}, {"32768"}, {"65536"}, {"131072"}, {"262144"}, {"524288"}, {"1048576"}};
-constexpr Choice kTpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
-constexpr Choice kCardChoices[] = {{"0"}, {"1"}};
+constexpr Choice kTpChoices[] = {{"2", "TP2 (two cards)"}, {"4", "TP4 (four cards)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b70", "Arc Pro B70 (32 cores, 32 GB)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
 constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"b70", "Arc Pro B70 (32 cores)"}, {"b65", "Arc Pro B65 (20 cores)"},
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
-constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
-constexpr Choice kQ38CardChoices[] = {{"0"}, {"1"}};
+constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (two cards)"}, {"4", "TP4 (four cards)"}, {"1", "TP1 (one card)"}};
 // vLLM's names for the same settings (decision D4: ours stay canonical): --max-num-seqs is the cap on sequences decoded at
 // once, --max-model-len the longest prompt plus answer, --tensor-parallel-size / -tp the card count.
 constexpr std::string_view kSlotsAliases[] = {"--max-num-seqs"};
@@ -28,6 +26,7 @@ constexpr RefusedValue kKvPoolTokensRefused[] = {{"0", "auto or a token count (0
 constexpr Choice kKvChoices[] = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}};
 constexpr Choice kKvSplitChoices[] = {{"heads", "by head (both cards of a head hold all its tokens)"},
     {"tokens", "by token (a quarter of the KV per card)"}};
+constexpr Choice kIndexSplitChoices[] = {{"replicated", "on every card"}, {"blocks", "split over the cards by blocks"}};
 constexpr Choice kHotNames[] = {{"", "auto (as many as fit)"}, {"0", "auto (as many as fit)"}};
 constexpr Choice kReserveChoices[] = {{"0.25"}, {"0.5"}, {"1"}, {"2"}};
 constexpr Choice kGpuMemoryUtilizationChoices[] = {{"1"}, {"0.95"}, {"0.9"}};
@@ -92,17 +91,23 @@ constexpr Setting kEntries[] = {
      .brief = "How many cards the model runs on.\n"
          "\n"
          "`2`  two cards; they exchange sums every layer\n"
-         "`4`  cards 0-3 (nemochonk, muse_glimmer)\n"
-         "`1`  one card (`XEN_CARD`); the other stays free for a second server\n"
+         "`4`  four cards (nemochonk, muse_glimmer)\n"
+         "`1`  one card; the others stay free for a second server\n"
+         "\n"
+         "`XEN_CARD` names the cards; empty takes the first ones (cards 0 and 1 at TP2).\n"
          "\n"
          "Gives (2): + decode speed, + prompt reading speed, + KV pool.\n"
          "Takes (2): - both cards.\n"
          "KV context: with one card the whole model sits on it, so far fewer KV tokens fit.",
      .flag_aliases = kTpAliases},  // the flag is shared with XEN_Q38_TP, which carries the note
-    {.key = "XEN_CARD", .flag = "--card", .label = "TP1 card", .group = Group::capacity, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 7, .choices = kCardChoices}, .bind = bind<&serve::Options::card>(), .value_hint = "N",
+    {.key = "XEN_CARD", .flag = "--card", .label = "Run on cards", .group = Group::capacity, .kind = Kind::int_list,
+     .bounds = {.lo = 0, .hi = 7, .empty_ok = true, .max_items = 4}, .bind = bind<&serve::Options::cards>(), .value_hint = "N[,N...]",
      .needs = {Capability::dense_runtime_cards},
-     .brief = "With one card (`XEN_TP` 1): which card the server runs on, 0 or 1.\n"
+     .brief = "Which cards the server runs on, comma-separated; `XEN_TP` says how many the setup takes.\n"
+         "\n"
+         "`empty`  the first cards: 0 at TP1, 0 and 1 at TP2\n"
+         "`2`  the block from card 2: card 2 at TP1, cards 2 and 3 at TP2\n"
+         "`1,2`  exactly those cards, the first one rank 0\n"
          "\n"
          "Tip: two servers on different cards and ports serve two copies of the model.\n"
          "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
@@ -139,9 +144,11 @@ constexpr Setting kEntries[] = {
      .moves_memory = true, .file = FileScope::model,
      .brief = "qwen38: how many cards it runs on (kept apart from qwen35's setting).\n"
          "\n"
-         "`2`  cards 0 and 1\n"
-         "`4`  cards 0-3, every matrix and expert in quarters\n"
-         "`1`  one card (`XEN_Q38_CARD`), every expert whole on it\n"
+         "`2`  two cards\n"
+         "`4`  four cards, every matrix and expert in quarters\n"
+         "`1`  one card, every expert whole on it\n"
+         "\n"
+         "`XEN_Q38_CARD` names the cards; empty takes the first ones (cards 0 and 1 at TP2).\n"
          "\n"
          "Gives (4): + decode speed, + prompt reading speed, + KV pool: every expert fits in VRAM.\n"
          "Takes (4): - all four cards. No CPU expert path (nothing is cold).\n"
@@ -151,10 +158,14 @@ constexpr Setting kEntries[] = {
          "\n"
          "vLLM: `--tensor-parallel-size` and `-tp` mean the same and are accepted.",
      .flag_aliases = kTpAliases},
-    {.key = "XEN_Q38_CARD", .flag = "--card", .label = "TP1 card", .group = Group::capacity, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 7, .choices = kQ38CardChoices}, .bind = bind<&serve::Options::card>(), .value_hint = "N",
+    {.key = "XEN_Q38_CARD", .flag = "--card", .label = "Run on cards", .group = Group::capacity, .kind = Kind::int_list,
+     .bounds = {.lo = 0, .hi = 7, .empty_ok = true, .max_items = 4}, .bind = bind<&serve::Options::cards>(), .value_hint = "N[,N...]",
      .needs = {Capability::moe_runtime_cards},
-     .brief = "qwen38 with one card: which card it runs on, 0 or 1."},
+     .brief = "qwen38: which cards it runs on, comma-separated; `XEN_Q38_TP` says how many the setup takes.\n"
+         "\n"
+         "`empty`  the first cards: 0 at TP1, 0 and 1 at TP2, 0-3 at TP4\n"
+         "`2`  the block from card 2: card 2 at TP1, cards 2 and 3 at TP2\n"
+         "`1,2`  exactly those cards, the first one rank 0"},
     {.key = "XEN_KV_POOL_TOKENS", .flag = "--kv-pool-tokens", .label = "KV pool", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 64, .choices = kKvPoolTokensChoices, .words = kKvPoolTokensWords, .refused = kKvPoolTokensRefused},
      .bind = bind_auto<&serve::Options::kv_pool_tokens, int64_t{-1}>(), .unit = "tokens", .value_hint = "auto|N", .moves_memory = true,
@@ -242,6 +253,19 @@ constexpr Setting kEntries[] = {
         "quarter)<br><br>Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.<br>Takes (tokens): - a "
         "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Matters: on four cards; "
         "on one or two cards both values are the same layout."},
+    {.key = "XEN_INDEX_SPLIT", .flag = "--index-split", .label = "Attention index split", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kIndexSplitChoices}, .bind = bind<&serve::Options::index_split>(), .value_hint = "replicated|blocks",
+     .needs = {Capability::moe_runtime_cards}, .unsupported = Unsupported::refused, .moves_memory = true,
+     .brief = "qwen38 on two or four cards: where the keys are stored that sparse attention searches to pick the blocks it reads.\n"
+         "\n"
+         "`replicated`  every card holds all of them and searches alone\n"
+         "`blocks`  each card holds and searches its share, then the cards exchange their best blocks\n"
+         "\n"
+         "Gives (blocks): + KV pool: more tokens per GiB, + a shorter search in very long conversations.\n"
+         "Takes (blocks): - one more exchange between the cards per attention layer: slower prompt reading, and slower decode in shorter "
+         "conversations or with many at once.\n"
+         "Output: identical.\n"
+         "Needs: two or four cards (XEN_Q38_TP)."},
     {.key = "XEN_HOT", .flag = "--hot", .label = "Hot experts in VRAM", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .names = kHotNames, .bind = bind<&serve::Options::hot>(), .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true, .default_text = "",

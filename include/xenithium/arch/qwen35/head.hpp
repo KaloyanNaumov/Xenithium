@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "xenithium/arch/common/lm_mat.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
+#include "xenithium/arch/common/wire_bufs.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -58,7 +60,6 @@ class Head {
     int32_t *tokens = nullptr;
     void *scratch = nullptr;
     kernels::PickWire wire;
-    uint64_t *han_bits = nullptr;  // the Han mask's denied ids (set_han_mask), the whole vocabulary
     void *sel_scratch = nullptr;  // head_select_tiles' keys (rescore)
     int32_t *tiles = nullptr;     // [kRows][kernels::kHeadTilesMax] the rows' selected tiles
   };
@@ -91,17 +92,6 @@ class Head {
   // the whole model).
   void final_norm(int rows, const std::vector<const bf16 *> &add);
   void lm_pick(int rows);
-  // The Han mask (text/han_mask). set_han_mask: the denied ids' bits (bit t of word t / 64, the whole vocabulary) go to every
-  // card; from then lm_pick(rows) sets the denied ids of every flagged row to -inf in place on the card's logits
-  // (kernels::han_mask): after the lm_head and before the pick, the candidates and the host's copy of the rows, which then
-  // see the masked row; on the two-stage head (rescore) before the tile selection (else a shortlist of Han tiles could push
-  // the best other token out) and again after the int8 rescore (it rewrites the selected tiles from the unmasked int8 rows).
-  // Empty bits = off (no launch, no buffer). The drafter's lm_pick_to is not masked. set_han_rows(flags, rows): row r's flag
-  // for the next lm_pick(rows) (pinned memory the kernel reads at run time; written after the cards' earlier work, and only
-  // when a flag changed); call it for the rows of every lm_pick, next to set_ids. Both are no-ops while the mask is off.
-  void set_han_mask(const std::vector<uint64_t> &bits);
-  bool han_mask_on() const { return han_host_ != nullptr; }
-  void set_han_rows(const uint8_t *flags, int rows);
   // For the MTP drafter: lm_head + the two-card greedy pick of x[c] (bf16 [rows][hidden] on card c, rows past
   // `rows` finite up to the row shape) into the caller's logits[c] ([rows][vocab / cards]) / tokens[c]: the step's own
   // buffers stay untouched. The pick scratch and wire are shared (both calls are ordered on each card's queue).
@@ -110,6 +100,8 @@ class Head {
   using PrePick = std::function<void(size_t c, sycl::queue &q, float *logits, int n)>;
   void lm_pick_to(int rows, const std::vector<const bf16 *> &x, const std::vector<float *> &logits, const std::vector<int32_t *> &tokens,
                   const PrePick &before_pick = {});
+  // Token ids the picks of lm_pick(rows) may not take, from the next call on (null: none); the caller marks the rows.
+  void set_deny(TokenDeny *deny) { deny_ = deny; }
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
   // The lm_head the step runs (throws when the rows it needs are not loaded); tiles 1..kHeadTilesMax.
@@ -133,9 +125,13 @@ class Head {
   int hidden() const { return hidden_; }
   int vocab_per_card() const { return vpc_; }
   uint32_t wire_error(int c);
+  // The error word of card c's waits for the others (host memory the card can write), and the buffers to put back after one
+  // that expired.
+  void set_wires(int c, uint32_t *word, WireBufs &bufs);
 
  private:
   Fabric &fab_;
+  bool ext_words_ = false;  // set_wires: the error words are the caller's
   int hidden_ = 0, vpc_ = 0, rows_ = kRows;
   float eps_ = 1e-6f;
   int plain_ = 0;  // the final norm (kernels::rms_norm plain): 1 = arch llama's w x norm(x), 2 = arch flint's (one rounding)
@@ -144,9 +140,8 @@ class Head {
   float embed_eps_ = 1e-5f;
   std::vector<const bf16 *> embed_one_;  // device gain=ones per card for that norm
   std::vector<Card> cards_;
+  TokenDeny *deny_ = nullptr;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
-  uint8_t *han_host_ = nullptr;  // the Han mask's row flags, pinned host [kPickMaxRows] (null: the mask is off)
-  std::vector<uint8_t> han_shadow_;  // what han_host_ holds
   std::vector<Events> ev_;
   std::vector<const bf16 *> embed_, norm_;
   std::vector<const bf16 *> ext_;  // the image rows per card (set_ext)
@@ -161,9 +156,8 @@ class Head {
   std::vector<kernels::DenseWeights> lm8_;  // the int8 rows beside an int4 lm_ (empty: none)
   HeadMode mode_ = HeadMode::int8;
   int tiles_ = kHeadTilesDefault;
-  // lm_head (as set_mode says) of x [rows][hidden] on card c into logits [rows][vocab / cards]
-  void lm_run(size_t c, int rows, const bf16 *x, float *logits, bool han = false);
-  void han_run(size_t c, int rows, float *logits);
+  // lm_head (as set_mode says) of x [rows][hidden] on card c into logits [rows][vocab / cards]; deny: the ids it may not pick
+  void lm_run(size_t c, int rows, const bf16 *x, float *logits, TokenDeny *deny = nullptr);
 };
 
 }  // namespace xenithium::arch::qwen35

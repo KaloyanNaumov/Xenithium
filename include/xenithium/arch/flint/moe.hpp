@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "xenithium/arch/common/wire_bufs.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/kernels/moe/moe_aff.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
@@ -57,6 +58,9 @@ class MoeSet {
   void set_parity(int p) { parity_ = p & 1; }
   size_t bytes(int c) const { return cards_[static_cast<size_t>(c)].bytes; }  // expert blobs on card c
   uint32_t wire_error(int c);
+  // The error word of card c's waits for the others (host memory the card can write), and the buffers to put back after one
+  // that expired.
+  void set_wires(int c, uint32_t *word, arch::WireBufs &bufs);
   double load_seconds() const { return load_s_; }
 
  private:

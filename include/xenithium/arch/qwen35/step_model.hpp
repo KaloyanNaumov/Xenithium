@@ -37,6 +37,7 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  std::span<const core::WireTimeouts> wire_timeouts() const override { return m_.wire_timeouts(); }
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
   bool prefill_inputs_advance(double budget_ms) override;
@@ -160,8 +161,13 @@ class StepModelAdapter final : public core::StepModel {
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   // coupled drafts for sampled requests (MTP and DFlash)
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
-  bool han_mask(const std::vector<uint64_t> &bits) override { return m_.set_han_mask(bits), true; }
-  void han_slot(int slot, bool on) override { m_.set_han_slot(slot, on); }
+  bool deny_tokens(std::span<const uint64_t> bits) override {
+    if (m_.token_deny()) m_.token_deny()->set(bits);
+    return m_.token_deny() != nullptr;
+  }
+  void deny_slot(int slot, bool on) override {
+    if (m_.token_deny()) m_.token_deny()->slot(slot, on);
+  }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }  // DDTree
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;

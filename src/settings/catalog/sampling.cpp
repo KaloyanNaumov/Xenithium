@@ -17,11 +17,11 @@ constexpr Choice kRepetitionPenaltyChoices[] = {{"", "the checkpoint's"}, {"1", 
 constexpr Choice kThinkingChoices[] = {{"auto", "auto (the model's)"}, {"on"}, {"off"}};
 constexpr Choice kThinkingBudgetNames[] = {{"0", "no budget"}};
 constexpr Choice kToolGrammarChoices[] = {{"off"}, {"syntax"}, {"strict"}};
+constexpr Choice kCjkMaskDefaultChoices[] = {{"auto"}, {"on"}, {"off"}};
 constexpr Choice kGrammarMatchChoices[] = {{"0", "no limit"}, {"20"}, {"100"}};
 // XEN_THINKING_DEFAULT, a name settings files already use for this setting: read as XEN_THINKING, with a notice
 // naming it.
 constexpr std::string_view kThinkingFormerKeys[] = {"XEN_THINKING_DEFAULT"};
-constexpr Choice kCjkMaskDefaultChoices[] = {{"auto", "auto (the user's latest turn decides)"}, {"on"}, {"off"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_TEMPERATURE", .flag = "--temperature", .label = "Temperature", .group = Group::sampling, .kind = Kind::real,
@@ -119,6 +119,34 @@ constexpr Setting kEntries[] = {
          "Gives: + the other requests keep their speed beside a client's slow grammar.\n"
          "Takes: - a legitimate grammar slower than this is refused or cut: raise it for such clients.\n"
          "Output: the same for every grammar under the limit."},
+    {.key = "XEN_CJK_MASK", .flag = "--cjk-mask", .label = "Chinese character mask", .group = Group::sampling, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::cjk_mask>(), .value_hint = "0|1", .needs = {Capability::deny_tokens}, .unsupported = Unsupported::refused,
+     .output = Output::numerics, .moves_memory = true, .stub_reads = true,
+     .brief = "Some models put single Chinese characters into answers in other languages. With the mask a request's answer, its reasoning "
+         "included, cannot take a token that holds a Han character. Which requests are masked: `XEN_CJK_MASK_DEFAULT`, or a request's own `cjk_mask` (true / false).\n"
+         "\n"
+         "`0`  the default: no mask, a request's `cjk_mask` is checked and not used\n"
+         "`1`  the token ids with Han characters are collected at the start\n"
+         "\n"
+         "Gives: + no Chinese characters where nobody asked for them.\n"
+         "Takes: - one more launch per card at every token pick, - VRAM for the set on each card, a bit per token id (some tens of KiB).\n"
+         "Output: changes for masked requests only.\n"
+         "Note: Han characters are Chinese hanzi, Japanese kanji and Korean hanja; kana, Hangul and CJK punctuation stay. A rare character "
+         "without a token of its own can still be spelled from byte tokens."},
+    {.key = "XEN_CJK_MASK_DEFAULT", .flag = "--cjk-mask-default", .label = "Mask requests by default", .group = Group::sampling, .kind = Kind::choice,
+     .bounds = {.choices = kCjkMaskDefaultChoices}, .bind = bind<&serve::Options::cjk_mask_default>(), .value_hint = "auto|on|off",
+     .needs = {Capability::deny_tokens}, .output = Output::numerics, .stub_reads = true,
+     .brief = "Whether a request that sends no `cjk_mask` is masked.\n"
+         "\n"
+         "`auto`  yes, unless the last user message has Chinese or Japanese text in it or asks for an answer in one of the two languages, in "
+         "English or Bulgarian (`/v1/completions`: unless the prompt has Han characters in it). What agent clients put into the user's message "
+         "(recalled memory, reminders, inbound context) is cut out first\n"
+         "`on`  yes\n"
+         "`off`  no\n"
+         "\n"
+         "A request whose output format or tool grammar holds Han characters is not masked: the format could not be written.\n"
+         "Note: earlier turns, the system message and tool results do not count. A client whose system prompt wants Chinese answers sends "
+         "`cjk_mask` false."},
     {.key = "XEN_THINKING", .flag = "--thinking", .label = "Thinking", .group = Group::sampling, .kind = Kind::choice,
      .bounds = {.choices = kThinkingChoices}, .bind = bind<&serve::Options::thinking>(), .value_hint = "auto|on|off", .stub_reads = true,
      .brief = "Whether chat requests that send neither `enable_thinking` (in `chat_template_kwargs`) nor `reasoning_effort` reason before "
@@ -170,35 +198,6 @@ constexpr Setting kEntries[] = {
          "`empty`  a short built-in sentence, a line break, `</think>` and a blank line\n"
          "\n"
          "Note: it is part of the reply's reasoning; a sentence that tells the model to answer now keeps the answer on topic."},
-    {.key = "XEN_CJK_MASK", .flag = "--cjk-mask", .label = "Han mask", .group = Group::sampling, .kind = Kind::toggle,
-     .bind = bind<&serve::Options::cjk_mask>(), .value_hint = "0|1", .needs = {Capability::han_mask}, .unsupported = Unsupported::refused,
-     .output = Output::numerics, .stub_reads = true,
-     .brief = "Keeps Han characters (Chinese ideographs, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF) out of the answers of the requests that get the mask: "
-         "the model's picks cannot take a token that holds one (kana, Cyrillic, Latin and CJK punctuation stay open). A multilingual model "
-         "sometimes slips one into a Bulgarian or English answer; this removes the slip, not the language.\n"
-         "\n"
-         "`0`  off: nothing is built or launched, requests' `cjk_mask` is checked and ignored\n"
-         "`1`  on: the ids are marked at the load (about 55,700 on the Qwen3.8 tokenizer) and each step takes one extra small launch per card\n"
-         "\n"
-         "Which requests get it: `XEN_CJK_MASK_DEFAULT`; a request's own `cjk_mask` (true / false) wins.\n"
-         "Gives: + no Han in the answer of a request that gets the mask.\n"
-         "Takes: - one small launch per card per step (two with the two-stage head); a few ids stay reachable: Han Ext-A and compatibility "
-         "ideographs without a whole token, spelled through the lone `0xE3` / `0xEF` byte pieces.\n"
-         "Output: a masked request's picks differ only where its unmasked pick was a Han token; the draft model is not masked, so a drafted "
-         "Han token is rejected (acceptance, never the text)."},
-    {.key = "XEN_CJK_MASK_DEFAULT", .flag = "--cjk-mask-default", .label = "Han mask default", .group = Group::sampling, .kind = Kind::choice,
-     .bounds = {.choices = kCjkMaskDefaultChoices}, .bind = bind<&serve::Options::cjk_mask_default>(), .value_hint = "auto|on|off",
-     .needs = {Capability::han_mask}, .unsupported = Unsupported::refused, .output = Output::numerics, .stub_reads = true,
-     .brief = "Whether a request that sends no `cjk_mask` gets the Han mask (needs `XEN_CJK_MASK` 1).\n"
-         "\n"
-         "`auto`  yes, unless the user's latest message carries Han or kana or asks in words for Chinese or Japanese (Bulgarian and "
-         "English; earlier turns, system and developer turns, tool rows and blocks an agent client injects into the turn do not count), or the request's "
-         "own output format (enum values, choices, property names) holds Han\n"
-         "`on`  always\n"
-         "`off`  never\n"
-         "\n"
-         "A request's own `cjk_mask` (a bool, also in `vllm_xargs`) always wins; a persona that wants Chinese sends `false`. Requests with no chat "
-         "turns (`/v1/completions`) decide by their prompt's tokens in `auto`."},
 };
 
 }  // namespace

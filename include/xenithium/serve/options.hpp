@@ -47,8 +47,12 @@ struct Options {
   // computes (upstream's default is on, 97c17cc1); 1 turns it on.
   bool kv_v4_centre = false;
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
+  std::string index_split = "replicated";  // qwen38 on 2 or 4 cards: replicated | blocks (each index key on one card)
   double reserve_gib = 0.25;
-  int tp = 2, card = 0;  // cards (TP1 / TP2); TP1's card
+  int tp = 2;
+  // XEN_CARD: the cards this setup runs on, tp of them in rank order (the forms: util::card_plan). Empty = the first
+  // tp cards (0 at TP1, 0 and 1 at TP2, 0-3 at TP4): the choice-free behaviour of the first engines.
+  std::string cards;
   // off | b70 | b65 | b60 | b50, one key for every card or one per card ("off,b60"): each card runs as that card
   // (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
   std::string emu_card = "off";
@@ -77,6 +81,7 @@ struct Options {
   int max_num_partial_prefills = 1;  // vLLM's name: prompts in flight that take the calls in turn; 1 = the shortest remaining runs to its end
   int long_prefill_token_threshold = 0;  // vLLM's name: a prompt longer than this takes at most this many rows per call; 0 = off
   double prefill_part_ms = -1;  // -1 = the arch's
+  std::string prefill_long_parts = "auto";  // qwen38: long prompts beside decoding in whole chunks run in parts (auto | on | off; auto = four cards); max_decode_gap_ms above 0 decides instead
   double max_decode_gap_ms = -1;  // ours: the longest gap between the streams' steps while a prompt is read; whole-chunk calls in parts; -1 = the arch's, 0 = off
   int prefill_merge = 0;  // qwen35 / qwen38: the waiting prompts one prefill call may carry; 1 = one each, 0 = the arch's
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
@@ -85,6 +90,7 @@ struct Options {
   int attn_dec_fa = 1;  // qwen35 decode: a long chain or a wide tree on the fa attention body (0 = the segment kernels)
   int fa_muse_wide = 0;   // muse_glimmer prefill: the wide attention body (kernels::gqa_muse_wide_set)
   int dec_muse_wide = 0;  // muse_glimmer decode: a 2..16-row step shares one read of the context (kernels::gqa_muse_wide_set)
+  std::string codec_conv = "bf16";  // qwen3_tts: bf16 | fp32, the speech codec's convolutional blocks (CodecOptions::conv)
   int prefill_gemm_rows = 1024;  // qwen35: rows per call from which the wide W4A8 GEMMs take oneDNN (128..4096; below 1024 a numerics change that pays with KV lending)
   int prefill_short = 32;  // qwen35: prefill calls of <= N rows run their int4 GEMMs on the decode kernels (0 off, 1..32)
   std::string prefill_gemm = "onednn";  // onednn | onednn-all | esimd: qwen35 W4A8 prefill GEMMs n >= 6144 (onednn-all: every one) on oneDNN; qwen38 int8 trunk with chunks >= 2048
@@ -204,6 +210,10 @@ struct Options {
   // ---- prefix cache ----
   int prefix_cache = 1;
   double prefix_cache_gib = 8;
+  std::string prefix_cache_disk;            // optional disk tier directory (empty = off)
+  double prefix_cache_disk_gib = -1;        // disk tier cap (-1 = auto, 0 = off)
+  int64_t prefix_cache_disk_max_age_s = 0;  // remove disk checkpoints unused for this long (0 = never)
+  double kv_host_gib = 0;  // qwen38: pinned host RAM for finished conversations the KV pool has no room for (0 = drop them)
   int prefix_mark_min = 1024;
   int prefix_live = 0;
   // the snapshot store's policy (core::BatchConfig::prefix_mark_last / prefix_slot_reserve): the resume point of a
@@ -214,6 +224,8 @@ struct Options {
   int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
   int constraint_in_prompt = 0;  // server::Config::constraint_in_prompt (off here: it changes a constrained request's prompt)
   std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
+  int cjk_mask = 0;  // requests can be held to answers without Han characters (text/han_mask.hpp): builds the set of those token ids
+  std::string cjk_mask_default = "auto";  // server::Config::cjk_mask, for requests that send no cjk_mask: auto | on | off
   // The most ms a request's grammar may take to match per generated token (core::BatchConfig::grammar_match) and per mask
   // in the grammar check (server::Config::grammar_match); 0 = no bound. The default is of the order of a decode step on
   // the cards (13-17 ms measured on Qwen3.8 Flash-Next, four B70, 1-4 streams), which a grammar past it adds again to
@@ -280,11 +292,6 @@ struct Options {
   int thinking_budget = 0;
   std::string thinking_budget_table;
   std::string thinking_end_str;
-  // The Han mask (text/han_mask): the target's picks never take a Han token for the requests that get it. cjk_mask builds the
-  // set at the load and puts the mask in the step (off: nothing is built or launched); cjk_mask_default = what a request
-  // that sends no `cjk_mask` gets: auto (on, unless the user's latest turn has Han or asks for Chinese) | on | off.
-  bool cjk_mask = false;
-  std::string cjk_mask_default = "auto";
 
   // ---- serving loop ----
   bool warmup = true;
@@ -298,11 +305,12 @@ struct Options {
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
   std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback callers only
+  bool runtime_control = false;  // GET / POST /xenithium/v1/control: an admin changes the engine while it serves
   bool loopback_admin = true;  // a program of this machine is an admin without the token; false = the token only (a proxy here)
   bool enable_runtime_control = false;  // --enable-runtime-control: GET /runtime_control, POST /runtime_control/kv.resize | kv.fit (admins)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none
-  // Request tracing (server/otel.hpp): the OTLP/HTTP URL the per-request spans go to (vLLM's --otlp-traces-endpoint); empty = off.
+  // Request tracing (server/otel.hpp): the OTLP/HTTP URL the per-request spans go to; empty = off.
   std::string otlp_traces_endpoint;
 };
 

@@ -412,14 +412,14 @@ class KvSpill {
     // the RAM backend: the record lives in these arena slots (`ram`), not in a file. `readers` pin it against eviction
     // (a reload in flight); `demoting` marks one whose file is being written (the eviction that chose it is its owner).
     bool ram = false;
-    std::vector<uint32_t> chunks;
+    std::vector<uint32_t> chunks{};
     int readers = 0;
     bool demoting = false;
     bool used = false;           // a reload asked for it at least once (vllm's ever_used)
     double ready_s = 0, demand_s = 0;  // when it became readable / its last demand (steady clock, seconds)
     // The NVMe tier's staging. `staged`: a demotion's copy, the record's only home until its file commits (readable meanwhile;
     // the entry is not a file yet, and no file name for it is visible). `pre`: a file record's bytes read ahead (the file stays).
-    std::shared_ptr<KvStaged> staged, pre;
+    std::shared_ptr<KvStaged> staged{}, pre{};
   };
   // ---- the RAM backend's arena (all under mu_ unless noted) ----
   // Takes `n` free slots into *out, evicting (or demoting) records until there are enough; keep_a / keep_b are records that

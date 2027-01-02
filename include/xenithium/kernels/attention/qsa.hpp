@@ -56,6 +56,15 @@
 // The prefill (qsa_rows) walks a row's half in one work-group (kQsaSplitPfTiles tiles, online softmax) that sends the
 // states itself, one launch over the call's rows; a decode step folds its one-tile work-groups' partials (merge_send).
 //
+// The index keys split by blocks (QsaShape::index = blocks; two or four cards): the compressed keys, alike on every
+// card otherwise, are stored once: block b on the card with idx_side() == b % idx_ways(). A page keeps its id and holds
+// 16 / idx_ways() keys per card, at place (b % 16) / idx_ways(); interleaved, so every card holds the same share at any
+// context. Every card still projects and compresses every row's index key (the raw-key ring stays on every card) and
+// stores the keys of its own blocks. Each card scores its own blocks for every row and keeps its top 512 of them under
+// the same rule; the cards' lists meet (QsaIndexMail) and the top 512 of their union is the row's selection: a block's
+// score does not depend on the card that computes it, and a block of the global top 512 is in its card's top 512. So
+// the selection, and everything after it, has the bits of the replicated keys.
+//
 // Speculative rows need no accept word: everything is addressed by position, so a rejected row's
 // K / V / raw index key / compressed key is rewritten when the real token at that position comes.
 // Rows read only positions <= their own, all written before they are read (prep runs first).
@@ -113,6 +122,17 @@ struct QsaWeights {
 };
 
 // ---- cache --------------------------------------------------------------------------------------
+// Where the K / V of a layer's index-only pages are. A page id >= first_page has its compressed keys at kc[id] as any
+// page, but no K / V in the pool: entry blocks[(id - first_page) * kQsaPageBlocks + b] places its 4-token block b at
+// place e % kQsaPageBlocks of page e / kQsaPageBlocks, of the pool (e >= 0) or of the host copy (the entry is ~e), which
+// has the pool's page layout. Only decode steps read such pages; a prompt call needs the slot's pages in the pool.
+struct QsaTier {
+  int first_page = 0;               // 0: every page is a pool page (the kernel without the lookup runs)
+  const int32_t *blocks = nullptr;  // [index-only pages][kQsaPageBlocks] (device)
+  const uint8_t *host_k = nullptr, *host_v = nullptr;  // pinned host memory, laid out as QsaCache's k / v / ks / vs
+  const float *host_ks = nullptr, *host_vs = nullptr;
+};
+
 // The sequences' state for one layer on this card. Pools are indexed by physical page and shared
 // by every slot; each slot (rows.hpp) has its own page table row and raw-key ring.
 struct QsaCache {
@@ -120,7 +140,7 @@ struct QsaCache {
   uint8_t *k = nullptr, *v = nullptr;   // [pages][hkv][64][256] x kv_elem bytes; v: [pages][hkv][64][v_row_bytes]
   float *ks = nullptr, *vs = nullptr;   // [pages][hkv][64] fp32 (8-bit KV scales; unused for bf16); int8-v4's vs holds
                                         // bf16 [pages][hkv][64][kQsaV4Scales] (one per 32 dims)
-  qsa_bf16 *kc = nullptr;               // [pages][16][128] compressed index keys (QsaIndexKeys::bf16)
+  qsa_bf16 *kc = nullptr;               // [pages][page_keys()][128] compressed index keys (16; the index split: 16 / ways)
   // QsaIndexKeys::int8 (--qsa-index-keys int8), INSTEAD of kc: the keys as int8 codes with one fp32 scale per block
   // (qsa_ref_i8: scale = amax / 127), [pages][16][128] and [pages][16]. The block score runs s8 x s8 on DPAS against q's
   // 8-bit codes and applies the key scale after the head sum (qsa_ref_score_i8). A cache sets kc or kc8 + kcs.
@@ -141,6 +161,7 @@ struct QsaCache {
   // kQsaTreeAreaRows rows per kv head: a tree row r's K / V / scales sit at row tree_row0 + r hkv + kv head on every card
   // (its path is read from there; qsa_kv_move writes the accepted path into the owner's slots). -1 = none.
   int tree_row0 = -1;
+  QsaTier tier;  // this layer's index-only pages (decode steps)
 };
 inline constexpr size_t kQsaTreeKcElems = static_cast<size_t>(kMaxRows) * kQsaIdxDim;
 inline constexpr size_t kQsaTreeKc8Bytes = kQsaTreeKcElems;                       // tkc8 (int8 codes)
@@ -154,7 +175,7 @@ size_t qsa_page_kv_bytes(const QsaShape &s);  // K bytes of one page (all hkv he
 size_t qsa_page_v_bytes(const QsaShape &s);   // V bytes of one page (== K's but with int8-v4)
 size_t qsa_page_scale_floats(const QsaShape &s);   // K's scales of one page (and V's but with int8-v4)
 size_t qsa_page_vscale_floats(const QsaShape &s);  // V's scales of one page, in floats (int8-v4: bf16 pairs)
-size_t qsa_page_kc_elems();
+size_t qsa_page_kc_elems(const QsaShape &s);      // compressed index keys of one page, bf16 values
 // One page's K, V and scale buffers in bytes (the page movers' sizes; qsa_page_buffers in qsa_shape.hpp lists them).
 QsaPageSizes qsa_page_sizes(const QsaShape &s);
 // One cache's page buffers in the page movers' order (qsa_page_buffers over the cache's pointers): the fork copy, the RAM /
@@ -211,13 +232,38 @@ bool qsa_pf_xmx_fits(const QsaShape &s);
 // (the row form's at the attention's group, QsaShape::attn_grp(); the tile form's per lane group).
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);
 
+// The index split's exchange of candidate lists (decode): one slot of kQsaListWords words per (parity, sending card, row),
+// every word its own flag (comm/wire.hpp's protocol). A row's list: the 512 keys, then the 512 block ids, ascending by
+// block; the entries past the sender's count are ignored (every card knows it from the row's complete blocks).
+inline constexpr int kQsaListWords = 2 * kQsaTopBlocks;
+struct QsaIndexMail {
+  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox, qsa_index_mail_words(ways, rows_max) words
+  uint32_t *error = nullptr;                      // device word, 1 after a timed-out wait
+  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
+  int rows_max = 0;                               // rows per parity and sending card
+};
+size_t qsa_index_mail_words(int ways, int rows_max);
+sycl::event qsa_index_mail_init(sycl::queue &q, uint32_t *inbox, int ways, int rows_max);
+// The index split's decode scratch (QsaShape::idx_ways() > 1).
+struct QsaIndexScratch {
+  int32_t *nblk = nullptr;    // [R] the row's complete blocks this card stores (written by prep)
+  int32_t *sel = nullptr;     // [R][512] this card's selection among them, as places on this card
+  int32_t *sel_n = nullptr;   // [R]
+  uint32_t *lists = nullptr;  // [ways][R][kQsaListWords] every card's lists
+  QsaIndexMail mail{};
+  // Alternate per call on the same mailbox, or leave a sum between two calls (it completes only after every other card
+  // took this card's lists).
+  int parity = 0;
+};
+
 struct QsaScratch {
   float *y = nullptr;        // [R][qkv_n] projections
   float *yi = nullptr;       // [R][idx_n]
   qsa_bf16 *q = nullptr;     // [R][attn_hq][256] normed, roped
   qsa_bf16 *iq = nullptr;    // [R][4][128]
   int32_t *nblk = nullptr;   // [R] complete blocks per row (written by prep)
-  uint32_t *score = nullptr; // [R][max_blocks] score bits (non-negative floats: bit order = order)
+  uint32_t *score = nullptr; // [R][max_blocks] score bits (non-negative floats: bit order = order); the index split:
+                             // of this card's blocks, [R][qsa_score_words(max_tokens, 1, idx_ways())]
   uint32_t *cand_key = nullptr;  // [R][16][512] chunk candidates (chunked select only)
   int32_t *cand_id = nullptr;    // [R][16][512]
   int32_t *cand_n = nullptr;     // [R][16]
@@ -251,6 +297,9 @@ struct QsaScratch {
   // ([rows][hkv][kQsaPfXmxQcodeBytes]); the decode and simd never read it.
   QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
   uint8_t *xmx_qcodes = nullptr;
+  // The index keys split by blocks. With sel_share set (above) only a row's owner receives the row's lists and merges
+  // them, then owner_share sends the selection; else every card merges every row.
+  QsaIndexScratch index{};
 };
 // The stages of a QSA decode layer in launch order (QsaScratch::stamps).
 enum class QsaStage : int { projections, prep, score, select, attention, out, kCount };
@@ -260,7 +309,8 @@ const char *qsa_stage_name(QsaStage s);
 // tiles' merge, out the o_proj parts, the split's send and the sum.
 using QsaTrace = StageTrace<static_cast<int>(QsaStage::kCount)>;
 // Scratch sizes for a cache capacity (tokens), for `rows` rows.
-size_t qsa_score_words(int max_tokens, int rows = kQsaRows);
+// (idx_ways: QsaShape::idx_ways(), a card scores its own blocks only)
+size_t qsa_score_words(int max_tokens, int rows = kQsaRows, int idx_ways = 1);
 size_t qsa_part_floats(const QsaShape &s, int rows = kQsaRows);
 // The partials of `rows` rows at a tiling of tpw tiles per work-group (qsa_part_slots(tpw) per row and kv head):
 // qsa_part_floats at tpw 1; the prefill's 8-tile tiling needs 5 / 33 of that.
@@ -368,6 +418,12 @@ struct QsaRowsScratch {
   // The owner indexer in two calls per card (needs `between`): select, then rest (qsa_parts.hpp, with the order of the
   // calls over the cards).
   QsaRowsPart call_part = QsaRowsPart::all;
+  // The index keys split by blocks (QsaShape::idx_ways() > 1). Set, with `between`: every card scores the call's rows over
+  // its own blocks and sends its lists to the rows' owners by this split (fp32 wire, n_max >= kQsaListWords, the owner
+  // rows of its cuts, not sel_lo / sel_hi), which merge them before `between` runs. Null: every card merges every row,
+  // kQsaRowsBatch rows at a time through QsaScratch::index's mailbox (its rows_max and lists hold a batch). The lists and
+  // this card's selection lie in `partial` until the o GEMM writes it.
+  const PairSplitSend *index_send = nullptr;
   // M-RoPE rows (image input): null = every row reads the table at position + kSegRope. Set: bf16 [m][64], row r's
   // own rope row (cos | sin) for its q, k and index query, composed by the caller from the table's rows at the row's
   // (t, h, w) positions; a block's compressed key ropes at its first token's row, rope_rows[4b - pos0], so the

@@ -7,9 +7,10 @@
 // step is written once (one HTTP chunk per step), with TCP_NODELAY so a streamed
 // step leaves the host as soon as it is decoded.
 // Endpoints: POST /v1/completions, POST /v1/chat/completions (both with SSE streaming,
-// `n` choices, logprobs/echo), GET /v1/models and /v1/models/{id}, /health and /ping (readiness:
-// 503 with Retry-After: 1 until engine.ready(), e.g. while prefix-cache host buffers finish pinning,
-// then 200), /version, /metrics (Prometheus, including the speculative-decoding counters), CORS preflight.
+// `n` choices, logprobs/echo), POST /v1/audio/speech (a speech model: server/speech.hpp), GET /v1/models and
+// /v1/models/{id}, /health and /ping (readiness: 503 with Retry-After: 1 until engine.ready(), e.g. while prefix-cache host
+// buffers finish pinning, then 200), /version,
+// /metrics (Prometheus, including the speculative-decoding counters), CORS preflight.
 // Request surface: sampling parameters (temperature, top_p,
 // top_k, min_p, seed, penalties, logit_bias, stop/stop_token_ids), max_tokens /
 // max_completion_tokens, tool_choice (auto / none / required / a named function).
@@ -19,7 +20,8 @@
 // file is set (Config::api_keys_file). A client that
 // disconnects mid-generation cancels its request in the engine immediately.
 // The console's endpoints (docs/engine-endpoints.md): GET /xenithium/v1/status, /config, /stats, /events (SSE, built
-// on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin).
+// on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin), and with
+// Config::runtime_control GET / POST /xenithium/v1/control (admin).
 #pragma once
 
 #include <algorithm>
@@ -39,6 +41,7 @@
 #include "xenithium/server/http.hpp"
 #include "xenithium/server/otel.hpp"
 #include "xenithium/server/thinking_budget.hpp"
+#include "xenithium/server/speech.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -98,7 +101,7 @@ class MediaHook {
     struct Placed {
       uint64_t encoded = 0;
       double encode_ms = 0, build_ms = 0;
-    } placed[2];
+    } placed[2]{};
     util::ImageHostMs host{};  // host time before the encoder, by part, over every image added
   };
   virtual std::optional<Stats> stats() const { return std::nullopt; }
@@ -190,6 +193,11 @@ struct Config {
   // tools (ChatFormat::tool_call_grammar).
   bool constraint_in_prompt = true;
   int tool_grammar = 1;  // 0 off, 1 syntax (a call is well-formed; any name and values), 2 strict (offered tools, their types)
+  // The Chinese character mask for requests that send no cjk_mask (--cjk-mask-default); nullopt: the engine was given no
+  // set of ids to deny, and the field is not read.
+  enum class CjkMask : uint8_t { automatic, on, off };
+  std::optional<CjkMask> cjk_mask;
+  uint64_t cjk_mask_denied_ids = 0;  // how many ids that set holds (/metrics)
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;
@@ -206,6 +214,9 @@ struct Config {
   int prepare_threads = 2;
   // Image input (nullptr = text only: image parts answer 400).
   MediaHook* media = nullptr;
+  // Speech output (nullptr = a text model: POST /v1/audio/speech answers 404). With it, the model speaks: the text
+  // routes answer 400, since its prompts are the hook's own encoding, not a chat.
+  SpeechHook* speech = nullptr;
   // How long one request's media work may take together: every image's decode and the video tools' runs (downloads
   // draw on their own budget, fetch.timeout_s). Each part bounds its own work, but a body may carry many parts; past
   // this the request gets 400 before its next part and the video tools stop, so one request cannot hold a media lane
@@ -248,26 +259,20 @@ struct Config {
   // vLLM's runtime control (--enable-runtime-control): GET /runtime_control and POST /runtime_control/kv.resize | kv.fit, for admins.
   // Off: the routes are 404 (nothing about the pool can be changed from outside).
   bool enable_runtime_control = false;
+  bool runtime_control = false;  // XEN_RUNTIME_CONTROL: /xenithium/v1/control answers (admins); false = an unknown path
   // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed
   // before the load, as --plan prints it); null = none (the stub engine, a runtime without a plan).
   json::Value plan;
   // The decode floor (/xenithium/v1/stats, the events' ticks, /metrics); nullopt = not known.
   std::optional<DecodeFloor> decode_floor;
-  // The Han mask (text/han_mask; XEN_CJK_MASK): cjk_mask = the engine carries it, so each request resolves a flag
-  // (SamplingParams::cjk_mask) from its own `cjk_mask`, else cjk_mask_default (auto: the user's latest turn decides). false =
-  // a request's `cjk_mask` is checked and ignored. cjk_mask_set: the denied ids, for the prompt scan of requests with no chat
-  // turns (/v1/completions) and the metrics (null = no scan).
-  bool cjk_mask = false;
-  text::han::Mode cjk_mask_default = text::han::Mode::automatic;
-  std::shared_ptr<const text::han::Mask> cjk_mask_set;
   // Request spans over OTLP/HTTP (--otlp-traces-endpoint, server/otel.hpp); empty = off. The endpoint is the normalized URL
-  // (otel::normalize_endpoint), the protocol and the resource's service.name come from OTEL_EXPORTER_OTLP_TRACES_PROTOCOL and
-  // OTEL_SERVICE_NAME. otel_sender replaces the POST (tests).
+  // (otel::normalize_endpoint); the protocol and the resource's service.name come from OTEL_EXPORTER_OTLP_TRACES_PROTOCOL
+  // and OTEL_SERVICE_NAME. otel_sender replaces the POST (tests).
   std::string otlp_traces_endpoint;
   otel::Protocol otlp_protocol = otel::Protocol::protobuf;
   std::string otel_service_name = "xenithium";
   otel::Sender otel_sender;
-  int otel_flush_ms = 5000;  // the longest a span waits for a batch to fill (OpenTelemetry's BatchSpanProcessor schedule delay)
+  int otel_flush_ms = 5000;  // the longest a span waits for a batch to fill
 };
 
 // What --report-launch hides: util/secrets.hpp (shared with xenithium-bench, which hides the same in a run's notes).

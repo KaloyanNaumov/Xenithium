@@ -12,7 +12,7 @@ struct Response {
 };
 
 // method "GET" or "POST"; url "http://host[:port]/path". Body sent as `content_type` (application/json by default) when
-// not empty. Throws std:runtime_error on connect / protocol / timeout errors (not on HTTP status).
+// not empty. `timeout_s` covers the connect, the send and the answer (not the name lookup). Throws std:runtime_error on connect / protocol / timeout errors (not on HTTP status).
 Response request(const std::string &method, const std::string &url, const std::string &body, double timeout_s = 600,
                  const std::string &content_type = "application/json");
 

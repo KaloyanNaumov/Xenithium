@@ -123,6 +123,7 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
     throw std::invalid_argument("hc_mixer: the scratch holds " + std::to_string(sc.rows) + " rows and " + std::to_string(own.rows()) + " rows write their whole row shape of " +
                                 std::to_string(row_shape(own.rows())) + " (a larger call needs larger buffers)");
   if (path != HcPath::unfused && !hc_fast_supported(s)) path = HcPath::unfused;
+  if (path == HcPath::unfused && (!sc.s || !sc.gate)) throw std::invalid_argument("hc_mixer: the unfused path needs s and gate scratch");
   HcEvents e;
   // The range's rows of the state, the block and out; the scratch from its start.
   const int rows = own.rows();
@@ -157,7 +158,6 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
       e.up = hc_up_mix(q, s, rows, lora, w.down.n, w.up, sc.xn, o, up_ksplit);
     }
   } else {
-    if (!sc.s || !sc.gate) throw std::invalid_argument("hc_mixer: the unfused path needs s and gate scratch");
     hc_silu(q, s, rows, lora, w.down.n, sc.s);
     dense_gemm(q, rows, sc.s, w.up, sc.gate);
     e.up = hc_gate_mix(q, s, rows, sc.gate, sc.xn, o);

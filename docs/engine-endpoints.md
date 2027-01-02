@@ -13,7 +13,7 @@ Common rules:
 - Who may call what: `status`, `config`, `stats` and `events` answer anyone who reaches the port, like `/metrics`;
   with API keys required (`XEN_API_KEYS_FILE`, `"require": true`) they and `/metrics` take a key, the admin token or
   a program on this machine.
-  `requests` and `drain` answer admins only: a program on this machine (a loopback connection whose request carries
+  `requests`, `drain` and `control` answer admins only: a program on this machine (a loopback connection whose request carries
   no proxy forwarding header and no `Origin`, with an address or `localhost` as its `Host`; off with
   `XEN_LOOPBACK_ADMIN=0`), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; any
   other gets 401 (`AuthenticationError`). In `events`, request ids, client names and `request` events also go to
@@ -226,7 +226,8 @@ The last 1,000 finished requests, oldest first.
 
 ## POST /xenithium/v1/drain (admin)
 
-Before a restart: from now on new generation requests (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`) get
+Before a restart: from now on new generation requests (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`,
+`/v1/audio/speech`) get
 503 with `Retry-After` (the seconds left until the deadline); running and waiting ones finish. Body (optional):
 `{"timeout_s": 120}`, 1 to 3600, default 120; anything else gets 400. Answer 202:
 
@@ -237,6 +238,43 @@ Before a restart: from now on new generation requests (`/v1/chat/completions`, `
 A second call answers the same and keeps the first deadline. The events stream sends `state` `draining`, then a
 `state` with `"idle": true` once no request is left. The server does not stop by itself, and the deadline does not
 end running requests: whoever drains it stops it (the console's launcher when idle or at the deadline).
+
+## GET and POST /xenithium/v1/control (admin)
+
+What can be changed while the server runs. Only with `XEN_RUNTIME_CONTROL=1`; without it the path is unknown (404).
+
+```json
+{
+  "schema": "xenithium.control/1",
+  "revision": 3, "applied_revision": 3,
+  "schedule": {"prefill_stall_ms": {"value": 50, "start": 100}, "prefill_part_ms": {"value": 12, "start": 12}},
+  "speculation": {"enabled": true, "max_draft_tokens": 7, "limit": 7},
+  "expert_exchange": null,
+  "kv_pool": null, "vision_tower": null, "kv_offload": null,
+  "unavailable": {"expert_exchange": "off (every expert is in VRAM)", "kv_pool": "not changeable while serving in this version"}
+}
+```
+
+(The example shortens `unavailable`: it has the reason for every section that is `null`.)
+
+A `POST` names what to change and leaves the rest: `{"speculation": {"enabled": false}}`. It is taken whole or not at all.
+
+| key | values | from when |
+|---|---|---|
+| `schedule.prefill_stall_ms` | 0 to 60000, `null` = the start's value (`XEN_PREFILL_STALL_MS`) | the next prompt call |
+| `schedule.prefill_part_ms` | 0 to 60000, `null` = the start's value (`XEN_PREFILL_PART_MS`) | the next prompt call; one that runs in parts keeps its parts |
+| `speculation.enabled` | `true`, `false` | the next decode step |
+| `speculation.max_draft_tokens` | 1 to `limit`, `null` = `limit`: the most drafts a request verifies per step | the next decode step |
+| `expert_exchange.paused` | `true`, `false` | the next round; one that started is finished |
+
+- The answer is 202 with the state above. The engine takes the change between two steps: it has, once `applied_revision`
+  reaches the `revision` of the answer. An idle engine takes it at once.
+- A body that is not valid, a key the server does not know and a value out of range get 400; a section that is `null` gets
+  409 with its reason. `param` names the key.
+- `enabled: false` stops every kind of draft (the drafter's, the lookup's, a grammar's). The drafter stays loaded and follows the
+  requests, so `true` drafts again at once.
+- While the exchange is paused no expert moves, and the reads made meanwhile do not count when it goes on.
+- No change alters the tokens of a reply, and none outlives the process: the next start uses the settings.
 
 ## Additions to the OpenAI API
 
@@ -288,7 +326,8 @@ end running requests: whoever drains it stops it (the console's launcher when id
   masked unless the user's latest message, in the user's own words (blocks an agent client injects into the turn are cut
   first), carries Han or kana or asks in words for Chinese or Japanese (kanji are Han characters), or the request's own output
   format (enum and const values, choices, property names) holds Han; earlier turns, system and developer turns and tool rows never count. A
-  `/v1/completions` request in `auto` is masked unless its prompt tokens may carry Han. `/metrics` adds
+  `/v1/completions` request in `auto` is masked unless its prompt's text holds Han. An output format or an offered tool that holds Han
+  lifts the mask; with the request's own `cjk_mask` true it gets 400. `/metrics` adds
   `xenithium:cjk_mask_requests_total`, `xenithium:cjk_mask_off_total{rule="explicit|default-off|auto-latest-user-han|auto-asked-chinese|auto-prompt-han|auto-latest-user-kana|auto-asked-japanese|auto-format-han"}`
   and the gauge `xenithium:cjk_mask_denied_ids`; the log names the rule of an unmasked request (never its text), at most five lines per ten seconds.
   With the mask off at the launch the field is checked and ignored.
@@ -384,6 +423,10 @@ Not aliased, the meaning differs: `--kv-cache-dtype` (vLLM's dtypes, not `--kv`'
 keeps sequence-state snapshots), `--scheduling-policy` (`--queue-policy fifo|sjf`), `--api-key` (`--api-keys-file`,
 `--admin-token`), `--allowed-origins` (a list; `--cors-origin` is one origin), `--language-model-only` (`--vision 0`),
 `--speculative-config` (the drafter flags).
+- On two and four cards `/metrics` has `xenithium:wire_timeouts_total{wire="..."}`, the waits between the cards that ran
+  into their limit, by wire, and `xenithium:wire_recomputed_requests_total`, the requests computed again because of one.
+  The rows of such a call are thrown away; its requests start again from their prompt and the tokens already sent, and end
+  with an error the eighth time. The server log names the wire, the card and the slots.
 - With image input on (`XEN_VISION=1`), `/metrics` also has the image counters (absent with it off, and not in the
   stats' `counters`): `xenithium:vision_images_total` (images and video frames sent, repeats included),
   `xenithium:vision_cache_hits_total` (found held already: not encoded again), `xenithium:vision_encoded_total`,

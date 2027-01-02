@@ -9,7 +9,6 @@ namespace {
 
 constexpr Choice kPfProfileChoices[] = {{"", "off"}, {"1", "1 (host wall per phase)"}, {"2", "2 (device time, barriers)"}, {"3", "3 (GT stamps)"}};
 constexpr Choice kUncompressedChoices[] = {{"", "off (the driver decides)"}, {"peer", "peer (the cards' mailboxes)"}, {"all", "all (every allocation)"}};
-constexpr Choice kOnOffDefaultOn[] = {{"", "on (default)"}, {"1", "on"}, {"0", "off"}};
 constexpr Choice kOnOffDefaultOff[] = {{"", "off (default)"}, {"0", "off"}, {"1", "on"}};
 constexpr Choice kQsaPfRowChoices[] = {{"", "the row form at 8 heads (default)"}, {"1", "the row form at 8 heads"}, {"0", "the tile form"},
                                        {"2", "the row form everywhere"}};
@@ -35,19 +34,20 @@ constexpr Setting kEntries[] = {
         "CPU, RAM). The launch repeats only on the same host and paths; `build` is the checkout when it was compiled (`-dirty`: uncommitted "
         "changes then), `unknown` without a checkout (a Docker build without `XEN_BUILD_REV`, or git refusing the folder)."},
     {.key = "XEN_OTLP_TRACES_ENDPOINT", .flag = "--otlp-traces-endpoint", .label = "OpenTelemetry traces endpoint", .group = Group::diagnostics,
-     .kind = Kind::text, .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::otlp_traces_endpoint>(), .value_hint = "http://HOST:4318/v1/traces",
-     .brief = "Sends one OpenTelemetry span per finished request to this OTLP/HTTP endpoint (vLLM's `--otlp-traces-endpoint`). The span is `llm_request`, "
-         "parented on the request's W3C `traceparent` header when it sends one, with vLLM's attributes (`gen_ai.latency.*` in seconds, "
-         "`gen_ai.usage.*` tokens, `gen_ai.request.id`) and the engine's own under `xenithium.*` (speculative drafts, prefix-cache hit tokens, steps). "
-         "No prompt or completion text goes into a span.\n"
+     .kind = Kind::text, .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::otlp_traces_endpoint>(), .value_hint = "URL",
+     .stub_reads = true,
+     .brief = "Sends one OpenTelemetry span per finished request to this OTLP/HTTP endpoint. The span is `llm_request`, parented on the request's "
+         "W3C `traceparent` header when it sends one, with the latencies, the token usage, the sampling and the request id under `gen_ai.*` and the "
+         "engine's own counts (steps, drafts, prefix-cache hit tokens) under `xenithium.*`. Times are the server's, from the hand-off to the engine, "
+         "as in the requests log. No prompt or completion text goes into a span.\n"
          "\n"
          "`empty`  off (the default)\n"
+         "`http://HOST:4318/v1/traces`  the collector's OTLP/HTTP traces endpoint, used as given; a URL with no path gets `/v1/traces`\n"
          "\n"
-         "The URL is the traces endpoint itself, used as given; one with no path gets `/v1/traces`. Only `http://` and the collector's HTTP port "
-         "(4318) work: vLLM's default protocol gRPC (4317) and `https://` are refused at the start. The body is protobuf; "
-         "`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/json` sends JSON. The resource's `service.name` is `xenithium`, or `OTEL_SERVICE_NAME`.\n"
-         "Takes: nothing on the decode path: spans wait on a bounded queue (2048) and a thread of their own sends them in batches; a full queue drops "
-         "the new span (`xenithium:otel_spans_dropped_total`)."},
+         "Takes: nothing on the decode path: spans wait on a bounded queue (2048) and a thread of their own sends them in batches; a full queue "
+         "drops the new span (`xenithium:otel_spans_dropped_total`).\n"
+         "Note: `https://` and gRPC are refused at the start. The body is protobuf; `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/json` sends JSON. The "
+         "resource's `service.name` is `xenithium`, or `OTEL_SERVICE_NAME`."},
     {.key = "XEN_PF_LOG", .label = "Prefill call log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one log line per prompt-processing call, part and generation step."},
@@ -129,7 +129,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "Note: a hint. A driver without the extension ignores it. Try it when sums between cards are wrong after a kernel or driver change."},
     {.key = "XEN_UNCOMPRESSED_ALL_OLD_KERNEL", .label = "Keep uncompressed memory on an old kernel", .group = Group::diagnostics, .kind = Kind::text,
-     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true, .value_hint = "1",
+     .bounds = {.empty_ok = true}, .value_hint = "1", .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic for `XEN_UNCOMPRESSED` `all`: on a Linux kernel older than 7.2 the server ignores `all` with a warning, because asking the "
          "driver for uncompressed memory on every allocation there ends in a lost device. Set this to `1` to keep `all` anyway, for a patched kernel.\n"
          "\n"

@@ -267,32 +267,18 @@ void test_detokenizer_sp(const tx::Tokenizer &tok) {
   CHECK(tok.decode({hello, hello}, false) == "Hello Hello" && tok.decode({im_end, hello}, true) == "Hello", "sp strip");
 }
 
-int run_model(const std::string &model, const std::string &golden_path, bool sp, bool flint = false) {
-  if (!exists(model + "/tokenizer.json")) {
-    std::printf("SKIP golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL%s)\n", model.c_str(), sp ? "_SP" : "");
-    return 0;
-  }
-  tx::Tokenizer tok;
+// The golden file, parsed; false when it is missing or malformed.
+bool read_golden(const std::string &golden_path, json::Value &g) {
   std::string err;
-  {
-    tx::Tokenizer bad;
-    CHECK(!bad.load("/nonexistent-dir", err) && !err.empty(), "load refuses a missing file");
-  }
-  double t0 = now_s();
-  bool ok = tok.load(model, err);
-  double load_s = now_s() - t0;
-  CHECK(ok, "load: %s", err.c_str());
-  if (!ok) return 1;
-  std::printf("%s: load %.3f s, vocab_size %d\n", model.c_str(), load_s, tok.vocab_size());
+  const bool ok = json::parse(read_all(golden_path), g, &err) && g.get_array("cases") && g.get_array("decode_cases") && g.get_object("meta");
+  if (!ok) std::printf("golden missing or malformed: %s %s\n", golden_path.c_str(), err.c_str());
+  return ok;
+}
 
-  json::Value g;
-  std::string gtext = read_all(golden_path);
-  CHECK(json::parse(gtext, g, &err), "golden parse (%s): %s", golden_path.c_str(), err.c_str());
+// The golden's encode cases (ids, decodes, streamed decodes) and decode-only cases against a loaded tokenizer, plus its
+// vocabulary size and special ids. `g` is a read_golden result.
+void check_golden(const tx::Tokenizer &tok, const json::Value &g) {
   const json::Value *cases = g.get_array("cases"), *dcases = g.get_array("decode_cases"), *meta = g.get_object("meta");
-  if (!cases || !dcases || !meta) {
-    std::printf("golden missing: %s\n", golden_path.c_str());
-    return 1;
-  }
   CHECK(std::to_string(tok.vocab_size()) == meta->get("vocab_size")->str, "vocab_size %d", tok.vocab_size());
   for (const json::Value &sid : meta->get_array("special_ids")->arr)
     CHECK(tok.is_special(std::stoi(sid.str)), "special id %s", sid.str.c_str());
@@ -339,6 +325,70 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
   }
   std::printf("golden: %zu cases, %zu tokens, %zu encode mismatches; %zu decode-only checks, %zu decode mismatches\n",
               n_cases, n_tokens, enc_bad, n_dec, dec_bad);
+}
+
+// A Qwen2Tokenizer checkpoint that ships only its slow files (vocab.json, merges.txt, tokenizer_config.json: Qwen3-TTS):
+// the tokenizer.json they describe against the reference's golden, the TTS prompt's added ids, and the refusals.
+int run_slow_files(const std::string &model, const std::string &golden_path) {
+  if (!exists(model + "/vocab.json") || !exists(model + "/merges.txt")) {
+    std::printf("SKIP slow-files golden: %s has no vocab.json + merges.txt (set XENITHIUM_TOKENIZER_MODEL_TTS)\n", model.c_str());
+    return 0;
+  }
+  tx::Tokenizer tok;
+  std::string err;
+  const double t0 = now_s();
+  const bool ok = tok.load(model, err);
+  CHECK(ok, "slow files load: %s", err.c_str());
+  if (!ok) return 1;
+  std::printf("%s: slow files load %.3f s, vocab_size %d\n", model.c_str(), now_s() - t0, tok.vocab_size());
+  json::Value g;
+  if (!read_golden(golden_path, g)) return 1;
+  check_golden(tok, g);
+  CHECK(tok.token_id("<|im_start|>") == 151644 && tok.token_id("<|im_end|>") == 151645 && tok.token_id("<tts_pad>") == 151671 &&
+            tok.token_id("<tts_text_bos>") == 151672 && tok.is_special(151671) && !tok.is_special(tok.token_id("<tool_call>")),
+        "slow files: the TTS prompt's added ids (im_start 151644, im_end 151645, tts_pad 151671, tts_text_bos 151672)");
+
+  // Refusals, each in a scratch folder: another tokenizer class; a merges line that is not a pair.
+  const char *tmp = std::getenv("TMPDIR");
+  const std::filesystem::path dir = std::filesystem::path(tmp ? tmp : "/tmp") / ("xenithium-slow-files-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  auto attempt = [&](std::string_view cls, std::string_view merges) {
+    std::ofstream(dir / "tokenizer_config.json", std::ios::binary) << R"({"tokenizer_class": ")" << cls << R"("})";
+    std::ofstream(dir / "vocab.json", std::ios::binary) << "{}";
+    std::ofstream(dir / "merges.txt", std::ios::binary) << merges;
+    tx::Tokenizer other;
+    std::string e;
+    const bool loaded = other.load(dir.string(), e);
+    return loaded ? std::string("(loaded)") : e;
+  };
+  const std::string other_class = attempt("LlamaTokenizer", "a b\n"), bad_pair = attempt("Qwen2Tokenizer", "#version: 0.2\na b c\n");
+  CHECK(other_class.find("tokenizer_class 'LlamaTokenizer'") != std::string::npos, "slow files: another class is refused: %s", other_class.c_str());
+  CHECK(bad_pair.find("merges.txt:2: not a pair") != std::string::npos, "slow files: a malformed merges line is refused by line: %s", bad_pair.c_str());
+  std::filesystem::remove_all(dir);
+  return 0;
+}
+
+int run_model(const std::string &model, const std::string &golden_path, bool sp, bool flint = false) {
+  if (!exists(model + "/tokenizer.json")) {
+    std::printf("SKIP golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL%s)\n", model.c_str(), sp ? "_SP" : "");
+    return 0;
+  }
+  tx::Tokenizer tok;
+  std::string err;
+  {
+    tx::Tokenizer bad;
+    CHECK(!bad.load("/nonexistent-dir", err) && !err.empty(), "load refuses a missing file");
+  }
+  double t0 = now_s();
+  bool ok = tok.load(model, err);
+  double load_s = now_s() - t0;
+  CHECK(ok, "load: %s", err.c_str());
+  if (!ok) return 1;
+  std::printf("%s: load %.3f s, vocab_size %d\n", model.c_str(), load_s, tok.vocab_size());
+  json::Value g;
+  if (!read_golden(golden_path, g)) return 1;
+  check_golden(tok, g);
+  const json::Value *cases = g.get_array("cases");
 
   if (sp) test_detokenizer_sp(tok);
   else test_detokenizer(tok, flint);
@@ -677,6 +727,9 @@ int main() {
   rc |= run_glm(env_glm ? env_glm : models + "glm53-flash", golden("XENITHIUM_TOKENIZER_GOLDEN_GLM", "tokenizer_golden_glm53.json"));
   const char *env_ds = std::getenv("XENITHIUM_TOKENIZER_MODEL_DS");
   rc |= run_ds(env_ds ? env_ds : models + "ds41-flash", golden("XENITHIUM_TOKENIZER_GOLDEN_DS", "tokenizer_golden_ds41.json"));
+  // Qwen3-TTS: vocab.json + merges.txt only; XENITHIUM_TOKENIZER_MODEL_TTS overrides
+  const char *env_tts = std::getenv("XENITHIUM_TOKENIZER_MODEL_TTS");
+  rc |= run_slow_files(env_tts ? env_tts : models + "Qwen3-TTS-12Hz-1.7B-VoiceDesign", golden("XENITHIUM_TOKENIZER_GOLDEN_TTS", "tokenizer_golden_tts.json"));
   std::printf("tokenizer: %d checks, %d failed\n", g_checks, g_failures);
   return (g_failures || rc) ? 1 : 0;
 }

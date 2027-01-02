@@ -9,20 +9,17 @@
 
 namespace xenithium::model {
 
-// A file that is not a ranking at all, or a ranking cut short: empty (a power loss between the rename and the data
-// reaching the disk leaves that), a header or a body that ends early, another magic, a count that is not a finite
-// number >= 0. It carries no state of any model: the reader's caller may set it aside and start over. (A ranking of
-// another model's shape is a plain std::runtime_error: that file is someone's and is never overwritten.)
+// A ranking that holds nothing to lose: empty, all zeros or cut short (what a power loss can leave). Its reader may set
+// it aside and start over. Another magic or another model shape is someone's file: a plain std::runtime_error.
 struct RouteCountsDamaged : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// Throws RouteCountsDamaged on an unreadable, empty or torn file, std::runtime_error on another model shape.
+// Throws RouteCountsDamaged on an empty, zeroed or cut file, std::runtime_error on an unreadable one, another magic or
+// another model shape.
 std::vector<double> read_route_counts(const std::string &path, int layers, int experts);
-
-// Writes the file atomically and durably: the bytes go to `path`.tmp, are fsynced, the temporary is renamed over `path`
-// and the folder is fsynced, so after a crash or a power loss `path` is the old file or the new one, never an empty or
-// a torn one. Throws std::runtime_error (the old file stays, the temporary is removed).
+// Writes `path`.tmp, syncs it, renames it over `path` and syncs the folder: after a crash or a power loss `path` is the
+// old file or the new one. Throws std::runtime_error (the old file stays, the temporary is removed).
 void write_route_counts(const std::string &path, int layers, int experts, const std::vector<double> &counts);
 
 // The checkpoint's own static ranking: `model_dir`/hot-rank.xrc, when the folder has one that reads as this model's.

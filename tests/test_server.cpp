@@ -4,7 +4,6 @@
 // A small byte-level tokenizer.json is written to a temp dir, so the gate needs no checkpoint.
 #include <algorithm>
 #include <atomic>
-#include <future>
 #include <chrono>
 #include <array>
 #include <cmath>
@@ -706,6 +705,7 @@ class FakeModel final : public core::StepModel {
     return id;
   }
   int snap_save(int s) override {
+    if (!snap_savable(s)) ++snap_errors, ++errors;
     if (hist_.at(static_cast<size_t>(s)).size() % static_cast<size_t>(align) != 0) ++snap_errors, ++errors;
     int used = 0, id = -1;
     for (size_t i = 0; i < fsnaps.size(); ++i) {
@@ -718,17 +718,96 @@ class FakeModel final : public core::StepModel {
     ++saves;
     return id;
   }
+  // prefill_saves_only: a state decode steps wrote cannot be saved (StepModel::snap_savable)
+  bool prefill_saves_only = false;
+  std::map<int, size_t> prefill_end_;  // the slot's positions behind its last prefill call, restore or import
+  bool snap_savable(int s) const override {
+    const auto end = prefill_end_.find(s);
+    return !prefill_saves_only || (end != prefill_end_.end() && end->second == hist_.at(static_cast<size_t>(s)).size());
+  }
+  // Disk checkpoints (StepModel::snap_disk_*): the snapshot's tokens, then the drafter's rows behind them.
+  bool disk_snaps = false, disk_import_fails = false;
+  std::string snap_disk_key() const override { return disk_snaps ? "fake" : ""; }
+  size_t snap_disk_bytes(int, int64_t pos) const override { return static_cast<size_t>(pos) * 2 * sizeof(int32_t); }
+  bool snap_disk_export(int s, int id, int64_t pos, uint8_t *dst, size_t bytes) override {
+    const FSnap &f = fsnaps.at(static_cast<size_t>(id));
+    if (!f.used || f.slot != s || static_cast<int64_t>(f.hist.size()) != pos || bytes != snap_disk_bytes(s, pos) || !rows_match(s, f.hist)) ++errors, ++snap_errors;
+    std::vector<int32_t> drows = in_host(s) ? host_[static_cast<size_t>(s)].drows : drows_of(s);
+    drows.resize(f.hist.size(), -1);
+    std::memcpy(dst, f.hist.data(), bytes / 2);
+    std::memcpy(dst + bytes / 2, drows.data(), bytes / 2);
+    return true;
+  }
+  bool snap_disk_import(int s, int64_t pos, const uint8_t *src, size_t bytes) override {
+    if (disk_import_fails) return false;
+    if (bytes != snap_disk_bytes(s, pos) || (pool_pages > 0 && kv_held_tokens(s) < pos)) ++errors, ++snap_errors;
+    std::vector<int32_t> &h = hist_.at(static_cast<size_t>(s)), &d = drows_of(s);
+    h.resize(static_cast<size_t>(pos));
+    d.resize(static_cast<size_t>(pos));
+    std::memcpy(h.data(), src, bytes / 2);
+    std::memcpy(d.data(), src + bytes / 2, bytes / 2);
+    rows_of(s) = h;
+    begun_[static_cast<size_t>(s)] = true;
+    clean(s);
+    chk_.resize(hist_.size(), -1);
+    chk_[static_cast<size_t>(s)] = pos;
+    prefill_end_[s] = h.size();
+    return true;
+  }
   void snap_free(int id) override {
     if (id < 0 || id >= static_cast<int>(fsnaps.size()) || !fsnaps[static_cast<size_t>(id)].used) ++errors;
     else fsnaps[static_cast<size_t>(id)].used = false;
   }
   bool rows_match(int s, const std::vector<int32_t> &h) {
-    const auto &r = rows_of(s);
+    const HostSeq *moved = in_host(s) ? &host_[static_cast<size_t>(s)] : nullptr;
+    const auto &r = moved ? moved->rows : rows_of(s);
     if (r.size() < h.size()) return false;
     for (size_t p = 0; p < h.size(); ++p)
       if (r[p] != h[p]) return false;
     held_pages_.resize(hist_.size(), 0);
-    return pool_pages <= 0 || static_cast<size_t>(held_pages_[static_cast<size_t>(s)]) * kPage >= h.size();
+    const int held = moved ? moved->pages : held_pages_[static_cast<size_t>(s)];
+    return pool_pages <= 0 || static_cast<size_t>(held) * kPage >= h.size();
+  }
+  // Parked sequences in host memory (StepModel::kv_host_tokens): host_pages > 0 = pages of kPage tokens there. A move
+  // out takes the slot's rows with it, so a continuation without the move in finds none (an error).
+  struct HostSeq {
+    std::vector<int32_t> rows, drows;
+    int pages = 0;  // 0: not in host memory
+  };
+  int host_pages = 0, moves_out = 0, moves_in = 0;
+  std::vector<HostSeq> host_;
+  bool in_host(int s) const { return static_cast<size_t>(s) < host_.size() && host_[static_cast<size_t>(s)].pages > 0; }
+  int64_t kv_host_tokens() const override { return static_cast<int64_t>(host_pages) * kPage; }
+  int64_t kv_host_free_tokens() const override {
+    int held = 0;
+    for (const HostSeq &h : host_) held += h.pages;
+    return static_cast<int64_t>(host_pages - held) * kPage;
+  }
+  int64_t kv_host_held_tokens(int s) const override { return in_host(s) ? static_cast<int64_t>(host_[static_cast<size_t>(s)].pages) * kPage : 0; }
+  bool kv_move_out(int s, int64_t tokens) override {
+    host_.resize(hist_.size());
+    const int n = static_cast<int>((tokens + kPage - 1) / kPage);
+    if (in_host(s) || kv_held_tokens(s) < tokens || static_cast<int64_t>(rows_of(s).size()) < tokens) ++errors;
+    if (static_cast<int64_t>(n) * kPage > kv_host_free_tokens()) return false;
+    HostSeq moved{.rows = rows_of(s), .drows = drows_of(s), .pages = n};
+    moved.rows.resize(static_cast<size_t>(tokens));
+    moved.drows.resize(static_cast<size_t>(tokens), -1);
+    kv_release(s);
+    rows_of(s).clear();
+    drows_of(s).clear();
+    host_[static_cast<size_t>(s)] = std::move(moved);
+    ++moves_out;
+    return true;
+  }
+  void kv_move_in(int s, int64_t tokens) override {
+    if (!in_host(s) || kv_held_tokens(s) < tokens || static_cast<int64_t>(host_[static_cast<size_t>(s)].rows.size()) < tokens) {
+      ++errors;
+      return;
+    }
+    const HostSeq moved = std::exchange(host_[static_cast<size_t>(s)], {});
+    rows_of(s).assign(moved.rows.begin(), moved.rows.begin() + static_cast<std::ptrdiff_t>(tokens));
+    drows_of(s).assign(moved.drows.begin(), moved.drows.begin() + static_cast<std::ptrdiff_t>(tokens));
+    ++moves_in;
   }
   void snap_restore(int s, int id) override {
     const FSnap &f = fsnaps.at(static_cast<size_t>(id));
@@ -738,6 +817,7 @@ class FakeModel final : public core::StepModel {
     begun_[static_cast<size_t>(s)] = true;
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(s)] = static_cast<int64_t>(f.hist.size());
+    prefill_end_[s] = f.hist.size();
     clean(s);
     ++restores;
   }
@@ -754,18 +834,22 @@ class FakeModel final : public core::StepModel {
     const bool dst_pages = pool_pages <= 0 || static_cast<size_t>(held_pages_[static_cast<size_t>(dst)]) * kPage >= f.hist.size();
     if (!f.used || f.slot != src || dst == src || !rows_match(src, f.hist) || !dst_pages) ++errors, ++snap_errors;
     if (!tier_limits.empty() && tier_of(dst) != f.tier) ++errors, ++tier_misses;  // the engine set dst's tier at begin
-    rows_of(dst).assign(rows_of(src).begin(), rows_of(src).begin() + static_cast<std::ptrdiff_t>(std::min(rows_of(src).size(), f.hist.size())));
-    drows_of(dst).assign(drows_of(src).begin(), drows_of(src).begin() + static_cast<std::ptrdiff_t>(std::min(drows_of(src).size(), f.hist.size())));
+    const auto &src_rows = in_host(src) ? host_[static_cast<size_t>(src)].rows : rows_of(src);
+    const auto &src_drows = in_host(src) ? host_[static_cast<size_t>(src)].drows : drows_of(src);
+    rows_of(dst).assign(src_rows.begin(), src_rows.begin() + static_cast<std::ptrdiff_t>(std::min(src_rows.size(), f.hist.size())));
+    drows_of(dst).assign(src_drows.begin(), src_drows.begin() + static_cast<std::ptrdiff_t>(std::min(src_drows.size(), f.hist.size())));
     hist_.at(static_cast<size_t>(dst)) = f.hist;
     begun_[static_cast<size_t>(dst)] = true;
     clean(dst);
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(dst)] = static_cast<int64_t>(f.hist.size());
+    prefill_end_[dst] = f.hist.size();
     ++forks;
   }
   bool snap_live(int s) const override { return live_ok && !dirty(s); }
   void resume(int s) override {
     if (!live_ok || dirty(s)) ++errors, ++snap_errors;
+    if (in_host(s) || (pool_pages > 0 && rows_of(s).size() < hist_.at(static_cast<size_t>(s)).size())) ++errors, ++snap_errors;  // its KV is elsewhere
     begun_[static_cast<size_t>(s)] = true;
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(s)] = static_cast<int64_t>(hist_.at(static_cast<size_t>(s)).size());
@@ -845,6 +929,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void kv_release(int s) override {
+    if (static_cast<size_t>(s) < host_.size()) host_[static_cast<size_t>(s)] = {};
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
     held_pages_.at(static_cast<size_t>(s)) = 0;
@@ -884,6 +969,7 @@ class FakeModel final : public core::StepModel {
   }
   bool snap_prepin_done() const override { return prepin_done.load() >= prepin_total; }
   void kv_check(int s, size_t positions) {
+    if (in_host(s)) ++errors, ++kv_misses;  // a call or step on a sequence whose KV is in host memory
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
     if (positions > static_cast<size_t>(held_pages_.at(static_cast<size_t>(s))) * kPage) ++errors, ++kv_misses;
@@ -894,6 +980,7 @@ class FakeModel final : public core::StepModel {
   // call's parts, steps and verifies each count); fault_all: every one.
   std::set<int> faults;
   std::atomic<bool> fault_all{false};
+  bool fault_rushed = false;  // the next shared call run to its end mid-call (a member left it) is hit
   int calls = 0;
   std::array<core::WireTimeouts, 1> wire_counts{{{"fake", 0}}};
   std::span<const core::WireTimeouts> wire_timeouts() const override { return wire_counts; }
@@ -923,11 +1010,12 @@ class FakeModel final : public core::StepModel {
       write_drow(s, h.size() + static_cast<size_t>(j), j + 1 < n ? t[j + 1] : next);
     }
     h.insert(h.end(), t, t + n);
+    prefill_end_[s] = h.size();
     if (inside) capture_inside(s, p0);
     if (static_cast<int64_t>(h.size()) > cap_) ++errors;
     kv_check(s, h.size());
     tier_check(s, h.size());
-    pf_pick_ = pick_of(h);
+    pf_pick_ = pick_at(s, h);
     ++prefills;
     if (!many_quiet_ && (pf_us_fixed > 0 || pf_us_row > 0)) std::this_thread::sleep_for(std::chrono::microseconds(pf_us_fixed + pf_us_row * n));
     if (const int once = pf_us_once.exchange(0); once > 0) std::this_thread::sleep_for(std::chrono::microseconds(once));
@@ -958,6 +1046,8 @@ class FakeModel final : public core::StepModel {
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
   LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
+  bool long_parts = false;  // StepModel::prefill_long_parts: a long prompt's calls run in parts too
+  bool prefill_long_parts() const override { return long_parts; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0 || in_pend_) ++errors;
     pend_ = true;
@@ -973,7 +1063,10 @@ class FakeModel final : public core::StepModel {
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
-    if (!many_.empty() && pend_done_ > 0 && layers >= split_layers) ++merge_rushed;  // run to its end mid-call
+    if (!many_.empty() && pend_done_ > 0 && layers >= split_layers) {  // run to its end mid-call
+      ++merge_rushed;
+      if (std::exchange(fault_rushed, false)) faults.insert(calls + 1);
+    }
     pend_steps_ = steps;
     pend_done_ += layers;
     if (part_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(part_us));
@@ -1155,7 +1248,7 @@ class FakeModel final : public core::StepModel {
       }
     }
   }
-  int32_t prefill_pick() override { return pf_pick_; }
+  int32_t prefill_pick() override { return pf_pick_ & ~kHeld; }
   void prefill_logits(std::vector<float> &row) override {
     ++logits_calls;
     row_of(pf_pick_, row);
@@ -1227,7 +1320,7 @@ class FakeModel final : public core::StepModel {
       if (static_cast<int64_t>(h.size()) > cap_) ++errors;
       kv_check(slots[i], h.size());
       tier_check(slots[i], h.size());
-      picks_.push_back(pick_of(h));
+      picks_.push_back(pick_at(slots[i], h));
     }
     held_ = picks_;
     max_batch = std::max(max_batch, static_cast<int>(slots.size()));
@@ -1241,7 +1334,7 @@ class FakeModel final : public core::StepModel {
     fault(slots, false);
   }
   void picks(int rows, int32_t *out) override {
-    for (int i = 0; i < rows; ++i) out[i] = picks_.at(static_cast<size_t>(i));
+    for (int i = 0; i < rows; ++i) out[i] = picks_.at(static_cast<size_t>(i)) & ~kHeld;
   }
   void logits(int rows, std::vector<float> &out) override {
     ++logits_calls;
@@ -1254,7 +1347,7 @@ class FakeModel final : public core::StepModel {
       }
       return;
     }
-    for (int i = 0; i < rows; ++i) out[static_cast<size_t>(i) * static_cast<size_t>(vocab_) + static_cast<size_t>(picks_[static_cast<size_t>(i)])] = 8.0f;
+    for (int i = 0; i < rows; ++i) out[static_cast<size_t>(i) * static_cast<size_t>(vocab_) + static_cast<size_t>(picks_[static_cast<size_t>(i)] & ~kHeld)] = 8.0f;
   }
   // candidate rows. cand_T > 0 serves StepModel:logits_cands like the cards do: the vocabulary as
   // two "cards" (halves), each row's top T 16-column tiles per half by the tile maximum (ties: the lower tile), ascending,
@@ -1427,6 +1520,8 @@ class FakeModel final : public core::StepModel {
     for (const auto &g : segs) {
       for (int r = 0; r < g.rows; ++r) oov_rows += g.tokens[r] < 0 || g.tokens[r] >= vocab_;
       if (g.rows > seg_rows_max()) ++errors;
+      if (holds(g.slot))
+        for (int r = 1; r < g.rows; ++r) denied_drafts += g.tokens[r] >= 0 && g.tokens[r] < vocab_ && is_denied(g.tokens[r]);
       max_seg_rows = std::max(max_seg_rows, g.rows);
       if (uneq && g.rows < sr && (g.rows == 1 || classes || conf_d > 0) && (b2 == 0 || g.rows == b2)) b2 = g.rows;
       else if (g.rows != sr || b2 > 0) ++errors;
@@ -1443,7 +1538,7 @@ class FakeModel final : public core::StepModel {
           for (int x = r; x >= 0 && anc.size() <= static_cast<size_t>(g.rows); x = x == 0 ? -1 : par[static_cast<size_t>(x)]) anc.insert(anc.begin(), x);
           auto hh = h;
           for (int x : anc) hh.push_back(g.tokens[x]);
-          picks_.push_back(pick_of(hh));
+          picks_.push_back(pick_at(g.slot, hh));
         }
         pending_.push_back({g.slot, std::vector<int32_t>(g.tokens, g.tokens + g.rows)});
         pending_par_.push_back(par);
@@ -1456,7 +1551,7 @@ class FakeModel final : public core::StepModel {
       for (int k = 0; k < g.rows; ++k) {
         write_row(g.slot, h.size(), g.tokens[k]);
         h.push_back(g.tokens[k]);
-        picks_.push_back(pick_of(h));
+        picks_.push_back(pick_at(g.slot, h));
       }
       pending_.push_back({g.slot, std::vector<int32_t>(g.tokens, g.tokens + g.rows)});
       pending_par_.push_back({});
@@ -1525,12 +1620,18 @@ class FakeModel final : public core::StepModel {
   int max_spec_rows = 0, two_by_two = 0, full_verifies = 0;
   // drafts never right; a verify sleeps verify_us + verify_us_row per row; spec_cost the same shape
   bool all_wrong = false;
+  bool clean_drafts = false;  // the drafter proposes no denied id
   bool foreign_drafts = false;  // every other draft is an id outside the vocabulary (a broken drafter)
   int oov_rows = 0;  // verify rows outside the vocabulary (an image id drafted: the real embedding reads past its table)
   int copy_period = 0;  // > 0: the pick repeats the token copy_period back (output that copies its prompt: lookup drafting)
   int verify_us = 0, verify_us_row = 0, one_row_verifies = 0, verifies = 0;
   double spec_cost(int n, int rows) const override { return verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * n * rows : 0; }
   int accepts = 0;
+  // The expert exchange as the engine sees it: why it has none (empty: it has), and the last pause asked for.
+  std::string exchange_missing = "off in the test";
+  std::atomic<int> exchange_paused{-1};
+  std::string expert_exchange_missing() const override { return exchange_missing; }
+  void pause_expert_exchange(bool paused) override { exchange_paused = paused; }
   // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call)
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
@@ -1552,8 +1653,33 @@ class FakeModel final : public core::StepModel {
     for (int32_t v : h) x = (x ^ static_cast<uint64_t>(v)) * 1099511628211ull;
     return static_cast<int32_t>(1 + x % static_cast<uint64_t>(vocab_ - 1));
   }
+  // StepModel::deny_tokens: a held slot's row keeps -inf at the denied ids and its pick is the next id allowed. Its picks
+  // carry kHeld until they leave the model. The drafts stay pick_of's: a drafter does not know the set.
+  static constexpr int32_t kHeld = 1 << 30;
+  std::vector<uint64_t> denied;
+  std::vector<bool> slot_held;
+  bool holds(int s) const { return static_cast<size_t>(s) < slot_held.size() && slot_held[static_cast<size_t>(s)]; }
+ public:
+  int denied_drafts = 0;  // denied ids proposed to a held slot's step
+  bool deny_tokens(std::span<const uint64_t> bits) override { return denied.assign(bits.begin(), bits.end()), true; }
+  void deny_slot(int s, bool on) override { slot_held.resize(hist_.size()), slot_held[static_cast<size_t>(s)] = on; }
+  bool is_denied(int32_t t) const { return (denied[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1; }
+
+ private:
+  int32_t pick_at(int s, const std::vector<int32_t> &h) const {
+    int32_t t = pick_of(h);
+    if (denied.empty() || !holds(s)) return t;
+    while (is_denied(t)) t = (t + 1) % vocab_;
+    return t | kHeld;
+  }
   std::vector<int32_t> held_;  // the picks of the rows the "head" holds (row_logprobs)
   void row_of(int32_t p, std::vector<float> &row) const {
+    if (p & kHeld) {
+      row_of(p & ~kHeld, row);
+      for (int32_t t = 0; t < vocab_; ++t)
+        if (is_denied(t)) row[static_cast<size_t>(t)] = -std::numeric_limits<float>::infinity();
+      return;
+    }
     row.assign(static_cast<size_t>(vocab_), 0.0f);
     if (rich) {
       for (int i = 0; i < vocab_; ++i) {
@@ -1634,6 +1760,7 @@ class FakeModel final : public core::StepModel {
     for (int k = 0; k < n; ++k) {
       int32_t x = pick_of(h);
       if (all_wrong || (h.size() * 7 + static_cast<size_t>(k)) % 5 == 0) x = 1 + (x % (vocab_ - 1));  // a wrong draft
+      while (clean_drafts && !denied.empty() && is_denied(x)) x = 1 + (x % (vocab_ - 1));
       if (foreign_drafts && k % 2 == 1) x = vocab_ + k;
       d.push_back(x);
       h.push_back(x);
@@ -1690,7 +1817,8 @@ void test_cands() {
     float presence = 0;
   };
   const std::vector<Cfg> cfgs = {{0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.95f, 0.0f, 32}, {1.3f, 0.9f, 0.05f, 5}, {0.5f, 1.0f, 0.0f, 1},
-                                 {1.0f, 0.8f, 0.0f, 0},  {0.8f, 1.0f, 0.0f, 20, 3}, {0.9f, 1.0f, 0.0f, 20, -1, 0.5f}};
+                                 {1.0f, 0.8f, 0.0f, 0},  {0.8f, 1.0f, 0.0f, 20, 3}, {0.9f, 1.0f, 0.0f, 20, -1, 0.5f},
+                                 {1.0f, 1.0f, 0.0f, 33}, {1.0f, 0.95f, 0.0f, 64}};
   for (int depth : {0, 3}) {
     std::vector<std::map<uint64_t, std::vector<int32_t>>> out(2);
     std::vector<int> calls(2), full(2);
@@ -1698,7 +1826,7 @@ void test_cands() {
       FakeModel fm(1, 4096, 16, V);
       fm.rich = true;
       fm.depth = depth;
-      fm.cand_T = v ? 32 : 0;
+      fm.cand_T = v ? 64 : 0;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
@@ -1728,8 +1856,8 @@ void test_cands() {
       full[static_cast<size_t>(v)] = fm.logits_calls;
       expect(fm.errors == 0, "cands: no model misuse (depth " + std::to_string(depth) + (v ? ", candidates)" : ", full rows)"));
     }
-    expect(out[0].size() == 21 && out[0] == out[1],
-           "cands: 21 seeded sampled requests (top_k 1-32, top_p, min_p, nothing-finite rows) == the full-row path, depth " + std::to_string(depth));
+    expect(out[0].size() == 27 && out[0] == out[1],
+           "cands: 27 seeded sampled requests (top_k 1-64, top_p, min_p, nothing-finite rows) == the full-row path, depth " + std::to_string(depth));
     expect(calls[0] == 0 && calls[1] > 0 && full[1] < full[0],
            "cands: the candidate path served the eligible steps (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
                std::to_string(full[1]) + "), depth " + std::to_string(depth));
@@ -1844,10 +1972,10 @@ int cands_of(const std::vector<float> &row, int V, int T, std::vector<int32_t> &
 // engine with a constraint on candidate rows == on full rows (greedy and sampled, plain and speculative steps, a
 // constraint that waits for a token first), and serves those steps from the candidates.
 void test_masked_cands() {
-  const int V = 4096, T = 32;
-  {
+  const int V = 4096;
+  for (const int T : {32, 64}) {
     std::mt19937_64 rng(42);
-    int exact = 0, total = 0, wrong = 0, exact_sel = 0;
+    int exact = 0, total = 0, wrong = 0, exact_sel = 0, undecided = 0;
     std::string first;
     std::vector<float> row(static_cast<size_t>(V));
     std::vector<int32_t> ids, fid;
@@ -1873,7 +2001,7 @@ void test_masked_cands() {
       core::SamplingParams p;
       const int sk = (it / 24) % 5;
       p.temperature = sk == 0 ? 0.0f : sk == 1 ? 0.7f : 1.1f;
-      p.top_k = sk == 0 ? 0 : sk == 2 ? 1 : sk == 3 ? 32 : 20;
+      p.top_k = sk == 0 ? 0 : sk == 2 ? 1 : sk == 3 ? T : 20;
       p.top_p = sk == 4 ? 0.8f : 1.0f;
       p.min_p = sk == 1 ? 0.05f : 0.0f;
       p.has_seed = true;
@@ -1897,6 +2025,8 @@ void test_masked_cands() {
               if (first.empty()) first = "selected: row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
             }
           }
+        } else {
+          ++undecided;
         }
       }
       const int n = cands_of(row, V, T, ids, vals);
@@ -1910,15 +2040,15 @@ void test_masked_cands() {
         if (first.empty()) first = "row " + std::to_string(it) + " mask " + std::to_string(mk) + " settings " + std::to_string(sk) + ": full " + std::to_string(a) + " cands " + std::to_string(b);
       }
     }
-    expect(wrong == 0 && exact > total / 5 && exact_sel > exact,
-           "masked cands: every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
-               " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
+    expect(wrong == 0 && exact > total / 5 && exact_sel > exact && undecided == 0,
+           "masked cands (T " + std::to_string(T) + "): every draw called exact == the masked full row's (" + std::to_string(exact) + " exact of " + std::to_string(total) +
+               " rows; tiles selected under the mask: " + std::to_string(exact_sel) + " exact, " + std::to_string(undecided) + " undecided; " + std::to_string(wrong) + " differ)" + (first.empty() ? "" : ": " + first));
   }
   struct Cfg {
     float t, top_p, min_p;
     int top_k;
   };
-  const std::vector<Cfg> cfgs = {{0.0f, 1.0f, 0.0f, 0}, {0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.9f, 0.0f, 32}, {0.6f, 1.0f, 0.05f, 1}};
+  const std::vector<Cfg> cfgs = {{0.0f, 1.0f, 0.0f, 0}, {0.7f, 1.0f, 0.0f, 20}, {1.0f, 0.9f, 0.0f, 32}, {0.6f, 1.0f, 0.05f, 1}, {1.0f, 0.95f, 0.0f, 64}};
   const std::vector<int> densities = {500, 30, 0};
   for (int depth : {0, 3}) {
     // the token the waiting constraints wait for: the 8th of an unconstrained run of the first request
@@ -1948,7 +2078,7 @@ void test_masked_cands() {
       FakeModel fm(1, 4096, 16, V);
       fm.rich = true;
       fm.depth = depth;
-      fm.cand_T = v ? T : 0;
+      fm.cand_T = v ? 64 : 0;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
@@ -2627,6 +2757,94 @@ void test_grammar_draft_pick() {
              std::to_string(s3.grammar_trimmed_drafts) + " of " + std::to_string(s3.grammar_rejected_drafts) + " dropped nodes)");
 }
 
+// Requests held to the model's denied ids (SamplingParams::deny_tokens) beside free ones, on slots both use in turn and a
+// pool that preempts: no denied id comes out of a held request, and every output is the one without drafts, whoever
+// proposes them (chains, trees, the lookup), greedy, sampled, with log-probs and under a grammar.
+void test_denied_tokens() {
+  const int V = 4096, N = 12;
+  std::vector<uint64_t> bits(V / 64, 0);
+  for (int t = 3; t < V; t += 3) bits[static_cast<size_t>(t) >> 6] |= uint64_t{1} << (t & 63);
+  const auto held = [](uint64_t id) { return id % 3 != 0; };
+  struct Out {
+    std::map<uint64_t, std::vector<int32_t>> toks;
+    core::Stats st;
+    int errors = 0, leaks = 0, free_hits = 0, lp_leaks = 0, denied_drafts = 0;
+  };
+  auto run = [&](int depth, bool tree, int lookup, bool cands, int pool, bool deny) {
+    FakeModel fm(4, 4096, 16, V);
+    fm.rows_max = 16;
+    fm.rich = true;
+    fm.depth = depth;
+    fm.tree = tree;
+    fm.cand_T = cands ? 32 : 0;
+    fm.pool_pages = pool;
+    fm.copy_period = lookup ? 64 : 0;  // the whole prompt below: the output copies it from its first token
+    fm.all_wrong = fm.clean_drafts = lookup > 0;  // the lookup leads, and a denied draft is then its own
+    fm.deny_tokens(bits);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.adaptive_depth = false;
+    bc.lookup = lookup;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    // the lookup drafts a step only when every request in it has a proposal: one request alone
+    const int n = lookup ? 1 : N;
+    for (uint64_t id = 1; id <= static_cast<uint64_t>(n); ++id) {
+      core::SamplingParams p;
+      p.temperature = id % 2 ? 0.0f : 0.8f;
+      if (id % 4 == 0) p.top_k = 20;
+      p.has_seed = true;
+      p.seed = 300 + id;
+      p.max_tokens = 60;
+      p.ignore_eos = true;
+      if (id == 5 || id == 8) p.logprobs = 3;
+      if (id == 7 || id == 10) p.constraint = std::make_shared<HashMaskSpec>(V, 300, -1);
+      p.deny_tokens = deny && held(id);
+      std::vector<int32_t> prompt = prompt_of(static_cast<int>(id), 20 + static_cast<int>(id));
+      if (lookup) {  // a text of ids that occur once, every 13th a denied one (no step width is a divisor): the lookup drafts those from the prompt
+        prompt.resize(64);
+        for (size_t k = 0; k < prompt.size(); ++k) prompt[k] = static_cast<int32_t>(300 * id + 3 * k + (k % 13 == 12 ? 0 : 1));
+      }
+      e.submit(id, prompt, p);
+    }
+    c.wait(n, 60);
+    Out o;
+    o.st = e.stats();
+    e.stop();
+    o.toks = c.toks;
+    o.errors = fm.errors;
+    o.denied_drafts = fm.denied_drafts;
+    for (const auto &[id, toks] : o.toks)
+      for (const int32_t t : toks) (held(id) ? o.leaks : o.free_hits) += fm.is_denied(t);
+    for (const auto &[id, lps] : c.lp)
+      for (const auto &lp : lps)
+        for (const auto &[t, v] : lp.top) o.lp_leaks += held(id) && fm.is_denied(t) && std::isfinite(v);
+    return o;
+  };
+  const auto plain = run(0, false, 0, false, 0, true), open = run(0, false, 0, false, 0, false);
+  expect(plain.toks.size() == N && plain.leaks == 0 && plain.lp_leaks == 0 && plain.free_hits > 0 && open.leaks > 0,
+         "denied tokens: none from a held request (" + std::to_string(open.leaks) + " without the set), the free ones beside it still pick them (" + std::to_string(plain.free_hits) + ")");
+  bool free_equal = true;
+  for (uint64_t id = 3; id <= N; id += 3) free_equal &= plain.toks.at(id) == open.toks.at(id);
+  expect(free_equal, "denied tokens: a free request's output is the one without the set");
+  struct Case {
+    const char *name;
+    Out out;
+  };
+  const Case cases[] = {{"chains", run(3, false, 0, false, 0, true)}, {"trees", run(7, true, 0, false, 0, true)},
+                        {"candidate rows", run(3, false, 0, true, 0, true)}, {"preemption", run(3, false, 0, false, 30, true)}};
+  for (const auto &[name, o] : cases)
+    expect(o.toks == plain.toks && o.errors == 0 && o.leaks == 0 && o.lp_leaks == 0 && o.st.spec_accepted_tokens > 0 && o.denied_drafts > 0, std::string("denied tokens: ") + name + " == without drafts, none emitted");
+  expect(cases[3].out.st.preemptions > 0, "denied tokens: the small pool preempted");
+  const auto lookup = run(3, false, 4, false, 0, true);
+  std::vector<int32_t> copy;  // its prompt again, the next id where the text holds a denied one
+  for (int k = 0; k < 60; ++k) copy.push_back(300 + 3 * k + 1);
+  expect(lookup.errors == 0 && lookup.toks.at(1) == copy && lookup.st.lookup_steps > 0 && lookup.denied_drafts > 0,
+         "denied tokens: the lookup drafts them from the prompt (" + std::to_string(lookup.denied_drafts) + " times), no held request emits one");
+}
+
 // A drafter's candidates outside the vocabulary: the picks skip them (a mask has no bit there), no verify row gets one,
 // and the output stays plain decoding's.
 void test_foreign_draft_cands() {
@@ -2830,23 +3048,63 @@ void test_grammar_checker() {
          "grammar checker: one that cannot start says so (" + n.err + "; " + m.err + ")");
 }
 
-// tool_grammar and constraint_in_prompt reach the chat request from /v1/responses and /v1/messages.
+// An object's rules together: an additional property never takes a declared name, and anyOf / oneOf beside properties is
+// joined with them.
+void test_schema_objects(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  struct Case {
+    const char *schema;
+    std::vector<const char *> good, bad;
+  };
+  const std::vector<Case> cases = {
+      {R"({"type":"object","properties":{"id":{"type":"integer"},"b":{"type":"string"}},"required":["id","b"],"additionalProperties":true})",
+       {R"({"id":1,"b":"x"})", R"({"id":1,"b":"x","c":[1]})", R"({"i":0,"id":1,"b":"x"})", R"({"idx":0,"id":1,"b":"x"})"},
+       {R"({"id":"wrong","id":1,"b":"x"})", R"({"id":1,"b":2})", R"({"b":"x","id":1,"b":"x"})"}},
+      {R"({"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"],"anyOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"b":{"type":"integer"}},"required":["b"]}]})",
+       {R"({"kind":"k","a":1})", R"({"kind":"k","b":1})"},
+       {R"({"a":1})", R"({"kind":"k"})"}},
+      {R"({"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"],"oneOf":[{"$ref":"#/$defs/A"},{"properties":{"kind":{"const":"b"}}}],"$defs":{"A":{"type":"object","properties":{"kind":{"const":"a"},"n":{"type":"integer"}},"required":["n"]}}})",
+       {R"({"kind":"a","n":1})", R"({"kind":"b"})"},
+       {R"({"kind":"a"})", R"({"kind":"c"})"}},
+      {R"({"type":"object","anyOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"b":{"type":"integer"}},"required":["b"]}]})", {R"({"a":1})", R"({"b":1})"}, {"{}"}}};
+  for (const Case &c : cases) {
+    json::Value s;
+    json::parse(c.schema, s);
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    std::string wrong = spec ? "" : "compile: " + err;
+    const auto takes = [&](const char *doc) {
+      const auto w = text::walk_constraint(*spec, tok.encode(doc));
+      return w.first_rejected < 0 && w.complete;
+    };
+    for (const char *doc : c.good)
+      if (spec && !takes(doc)) wrong += std::string(" refused ") + doc;
+    for (const char *doc : c.bad)
+      if (spec && takes(doc)) wrong += std::string(" took ") + doc;
+    expect(wrong.empty(), std::string("structured output: ") + c.schema + (wrong.empty() ? "" : ":" + wrong));
+  }
+}
+
+// tool_grammar, constraint_in_prompt and cjk_mask reach the chat request from /v1/responses and /v1/messages.
 void test_structured_fields_pass() {
   std::string err, param;
   json::Value req, chat;
   std::vector<std::string> left_out;
-  const std::string fields = "\"tool_grammar\":\"strict\",\"constraint_in_prompt\":false";
+  const std::string fields = "\"tool_grammar\":\"strict\",\"constraint_in_prompt\":false,\"cjk_mask\":false";
   const auto passed = [&] {
     const std::string *g = chat.get_string("tool_grammar");
     const json::Value *n = chat.get("constraint_in_prompt");
-    return g && *g == "strict" && n && n->is_bool() && !n->b;
+    const json::Value *m = chat.get("cjk_mask");
+    return g && *g == "strict" && n && n->is_bool() && !n->b && m && m->is_bool() && !m->b;
   };
   json::parse("{\"input\":\"x\"," + fields + "}", req, &err);
   const bool responses = xenithium::server::responses::to_chat(req, chat, err, param, &left_out) && passed();
   chat = {};
   json::parse("{\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," + fields + "}", req, &err);
   const bool messages = xenithium::server::messages::to_chat(req, chat, err, param, true) && passed();
-  expect(responses && messages, "server: tool_grammar and constraint_in_prompt pass through /v1/responses and /v1/messages");
+  expect(responses && messages, "server: tool_grammar, constraint_in_prompt and cjk_mask pass through /v1/responses and /v1/messages");
 }
 
 // Constrained requests verify draft trees (each walked row under the mask its path left): == plain decoding, with and
@@ -4766,6 +5024,65 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     }
     expect(cases, label + ": a pattern's dead ends are refused at the byte that leads there (maxLength, a backslash after the last character / mid-UTF-8)");
   }
+  // one anyOf branch per tool (the schema of tool_choice "required"): every branch is offered, or the list is refused
+  for (const int tools : {32, 33, 256, 257}) {
+    std::string branches;
+    for (int i = 0; i < tools; ++i)
+      branches += std::string(i ? "," : "") + R"({"properties":{"name":{"type":"string","enum":["tool_)" + std::to_string(i) + R"("]}},"required":["name"]})";
+    json::Value s;
+    json::parse(R"({"type":"array","items":{"type":"object","anyOf":[)" + branches + "]}}", s);
+    std::string err;
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    if (tools > 256) {
+      expect(!spec && err.find("anyOf") != std::string::npos, label + ": anyOf with " + std::to_string(tools) + " alternatives is refused with a reason");
+      continue;
+    }
+    int offered = 0;
+    for (int i = 0; spec && i < tools; ++i) {
+      const auto r = text::walk_constraint(*spec, tok.encode(R"([{"name":"tool_)" + std::to_string(i) + R"("}])"));
+      offered += r.first_rejected < 0 && r.complete;
+    }
+    expect(offered == tools, label + ": every one of " + std::to_string(tools) + " anyOf alternatives is offered (" + std::to_string(offered) + ")" + (spec ? "" : ": " + err));
+  }
+  // nested lists multiply: n objects, each with a name of n constants under a common prefix, keep n x n alternatives open.
+  // All are offered, or the constraint fails with the reason; none is dropped unsaid
+  for (const int n : {20, 32, 33}) {
+    std::string outer;
+    for (int i = 0; i < n; ++i) {
+      std::string names;
+      for (int j = 0; j < n; ++j) names += std::string(j ? "," : "") + R"({"const":"tool_)" + std::to_string(i) + "_" + std::to_string(j) + "\"}";
+      outer += std::string(i ? "," : "") + R"({"type":"object","properties":{"name":{"anyOf":[)" + names + R"(]}},"required":["name"]})";
+    }
+    json::Value s;
+    json::parse("{\"anyOf\":[" + outer + "]}", s);
+    std::string err;
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    const std::string what = label + ": nested anyOf, " + std::to_string(n) + " x " + std::to_string(n);
+    expect(spec != nullptr, what + " compiles " + err);
+    if (!spec) continue;
+    if (n * n > 1024) {
+      auto c = spec->start();
+      for (const int32_t id : tok.encode(R"({"name":"tool_)")) c->accept(id);
+      const bool unconstrained = !c->allowed();
+      expect(unconstrained && c->failed() && c->failure().find("1024") != std::string::npos, what + ": too many open at once, the constraint fails naming the limit");
+      continue;
+    }
+    int offered = 0;
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j) {
+        const auto r = text::walk_constraint(*spec, tok.encode(R"({"name":"tool_)" + std::to_string(i) + "_" + std::to_string(j) + R"("})"));
+        offered += r.first_rejected < 0 && r.complete;
+      }
+    expect(offered == n * n, what + ": every name is offered (" + std::to_string(offered) + ")");
+  }
+  // a $ref that reaches itself before any value starts would be followed forever
+  for (const char *text : {R"({"$ref":"#"})", R"({"anyOf":[{"$ref":"#"},{"type":"null"}]})",
+                           R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"type":"array","items":{"$ref":"#/$defs/a"}})"}) {
+    json::Value s;
+    json::parse(text, s);
+    std::string err;
+    expect(!text::compile_json_constraint(s, false, cv, -1, err) && err.find("$ref") != std::string::npos, label + ": refused with a reason: " + text);
+  }
   {  // whitespace runs are capped (a greedy model cannot stall on spaces)
     json::Value s;
     json::parse(R"({"type":"object"})", s);
@@ -5520,6 +5837,43 @@ void jf_replay() {
   }
 }
 
+// minLength / maxLength: a long string does not take a mask per character, and the bounds still hold to the character.
+void test_schema_lengths(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto cv = text::ConstraintVocab::build(tok, kVocab, {tok.token_id("<|im_end|>")});
+  const auto compiled = [&](const std::string &schema) {
+    json::Value s;
+    json::parse(schema, s);
+    return text::compile_json_constraint(s, false, cv, -1, err);
+  };
+  for (const char *bounds : {R"("minLength":1)", R"("maxLength":2000)", R"("minLength":3,"maxLength":900)"}) {
+    const auto spec = compiled(std::string(R"({"type":"object","properties":{"fact":{"type":"string",)") + bounds + R"(}},"required":["fact"]})");
+    const auto w = spec ? text::walk_constraint(*spec, tok.encode("{\"fact\":\"" + std::string(600, 'a') + "\"}")) : text::WalkResult{};
+    expect(spec && w.first_rejected < 0 && w.complete && w.masks_computed <= 30,
+           std::string("structured output: a string of 600 characters with ") + bounds + " takes a few masks (" + std::to_string(w.masks_computed) + ")");
+  }
+  struct Bound {
+    const char *schema;
+    int min, max;
+  };
+  for (const Bound &b : {Bound{R"({"type":"string","minLength":3,"maxLength":40})", 3, 40}, {R"({"type":"string","minLength":20})", 20, 1000}, {R"({"type":"string","maxLength":5})", 0, 5}}) {
+    const auto spec = compiled(b.schema);
+    int wrong = spec ? -1 : 0;
+    for (int n = 0; spec && n <= 60 && wrong < 0; ++n) {
+      std::string s = "\"";
+      for (int i = 0; i < n; ++i) s += i % 2 ? "\u00e9" : "b";
+      const auto w = text::walk_constraint(*spec, tok.encode(s + "\""));
+      if ((n >= b.min && n <= b.max) != (w.first_rejected < 0 && w.complete)) wrong = n;
+    }
+    expect(wrong < 0, std::string("structured output: lengths 0 to 60 under ") + b.schema + (wrong < 0 ? "" : ": wrong at " + std::to_string(wrong)));
+  }
+  const auto items = compiled(R"({"type":"array","items":{"type":"integer"},"minItems":2})");
+  expect(items && !text::walk_constraint(*items, tok.encode("[1]")).complete && text::walk_constraint(*items, tok.encode("[1,2,3,4,5]")).complete,
+         "structured output: minItems without maxItems");
+}
+
 void test_constraint(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -5880,10 +6234,10 @@ struct RecEngine final : core::Engine {
   core::StubEngine &stub;
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
-  std::vector<bool> cjk;                                       // each submit's SamplingParams::cjk_mask
   std::vector<bool> spec;                                      // each submit's SamplingParams::speculative
   std::vector<core::SamplingParams> sampling;                  // each submit's whole SamplingParams
   core::SteerParams steer;  // the last request's
+  bool deny_tokens = false;  // the last request's
   std::vector<int32_t> heads;  // prefix_head
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
@@ -5891,10 +6245,10 @@ struct RecEngine final : core::Engine {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
-      cjk.push_back(p.cjk_mask);
       spec.push_back(p.speculative);
       sampling.push_back(p);
       steer = p.steer;
+      deny_tokens = p.deny_tokens;
       heads.push_back(p.prefix_head);
     }
     stub.submit(id, std::move(prompt), p);
@@ -6914,6 +7268,57 @@ void test_responses_codex_calls(const std::string &tokdir) {
   expect(res.status == 200 && calls_of(done) == want && custom_delta == "text(1)" && function_delta == "{\"ms\": 5}" && !ev.empty() &&
              ev.back().first == "response.completed",
          "server: /v1/responses stream: custom input and function arguments deltas, done items (" + calls_of(done) + ")");
+  std::string sent, completed;
+  const auto ids = [](const json::Value &it) { return *it.get_string("call_id") + " " + *it.get_string("id") + ";"; };
+  for (const json::Value *it : done) sent += ids(*it);
+  if (const json::Value *resp = ev.empty() ? nullptr : ev.back().second.get_object("response"))
+    if (const json::Value *out = resp->get_array("output"))
+      for (const auto &it : out->arr)
+        if (it.get_string("type") && it.get_string("type")->ends_with("_call")) completed += ids(it);
+  expect(!sent.empty() && sent == completed, "server: /v1/responses stream: response.completed repeats the streamed call ids (" + sent + " / " + completed + ")");
+}
+
+// tool_choice required over tools that each define an "Item" (one in the older spelling), and one whose schema refers to itself:
+// every call is held to its own tool's schema.
+void test_required_defs(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  int st = 0;
+  post(r.base + "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"chat_template_kwargs":{"enable_thinking":false},"tool_choice":"required","tools":[
+    {"type":"function","function":{"name":"buy","parameters":{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],"$defs":{"Item":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]}}}}},
+    {"type":"function","function":{"name":"note","parameters":{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],"$defs":{"Item":{"type":"object","properties":{"text":{"type":"integer"}},"required":["text"]}}}}}]})", &st);
+  const auto constraint = [&] {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return rec.sampling.empty() ? nullptr : rec.sampling.back().constraint;
+  };
+  const auto takes = [&](const char *doc) {
+    const auto spec = constraint();
+    if (!spec) return false;
+    const auto w = text::walk_constraint(*spec, tok.encode(doc));
+    return w.first_rejected < 0 && w.complete;
+  };
+  expect(st == 200 && takes(R"([{"name":"buy","parameters":{"item":{"sku":"a"}}}])") && !takes(R"([{"name":"buy","parameters":{"item":{"text":1}}}])") &&
+             takes(R"([{"name":"note","parameters":{"item":{"text":1}}}])") && !takes(R"([{"name":"note","parameters":{"item":{"sku":"a"}}}])"),
+         "server: tool_choice required, two tools with a $defs of the same name: each call follows its own");
+  post(r.base + "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"chat_template_kwargs":{"enable_thinking":false},"tool_choice":"required","tools":[
+    {"type":"function","function":{"name":"old","parameters":{"type":"object","properties":{"item":{"$ref":"#/definitions/Item"}},"required":["item"],"definitions":{"Item":{"type":"boolean"}}}}},
+    {"type":"function","function":{"name":"tree","parameters":{"type":"object","properties":{"v":{"type":"integer"},"child":{"$ref":"#"}},"required":["v"]}}}]})", &st);
+  expect(st == 200 && takes(R"([{"name":"old","parameters":{"item":true}}])") && takes(R"([{"name":"tree","parameters":{"v":1,"child":{"v":2}}}])"),
+         "server: tool_choice required, definitions are found and \"#\" is the tool's own schema (" + std::to_string(st) + ")");
 }
 
 // POST /v1/messages (the Anthropic Messages API over the chat path) and /v1/messages/count_tokens. The block -> message
@@ -7312,6 +7717,60 @@ void test_chat_special_markup() {
   });
 }
 
+// Muse's template states a reasoning effort in every prompt, xhigh when none is given. With thinking off the prompt states
+// the lowest, whatever switched it off and whatever effort came along, unless the request has tools; with thinking on the
+// request's effort stands.
+void test_muse_effort_thinking_off() {
+  const std::string tokdir = write_tokenizer_dir(true);
+  std::ofstream(std::filesystem::path(tokdir) / "chat_template.jinja")
+      << "{{ reasoning_effort | default('xhigh', true) }}|{% for m in messages %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}";
+  text::Tokenizer tok;
+  std::string err, note;
+  const bool loaded = tok.load(tokdir, err);
+  const auto chat = text::open_chat_format("muse_glimmer", tokdir, "jinja", &note);
+  std::filesystem::remove_all(tokdir);
+  expect(loaded && chat != nullptr, "server: Muse effort: tokenizer and template (" + err + note + ")");
+  if (!loaded || !chat) return;
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.arch = "muse_glimmer"; });
+  const struct {
+    const char *fields, *effort;
+  } cases[] = {
+      {"", "xhigh"},
+      {",\"reasoning_effort\":\"high\"", "high"},
+      {",\"enable_thinking\":false", "low"},
+      {",\"thinking\":{\"type\":\"disabled\"}", "low"},
+      {",\"chat_template_kwargs\":{\"enable_thinking\":false}", "low"},
+      {",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"none\"}", "low"},
+      {",\"reasoning_effort\":\"none\"", "low"},
+      {",\"enable_thinking\":false,\"tools\":null", "low"},
+      {",\"enable_thinking\":false,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"now\",\"parameters\":{\"type\":\"object\"}}}]", "xhigh"},
+  };
+  for (const auto &cs : cases) {
+    int status = 0;
+    post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":4" + std::string(cs.fields) + "}", &status);
+    std::string prompt;
+    {
+      std::lock_guard<std::mutex> lk(rec.mu);
+      if (!rec.got.empty())
+        for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+    }
+    expect(status == 200 && prompt.starts_with(std::string(cs.effort) + "|"),
+           "server: Muse, request {" + std::string(cs.fields) + " } states effort " + cs.effort + " (status " + std::to_string(status) + ", prompt \"" +
+               prompt.substr(0, 40) + "\")");
+  }
+}
+
 // --thinking: a chat request that chooses neither enable_thinking nor reasoning_effort (absent or null) gets the
 // launch's default; one that chooses either keeps its own choice, so on qwen4 an effort never meets a conflicting
 // default. Each case's prompt equals the prompt of a request that states the expected choice itself.
@@ -7547,6 +8006,32 @@ void test_cached_usage(const std::string &tokdir) {
   }
 }
 
+// n with a seed: every draw is a function of the seed and the position, so each choice needs a seed of its own.
+void test_seed_per_choice(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  int st = 0;
+  post(r.base + "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"n":3,"seed":42})", &st);
+  std::lock_guard<std::mutex> lk(rec.mu);
+  std::set<uint64_t> seeds;
+  for (const auto &p : rec.sampling) seeds.insert(p.seed);
+  expect(st == 200 && rec.sampling.size() == 3 && seeds.size() == 3 && rec.sampling[0].seed == 42, "server: n 3 with a seed: three seeds, the first as sent");
+}
+
 // A prompt longer than the window with no max_tokens is a context-length error, not "max_tokens must be at least 1":
 // the default (the room left) is negative there. A sent max_tokens < 1 is still the max_tokens error.
 void test_context_error(const std::string &tokdir) {
@@ -7618,6 +8103,60 @@ void test_context_error(const std::string &tokdir) {
              (pt && ct ? std::to_string(static_cast<long long>(pt->num)) + "+" + std::to_string(static_cast<long long>(ct->num)) : std::string("?")) + ")");
   r.srv->stop();
   r.th.join();
+}
+
+// Which requests the Chinese character mask holds (Config::cjk_mask): the request's cjk_mask, the three defaults, the last
+// user message, an output format that holds Han; without the setting the field is checked and not used.
+void test_cjk_mask_route(const std::string &tokdir) {
+  using Mask = xenithium::server::Config::CjkMask;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  struct Ask {
+    const char *path, *body;
+    int want;  // 1 held, 0 free, 400 refused
+  };
+  const auto check = [&](std::optional<Mask> mode, const char *name, std::initializer_list<Ask> asks) {
+    core::StubEngine stub(sc);
+    RecEngine rec(stub);
+    Running r;
+    start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &c) { c.cjk_mask = mode; });
+    for (const Ask &a : asks) {
+      int st = 0;
+      post(r.base + a.path, std::string("{\"max_tokens\":2,") + a.body + "}", &st);
+      std::lock_guard<std::mutex> lk(rec.mu);
+      expect(a.want == 400 ? st == 400 : st == 200 && rec.deny_tokens == (a.want == 1), std::string("cjk mask, ") + name + ": " + a.body + " -> " + std::to_string(a.want));
+    }
+  };
+  const char *chat_path = "/v1/chat/completions", *plain_path = "/v1/completions";
+  const char *english = R"("messages":[{"role":"user","content":"Hello"}])";
+  const char *own_no = R"("cjk_mask":false,"messages":[{"role":"user","content":"Hello"}])";
+  const char *own_yes = R"("cjk_mask":true,"messages":[{"role":"user","content":"Write it in Chinese"}])";
+  const char *han_format = R"("messages":[{"role":"user","content":"Hello"}],"guided_choice":["正面","负面"])";
+  check(Mask::automatic, "auto",
+        {{chat_path, english, 1},
+         {chat_path, R"("messages":[{"role":"user","content":"Преведи го на японски"}])", 0},
+         {chat_path, R"("messages":[{"role":"system","content":"用中文"},{"role":"user","content":"用中文"},{"role":"assistant","content":"好"},{"role":"user","content":"Hello"}])", 1},
+         {chat_path, R"("messages":[{"role":"user","content":[{"type":"text","text":"Hello"},{"type":"text","text":"用中文"}]}])", 0},
+         {chat_path, own_no, 0},
+         {chat_path, own_yes, 1},
+         {chat_path, han_format, 0},
+         {chat_path, R"("messages":[{"role":"user","content":"Hello"}],"guided_choice":["good","bad"])", 1},
+         {chat_path, R"("cjk_mask":true,"messages":[{"role":"user","content":"Hello"}],"guided_choice":["正面"])", 400},
+         {chat_path, R"("cjk_mask":"maybe","messages":[{"role":"user","content":"Hello"}])", 400},
+         {plain_path, R"("prompt":"Hello")", 1},
+         {plain_path, R"("prompt":"你好")", 0}});
+  check(Mask::on, "on", {{chat_path, R"("messages":[{"role":"user","content":"用中文"}])", 1}, {chat_path, own_no, 0}, {chat_path, han_format, 0}});
+  check(Mask::off, "off", {{chat_path, english, 0}, {chat_path, own_yes, 1}});
+  check(std::nullopt, "no mask", {{chat_path, english, 0}, {chat_path, own_yes, 0}, {chat_path, R"("cjk_mask":"maybe","messages":[{"role":"user","content":"Hello"}])", 400}});
 }
 
 void test_prefix_mark(const std::string &tokdir, const char *format = "qwen38") {
@@ -7791,23 +8330,18 @@ void test_health_readiness(const std::string &tokdir) {
 // The Han mask's server half (text/han_mask over HTTP): the per-request flag, the launch default, the auto rule on the chat
 // turns and the prompt tokens, the Responses field, the checks that hold with the mask off, the metrics.
 void test_cjk_mask(const std::string &tokdir) {
-  namespace han = xenithium::text::han;
+  using Mask = xenithium::server::Config::CjkMask;
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(tokdir, err)) return;
   const auto chat = text::open_chat_format("qwen38");
-  const auto set = std::make_shared<const han::Mask>(han::build(tok, tok.vocab_size()));
-  // the byte-level test vocabulary holds one token per byte: the leads E4..E9 are cut leads of Han (E3 and EF stay open)
-  expect(set->counts.masked == 6 && set->denied(0xE4) && set->denied(0xE9) && !set->denied(0xE3) && !set->denied(0xEF) && !set->denied('a'),
-         "cjk mask: the byte-level vocabulary denies the six Han leads (" + std::to_string(set->counts.masked) + ")");
-
   struct Setup {
     core::StubConfig sc;
     std::unique_ptr<core::StubEngine> stub;
     std::unique_ptr<RecEngine> rec;
     Running r;
   };
-  auto launch = [&](Setup &s, bool on, han::Mode mode) {
+  auto launch = [&](Setup &s, bool on, Mask mode) {
     s.sc.model.name = "test-model";
     s.sc.model.max_model_len = 4096;
     s.sc.script = tok.encode("The answer is 4.");
@@ -7817,9 +8351,9 @@ void test_cjk_mask(const std::string &tokdir) {
     s.stub = std::make_unique<core::StubEngine>(s.sc);
     s.rec = std::make_unique<RecEngine>(*s.stub);
     start_server(s.r, *s.rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &c) {
-      c.cjk_mask = on;
-      c.cjk_mask_default = mode;
-      if (on) c.cjk_mask_set = set;
+      if (!on) return;
+      c.cjk_mask = mode;
+      c.cjk_mask_denied_ids = 6;
     });
   };
   auto chat_body = [](const std::string &user, const std::string &extra = "") {
@@ -7833,17 +8367,17 @@ void test_cjk_mask(const std::string &tokdir) {
     size_t before;
     {
       std::lock_guard<std::mutex> lk(s.rec->mu);
-      before = s.rec->cjk.size();
+      before = s.rec->sampling.size();
     }
     post(s.r.base + path, body, &status);
     std::lock_guard<std::mutex> lk(s.rec->mu);
-    return s.rec->cjk.size() == before + 1 ? static_cast<int>(s.rec->cjk.back()) : -1;
+    return s.rec->sampling.size() == before + 1 ? static_cast<int>(s.rec->sampling.back().deny_tokens) : -1;
   };
   const std::string bg = "Здравей, как си?", zh = "用中文解释", asked = "Напиши го на китайски", en_ask = "Please translate this into Chinese.";
 
   {  // auto (the launch default)
     Setup s;
-    launch(s, true, han::Mode::automatic);
+    launch(s, true, Mask::automatic);
     int st = 0;
     expect(ask(s, "/v1/chat/completions", chat_body(bg), st) == 1 && st == 200, "cjk mask: auto, a Bulgarian turn is masked");
     expect(ask(s, "/v1/chat/completions", chat_body("What is a hash table?"), st) == 1, "cjk mask: auto, an English turn is masked");
@@ -7896,14 +8430,14 @@ void test_cjk_mask(const std::string &tokdir) {
                ask(s, "/v1/chat/completions", chat_body("What is the Chinese character for water?"), st) == 0,
            "cjk mask: auto, an ask for Japanese, a turn in kana and a question for a character are not masked");
     const std::string labels = "\"guided_choice\":[\"正面\",\"负面\"]";
-    expect(ask(s, "/v1/chat/completions", chat_body("Classify: good", labels), st) == 0 && ask(s, "/v1/chat/completions", chat_body("Classify: good", labels + ",\"cjk_mask\":true"), st) == 1,
-           "cjk mask: auto, a format that holds Han is not masked; the request's own flag still wins");
+    expect(ask(s, "/v1/chat/completions", chat_body("Classify: good", labels), st) == 0 && ask(s, "/v1/chat/completions", chat_body("Classify: good", labels + ",\"cjk_mask\":true"), st) == -1 && st == 400,
+           "cjk mask: auto, a format that holds Han is not masked; with the request's own true it is refused");
     expect(count_of("xenithium:cjk_mask_denied_ids{model_name=\"test-model\"}") == 6, "cjk mask: /metrics reports the denied ids");
   }
   {  // the launch default on / off
     Setup s_on, s_off;
-    launch(s_on, true, han::Mode::on);
-    launch(s_off, true, han::Mode::off);
+    launch(s_on, true, Mask::on);
+    launch(s_off, true, Mask::off);
     int st = 0;
     expect(ask(s_on, "/v1/chat/completions", chat_body(zh), st) == 1 && ask(s_on, "/v1/chat/completions", chat_body(asked), st) == 1, "cjk mask: default on masks a Han turn and an ask");
     expect(ask(s_on, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":false"), st) == 0, "cjk mask: default on, the request's false wins");
@@ -7915,7 +8449,7 @@ void test_cjk_mask(const std::string &tokdir) {
   }
   {  // off at the launch: the field is checked, nothing is resolved, no series
     Setup s;
-    launch(s, false, han::Mode::automatic);
+    launch(s, false, Mask::automatic);
     int st = 0;
     expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":true"), st) == 0 && st == 200, "cjk mask: master off, a request's true is ignored");
     expect(ask(s, "/v1/chat/completions", chat_body(bg), st) == 0, "cjk mask: master off, no request is masked");
@@ -8742,12 +9276,13 @@ void test_wire_timeouts() {
     bool ok = false, next_ok = false;
   };
   struct Setup {
-    int pool = 128, depth = 0, split = 0, merge = 1;
+    int pool = 128, depth = 0, split = 0, merge = 1, host = 0;
     bool prefix = false, all = false;
   };
   auto run = [&](const Setup &u, std::set<int> faults) {
     FakeModel fm(4, 256, u.split > 0 ? 128 : 16, V);
     fm.pool_pages = u.pool;
+    fm.host_pages = u.host;
     fm.depth = u.depth;
     fm.split_layers = u.split;
     fm.merge_max = u.merge;
@@ -8798,9 +9333,11 @@ void test_wire_timeouts() {
              {"whole calls, prefix cache", {.depth = depth, .prefix = true}},
              {"shared calls in parts", {.depth = depth, .split = 4, .merge = 4}},
              {"shared calls in parts, prefix cache", {.depth = depth, .split = 4, .merge = 4, .prefix = true}},
-             {"parts beside steps", {.depth = depth, .split = 4}}}) {
+             {"parts beside steps", {.depth = depth, .split = 4}},
+             {"others paused in host memory", {.pool = 26, .depth = depth, .host = 256, .prefix = true}}}) {
       const std::string tag = std::string("expired waits (") + (depth ? "drafter, " : "") + name + "): ";
       const Out ref = run(u, {});
+      if (u.host > 0) expect(ref.st.preemptions_paused > 0, tag + std::to_string(ref.st.preemptions_paused) + " requests paused");
       bool same = true;
       int bad = 0;
       for (int at = 1; at <= 40; ++at) {  // one call each, whichever it is
@@ -8811,6 +9348,60 @@ void test_wire_timeouts() {
       const Out many = run(u, {2, 9, 30, 31, 47});
       expect(complete(many) && many.toks == ref.toks, tag + "five calls hit, two in a row: every output is the same");
     }
+  for (const int depth : {0, 3}) {  // a member of a shared call is cancelled, the call runs to its end for the others, and a wait expires there
+    FakeModel fm(5, 1024, 256, V);
+    fm.pool_pages = 512;
+    fm.depth = depth;
+    fm.split_layers = 64;
+    fm.merge_max = 8;
+    fm.fault_rushed = true;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_merge = 8;
+    bc.prefill_part_ms = 1e-6;  // every call beside decoding in parts of one layer
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 900;
+    e.submit(1, prompt_of(0, 6), p);
+    fm.step_hold.arm();
+    bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
+    p.max_tokens = 10;
+    for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+    fm.part_hold.arm();
+    fm.step_hold.release();
+    held = held && fm.part_hold.wait_held(std::chrono::seconds(10));
+    e.cancel(3);
+    fm.part_hold.release();
+    {
+      std::unique_lock<std::mutex> lk(c.mu);
+      c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return c.fin.count(2) && c.fin.count(4); });
+    }
+    const core::Stats st = e.stats();
+    e.cancel(1);
+    e.stop();
+    const auto alone = [&](int seed, int len) {
+      FakeModel f1(1, 1024, 256, V);
+      core::BatchConfig b1;
+      b1.eos_ids = {0};
+      b1.log_interval_s = 0;
+      core::BatchEngine e1(f1, b1);
+      Collect c1;
+      e1.start(&c1);
+      e1.submit(1, prompt_of(seed, len), p);
+      c1.wait(1);
+      e1.stop();
+      return c1.toks[1];
+    };
+    const bool same = c.toks[2] == alone(30, 60) && c.toks[4] == alone(32, 100);
+    expect(held && fm.merge_rushed == 1 && fm.errors == 0 && st.wire_recomputed == 2 && same,
+           "expired waits: in a shared call that ends early for a cancelled member (depth " + std::to_string(depth) + "): the others are computed again before their next call (" +
+               std::to_string(st.wire_recomputed) + " requests, " + std::to_string(fm.errors) + " calls on a lost slot, tokens " + (same ? "equal" : "differ") + ")");
+  }
   {  // only the failed call's requests: one prompt call beside three running answers
     FakeModel fm(4, 256, 64, V);
     fm.pool_pages = 128;
@@ -8849,6 +9440,307 @@ void test_wire_timeouts() {
     }
     expect(o.ok && err > 0 && err + same == N && o.errors == 0, "expired waits, no KV pool: " + std::to_string(err) + " request(s) end with an error, the other " + std::to_string(same) + " are the same");
   }
+}
+
+// Parked sequences in host memory (StepModel::kv_move_out / kv_move_in): six chats take turns over a pool that holds
+// about two of them. With room in host memory every turn continues its own chat as over a pool that holds them all;
+// without it the evicted chats are read again; the replies are the same everywhere.
+void test_kv_host_pool() {
+  constexpr int kChats = 6, kTurns = 4, kWholePool = 1024, kSmallPool = 96;  // pages of FakeModel::kPage tokens
+  struct Run {
+    std::vector<std::vector<int32_t>> replies;
+    core::Stats st;
+    int errors = 0, moves_out = 0, moves_in = 0;
+    bool ok = true;
+  };
+  auto run = [&](int pool_pages, int host_pages, bool live, int depth) {
+    FakeModel fm(kChats + 2, 2048, 16, kVocab);
+    fm.rows_max = kChats + 2;  // the engine runs no more slots than a step has rows: a slot per chat and two spare
+    fm.pool_pages = pool_pages, fm.host_pages = host_pages, fm.snap_cap = 64, fm.depth = depth;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_live = live;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 20;
+    Run r;
+    std::vector<std::vector<int32_t>> chats;
+    for (int k = 0; k < kChats; ++k) chats.push_back(prompt_of(k, 200));
+    uint64_t id = 0;
+    auto ask = [&](const std::vector<int32_t> &prompt) {
+      e.submit(++id, prompt, p);
+      r.ok &= c.wait(static_cast<size_t>(id), 30);
+      std::lock_guard<std::mutex> lk(c.mu);
+      r.replies.push_back(c.toks[id]);
+      return r.replies.back();
+    };
+    for (int turn = 0; turn < kTurns; ++turn) {
+      for (int k = 0; k < kChats; ++k) {
+        std::vector<int32_t> &chat = chats[static_cast<size_t>(k)];
+        const std::vector<int32_t> reply = ask(chat);
+        chat.insert(chat.end(), reply.begin(), reply.end());
+        const std::vector<int32_t> next = prompt_of(100 + kChats * turn + k, 17);
+        chat.insert(chat.end(), next.begin(), next.end());
+      }
+      if (turn > 0) continue;
+      // another chat from the head of chat 0, which is in host memory by now: a copy into another slot
+      std::vector<int32_t> branch = prompt_of(0, 100);
+      const std::vector<int32_t> tail = prompt_of(77, 60);
+      branch.insert(branch.end(), tail.begin(), tail.end());
+      ask(branch);
+    }
+    r.st = e.stats();
+    e.stop();
+    r.errors = fm.errors, r.moves_out = fm.moves_out, r.moves_in = fm.moves_in;
+    return r;
+  };
+  for (const bool live : {false, true})
+    for (const int depth : {0, 3}) {
+      const std::string name = std::string("kv host pool, ") + (live ? "live resumes" : "snapshots") + ", depth " + std::to_string(depth) + ": ";
+      const Run whole = run(kWholePool, 0, live, depth), dropped = run(kSmallPool, 0, live, depth), moved = run(kSmallPool, kWholePool, live, depth),
+                tight = run(kSmallPool, kSmallPool, live, depth);
+      expect(whole.ok && dropped.ok && moved.ok && tight.ok && whole.errors + dropped.errors + moved.errors + tight.errors == 0,
+             name + "every request ends, no model misuse");
+      expect(dropped.replies == whole.replies && moved.replies == whole.replies && tight.replies == whole.replies, name + "the replies are the same");
+      expect(moved.st.prefix_hits == whole.st.prefix_hits && dropped.st.prefix_hits < whole.st.prefix_hits,
+             name + "every turn continues as over a pool that holds them all (" + std::to_string(moved.st.prefix_hits) + " prompt tokens; dropped: " +
+                 std::to_string(dropped.st.prefix_hits) + ")");
+      expect(moved.moves_out > 0 && moved.moves_in > 0 && moved.st.kv_host_moves_out == static_cast<uint64_t>(moved.moves_out) && moved.st.kv_host_drops == 0,
+             name + "moved out and back, none dropped");
+      expect(moved.st.prefix_forks > 0 && moved.st.kv_host_moves_in > static_cast<uint64_t>(moved.moves_in), name + "a fork reads its source in host memory");
+      expect(tight.st.kv_host_drops > 0 && tight.st.kv_host_used_tokens <= tight.st.kv_host_tokens, name + "a full host pool drops its oldest sequences");
+      expect(dropped.st.kv_host_moves_out == 0 && dropped.st.kv_host_tokens == 0, name + "no host pool, no moves");
+    }
+}
+
+// What `body` writes to stderr (the engine's log).
+template <class Body>
+std::string stderr_of(Body &&body) {
+  std::FILE *file = std::tmpfile();
+  if (!file) return {};
+  std::fflush(stderr);
+  const int saved = ::dup(STDERR_FILENO);
+  ::dup2(::fileno(file), STDERR_FILENO);
+  body();
+  std::fflush(stderr);
+  ::dup2(saved, STDERR_FILENO);
+  ::close(saved);
+  std::rewind(file);
+  std::string text;
+  for (int ch = 0; (ch = std::fgetc(file)) != EOF;) text.push_back(static_cast<char>(ch));
+  std::fclose(file);
+  return text;
+}
+
+// Disk checkpoints (BatchConfig::prefix_disk_dir) across a restart: a second engine over a fresh model continues what the
+// first one wrote, and every reply is the one of a run without a cache.
+void test_prefix_disk_tier() {
+  namespace fs = std::filesystem;
+  constexpr int kPrompt = 100;  // tokens
+  const fs::path base = fs::temp_directory_path() / ("xen-test-prefix-disk-tier-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  using Prompts = std::vector<std::vector<int32_t>>;
+  struct Run {
+    Prompts replies;
+    core::Stats st;
+    bool ok = true;
+  };
+  // the prompts one after the other on a fresh engine; its checkpoints are on disk when this returns
+  auto run = [&](FakeModel &fm, const std::string &dir, const Prompts &prompts, bool live, std::optional<double> cap_gib = std::nullopt) {
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_disk_gib = cap_gib;
+    bc.prefix_cache = !dir.empty();
+    bc.prefix_live = live;
+    bc.prefix_disk_dir = dir;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 12;
+    Run r;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      e.submit(i + 1, prompts[i], p);
+      r.ok &= c.wait(i + 1, 30);
+      std::lock_guard<std::mutex> lk(c.mu);
+      r.replies.push_back(c.toks[i + 1]);
+    }
+    r.st = e.stats();
+    e.stop();
+    return r;
+  };
+  auto model = [](bool disk) {
+    auto fm = std::make_unique<FakeModel>(1, 2048, 16, kVocab);
+    fm->snap_cap = 16, fm->disk_snaps = disk;
+    return fm;
+  };
+  auto cold = [&](const Prompts &prompts) { return run(*model(false), "", prompts, false).replies; };
+  auto then = [](std::vector<int32_t> a, const std::vector<int32_t> &b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+  };
+  auto files = [](const fs::path &dir) { return std::ranges::count_if(fs::directory_iterator(dir), [](const auto &f) { return f.path().extension() == ".bin"; }); };
+  const std::vector<int32_t> first = prompt_of(0, kPrompt), more = prompt_of(5, 30);
+
+  {
+    const std::string dir = (base / "restart").string();
+    const auto before = model(true), after = model(true);
+    const Run wrote = run(*before, dir, {first}, false);
+    const Prompts next = {then(then(first, wrote.replies[0]), more)};
+    const Run read = run(*after, dir, next, false);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 1 && read.st.prefix_hits == kPrompt && read.replies == cold(next),
+           "prefix disk tier: after a restart the next turn continues from disk (" + std::to_string(read.st.prefix_hits) + " tokens), the same reply");
+  }
+  {  // a checkpoint over the cap is not written, and the log says so without a debug switch
+    const std::string dir = (base / "small-cap").string();
+    constexpr double kCapGib = 200.0 / (1ull << 30);  // 200 bytes: under the 800 of the prompt's state
+    const auto fm = model(true);
+    Run r;
+    const std::string log = stderr_of([&] { r = run(*fm, dir, {first}, false, kCapGib); });
+    expect(r.ok && files(dir) == 0 && log.find("a prompt of 100 tokens is not kept") != std::string::npos && log.find("XEN_PREFIX_CACHE_DISK_GIB") != std::string::npos,
+           "prefix disk tier: a checkpoint over the cap is refused, and the log names the prompt and the setting");
+  }
+  {  // image ids are numbered anew by every server: the same ids name another image after a restart
+    const std::string dir = (base / "images").string();
+    std::vector<int32_t> with_image = first;
+    for (int i = 20; i < 30; ++i) with_image[static_cast<size_t>(i)] = kVocab + i;
+    const auto before = model(true), after = model(true);
+    const Run wrote = run(*before, dir, {with_image}, false), read = run(*after, dir, {then(with_image, more)}, false);
+    expect(wrote.ok && read.ok && files(dir) == 0 && read.st.prefix_disk_restores == 0, "prefix disk tier: a prompt with an image is not kept on disk");
+  }
+  for (const bool prefill_only : {false, true}) {  // the finished reply's state, where the model can save it
+    const std::string dir = (base / ("live-" + std::to_string(prefill_only))).string(), name = std::string("prefix disk tier, live resumes, ") +
+                            (prefill_only ? "saves only behind a prefill: " : "saves after any step: ");
+    const auto before = model(true), after = model(true);
+    before->prefill_saves_only = after->prefill_saves_only = prefill_only;
+    const Run wrote = run(*before, dir, {first}, true);
+    const Run read = run(*after, dir, {then(then(first, wrote.replies[0]), more)}, true);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 1 && (read.st.prefix_hits > kPrompt) == !prefill_only,
+           name + std::to_string(read.st.prefix_hits) + " tokens from disk, no model misuse");
+  }
+  {  // the only slot holds a shorter prefix in RAM; restoring the longer one from disk fails after the slot was cleared
+    const std::string dir = (base / "unreadable").string();
+    const auto before = model(true), after = model(true);
+    after->disk_import_fails = true;
+    std::vector<int32_t> shorter(first.begin(), first.begin() + 60);
+    shorter.push_back(first[60] + 1);
+    const Prompts next = {shorter, then(first, more)};
+    const Run wrote = run(*before, dir, {first}, false), read = run(*after, dir, next, false);
+    expect(wrote.ok && read.ok && before->errors + after->errors == 0 && read.st.prefix_disk_restores == 0 && read.replies == cold(next),
+           "prefix disk tier: a checkpoint that does not restore leaves the request to the other slots or a full read");
+  }
+  fs::remove_all(base);
+}
+
+// Preempted requests in host memory: a pool too small for the running requests moves the youngest one's KV out, and it
+// continues on its slot where it stopped. Every output == the request alone, and with room for all of them no prompt or
+// output token is computed twice; a small host pool pauses some and recomputes the others.
+void test_kv_preempt_to_host() {
+  constexpr int kRequests = 8, kSlots = 4, kSmallPool = 40, kRoomyHost = 256, kTightHost = 20;  // pages of FakeModel::kPage tokens
+  constexpr int kPromptTokens[kRequests] = {5, 40, 17, 90, 3, 61, 120, 33};
+  struct Setup {
+    int slots = kSlots, pool_pages = kSmallPool, host_pages = 0, depth = 0, split_layers = 0;
+    bool sampled = false;
+  };
+  struct Run {
+    std::map<uint64_t, std::vector<int32_t>> replies;
+    core::Stats st;
+    int errors = 0, moves_out = 0, moves_in = 0, aborts = 0;
+    bool ok = false;
+  };
+  auto run = [&](const Setup &u) {
+    FakeModel fm(u.slots, 256, 16, kVocab);
+    fm.pool_pages = u.pool_pages, fm.host_pages = u.host_pages, fm.snap_cap = 64, fm.depth = u.depth, fm.split_layers = u.split_layers;
+    fm.long_parts = u.split_layers > 0;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    if (u.split_layers > 0) bc.prefill_part_ms = 0.001;  // every prompt call beside a decode step runs in parts
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < kRequests; ++i) {
+      core::SamplingParams p;
+      p.temperature = u.sampled ? 0.8f : 0.0f;
+      p.has_seed = u.sampled;
+      p.seed = 7 + static_cast<uint64_t>(i);
+      p.ignore_eos = true;
+      p.max_tokens = 60 + 11 * i;
+      e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, kPromptTokens[i]), p);
+    }
+    Run r;
+    r.ok = c.wait(kRequests, 60);
+    e.stop();
+    r.replies = c.toks, r.st = e.stats();
+    r.errors = fm.errors, r.moves_out = fm.moves_out, r.moves_in = fm.moves_in, r.aborts = fm.split_aborts;
+    return r;
+  };
+  const Setup setups[] = {{}, {.sampled = true}, {.depth = 3}, {.split_layers = 4}, {.depth = 3, .split_layers = 4}};
+  int split_aborts = 0;
+  for (const Setup &u : setups) {
+    const std::string name = "kv preempt to host (depth " + std::to_string(u.depth) + (u.sampled ? ", sampled" : "") + (u.split_layers > 0 ? ", split calls" : "") + "): ";
+    auto with = [&](int slots, int pool_pages, int host_pages) {
+      Setup v = u;
+      v.slots = slots, v.pool_pages = pool_pages, v.host_pages = host_pages;
+      return run(v);
+    };
+    const Run alone = with(1, 0, 0), recomputed = with(kSlots, kSmallPool, 0), paused = with(kSlots, kSmallPool, kRoomyHost), tight = with(kSlots, kSmallPool, kTightHost);
+    expect(alone.ok && recomputed.ok && paused.ok && tight.ok && alone.errors + recomputed.errors + paused.errors + tight.errors == 0,
+           name + "every request ends, no step on a sequence in host memory");
+    expect(recomputed.replies == alone.replies && paused.replies == alone.replies && tight.replies == alone.replies, name + "every output == the request alone");
+    expect(paused.st.preemptions_paused > 0 && recomputed.st.preemptions > 0 && recomputed.st.preemptions_paused == 0,
+           name + std::to_string(paused.st.preemptions_paused) + " of " + std::to_string(paused.st.preemptions) + " preemptions paused; without a host pool none of " +
+               std::to_string(recomputed.st.preemptions));
+    if (u.split_layers > 0) split_aborts += recomputed.aborts;
+    // (a request preempted before its first prompt row has nothing to move: it is admitted again)
+    expect(paused.aborts == 0 && paused.st.prompt_tokens_computed == alone.st.prompt_tokens_computed &&
+               recomputed.st.prompt_tokens_computed > alone.st.prompt_tokens_computed,
+           name + "nothing is computed twice (" + std::to_string(paused.st.prompt_tokens_computed) + " prompt rows; recomputed: " +
+               std::to_string(recomputed.st.prompt_tokens_computed) + "), no prefill call dropped");
+    expect(paused.st.kv_host_moves_out == static_cast<uint64_t>(paused.moves_out) && paused.moves_in > 0 && paused.st.prompt_tokens == alone.st.prompt_tokens &&
+               paused.st.ttft.count == kRequests && paused.st.running == 0 && paused.st.waiting == 0,
+           name + "stats: the moves, one prompt and one TTFT sample per request, nothing left");
+  }
+  expect(split_aborts > 0, "kv preempt to host: the split cases preempt inside a prefill call (without a host pool " + std::to_string(split_aborts) + " calls dropped)");
+}
+
+// Cancels of running and paused requests: each ends once, and a paused one's slot and host pages serve later requests.
+void test_kv_preempt_to_host_cancel() {
+  constexpr int kRequests = 6;
+  FakeModel fm(4, 256, 16, kVocab);
+  fm.pool_pages = 40, fm.host_pages = 256, fm.snap_cap = 64, fm.step_us = 200;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.ignore_eos = true;
+  p.max_tokens = 1000;
+  for (int i = 0; i < kRequests; ++i) e.submit(static_cast<uint64_t>(50 + i), prompt_of(i, 30), p);
+  for (int ms = 0; ms < 5000 && e.stats().preemptions_paused == 0; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const uint64_t paused = e.stats().preemptions_paused;
+  for (int i = 0; i < kRequests; ++i) e.cancel(static_cast<uint64_t>(50 + i));
+  const bool ended = c.wait(kRequests, 20);
+  p.max_tokens = 20;
+  for (int i = 0; i < kRequests; ++i) e.submit(static_cast<uint64_t>(80 + i), prompt_of(20 + i, 100), p);
+  const bool served = c.wait(2 * kRequests, 20);
+  e.stop();
+  const core::Stats st = e.stats();
+  expect(paused > 0 && ended && served && fm.errors == 0 && st.running == 0 && st.waiting == 0,
+         "kv preempt to host: cancels end running and paused requests (" + std::to_string(paused) + " paused), the slots serve the next ones");
 }
 
 void test_kv_pool() {
@@ -9738,6 +10630,73 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// Long prompts beside a decoding stream, read by a model whose calls cost far more than their rows. The stall budget
+// cannot buy more than its fewest rows per call (the fixed cost alone is over it), and seeing only such calls its cost
+// fit never learns that longer ones are cheaper per row. With StepModel::prefill_long_parts the calls stay whole chunks,
+// run in parts of whole layers with a decode step between them, and the tokens are the same.
+void test_long_prompt_parts() {
+  constexpr int kChunk = 256, kPrompt = 1000, kFloorRows = 64;
+  constexpr double kStallMs = 10;
+  struct Reading {
+    std::vector<int> calls{};  // the long prompts' rows per call
+    std::vector<int32_t> first{}, second{};
+    int begins = 0, parts = 0, steps_between = 0, errors = 0;
+  };
+  auto read = [&](bool long_parts) {
+    FakeModel fm(3, 8192, kChunk, kVocab);
+    fm.split_layers = 8;
+    fm.step_us = 1000;
+    fm.pf_us_fixed = 30000;  // three times the stall budget before the first row
+    fm.pf_us_row = 20;
+    fm.long_parts = long_parts;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = kStallMs;
+    bc.prefill_part_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.ignore_eos = true;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along, on slot 0
+    for (int w = 0; w < 5000; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 4;
+    e.submit(2, prompt_of(21, kPrompt), p);
+    e.submit(3, prompt_of(22, kPrompt), p);
+    c.wait(2, 30);
+    e.cancel(1);
+    c.wait(3, 30);
+    e.stop();
+    Reading r{.first = c.toks[2], .second = c.toks[3], .begins = fm.split_begins, .parts = fm.split_parts, .steps_between = fm.steps_between_parts, .errors = fm.errors};
+    for (const auto &call : fm.pf_log)
+      if (call.slot != 0) r.calls.push_back(call.n);
+    return r;
+  };
+  const Reading budget = read(false), whole = read(true);
+  const auto most = [](const Reading &r) { return r.calls.empty() ? 0 : *std::max_element(r.calls.begin(), r.calls.end()); };
+  const auto rows = [](const Reading &r) { return std::accumulate(r.calls.begin(), r.calls.end(), 0); };
+  std::printf("  long prompts beside a stream: stall budget %zu calls of up to %d rows; in parts %zu calls of up to %d rows, %d parts, %d steps between\n", budget.calls.size(),
+              most(budget), whole.calls.size(), most(whole), whole.parts, whole.steps_between);
+  expect(budget.errors == 0 && whole.errors == 0 && rows(budget) == 2 * kPrompt && rows(whole) == 2 * kPrompt, "long prompts: every row is read once, no slot misuse");
+  expect(most(budget) == kFloorRows && budget.begins == 0, "long prompts: a fixed cost over the stall budget keeps every call at its fewest rows");
+  expect(most(whole) == kChunk && whole.calls.size() == 2 * ((kPrompt + kChunk - 1) / kChunk), "long prompts: with long parts every call is a whole chunk or the prompt's rest");
+  expect(whole.parts >= 2 * whole.begins && whole.steps_between >= whole.parts - whole.begins, "long prompts: a decode step between the parts of every call");
+  expect(budget.first.size() == 4 && whole.first == budget.first && whole.second == budget.second, "long prompts: the same tokens either way");
+}
+
 // A short prompt's call beside decoding streams: parts of prefill_part_ms while the steps are shorter, parts of about
 // one decode step once the steps are longer (each part costs the new request a step; the decoders lose the call's
 // time either way).
@@ -10592,6 +11551,255 @@ void test_loopback_admin(const std::string &tokdir) {
                raw_call(port, "GET", "/xenithium/v1/requests", token).status == 200 && raw_call(port, "POST", "/xenithium/v1/drain", {}, "{}").status == 401,
            "loopback admin: off, a local program needs the token too (" + std::to_string(plain.status) + ")");
   }
+}
+
+// Runtime controls in the engine: a change is taken between two steps, also by an idle engine; drafting off, short and on
+// again beside running requests, with every token as without a drafter.
+void test_controls_engine() {
+  const auto until = [](const std::function<bool()> &ok) {
+    for (int i = 0; i < 5000 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return ok();
+  };
+  const auto taken = [&](const core::BatchEngine &e) { return until([&] { const auto c = e.controls(); return c->applied_revision == c->revision; }); };
+  constexpr int kRequests = 3, kTokens = 1200;
+  const auto requests = [&](core::BatchEngine &e) {
+    for (int i = 0; i < kRequests; ++i) {
+      core::SamplingParams p;
+      p.temperature = i == 1 ? 0.8f : 0.0f;
+      p.has_seed = true, p.seed = 5 + i;
+      p.ignore_eos = true;
+      p.max_tokens = kTokens;
+      e.submit(static_cast<uint64_t>(1 + i), prompt_of(60 + i, 20 + 7 * i), p);
+    }
+  };
+  std::map<uint64_t, std::vector<int32_t>> plain;
+  {
+    FakeModel fm(4, 4096, 64, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    expect(e.controls()->draft_tokens_limit == 0, "controls: an engine without a drafter says so");
+    requests(e);
+    c.wait(kRequests, 60);
+    e.stop();
+    plain = c.toks;
+  }
+  for (const bool tree : {false, true}) {
+    const std::string who = tree ? "controls (draft trees): " : "controls: ";
+    FakeModel fm(4, 4096, 64, kVocab);
+    fm.depth = 7;
+    fm.rows_max = 32;
+    fm.tree = tree;
+    fm.copy_period = 0;
+    fm.verify_us = 200;
+    fm.exchange_missing.clear();
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.lookup = 4;
+    bc.prefill_stall_ms = 100;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::ControlValues v = e.controls()->start;
+    expect(e.controls()->draft_tokens_limit == 7 && v.max_draft_tokens == 7 && v.drafting && v.prefill_stall_ms == 100 && e.controls()->revision == 0,
+           who + "the start's values are the configuration's");
+    v.exchange_paused = true;
+    const uint64_t first = e.control(v);
+    expect(first == 1 && taken(e) && fm.exchange_paused == 1, who + "an idle engine takes a change at once");
+    requests(e);
+    const auto drafted = [&] { return e.stats().spec_draft_tokens; };
+    const auto made = [&] { return e.stats().generation_tokens; };
+    const bool before = until([&] { return drafted() > 50; });
+    v.drafting = false;
+    e.control(v);
+    const bool off = taken(e);
+    const uint64_t d0 = drafted(), g0 = made();
+    until([&] { return made() > g0 + 60; });
+    const uint64_t d1 = drafted(), g1 = made();
+    v.drafting = true, v.max_draft_tokens = 2, v.exchange_paused = false;
+    e.control(v);
+    const bool shorter = taken(e);
+    const core::Stats s0 = e.stats();
+    until([&] { return drafted() > s0.spec_draft_tokens + 40; });
+    const core::Stats s1 = e.stats();
+    const double per_step = static_cast<double>(s1.spec_draft_tokens - s0.spec_draft_tokens) / static_cast<double>(std::max<uint64_t>(1, s1.spec_drafts - s0.spec_drafts));
+    v.max_draft_tokens = 7;
+    e.control(v);
+    const bool full = taken(e);
+    c.wait(kRequests, 60);
+    const uint64_t d2 = drafted();
+    e.stop();
+    expect(before && off && d1 == d0 && g1 > g0 + 60, who + "off, no step verifies a draft while tokens go on (" + std::to_string(g1 - g0) + " tokens, " + std::to_string(d1 - d0) + " drafts)");
+    expect(shorter && s1.spec_drafts > s0.spec_drafts && per_step <= 2, who + "at most 2 drafts a request and step (" + std::to_string(per_step) + ")");
+    expect(full && d2 > s1.spec_draft_tokens && fm.exchange_paused == 0, who + "on again, the drafter drafts");
+    expect(c.toks == plain, who + "every reply == the same request without a drafter");
+    expect(fm.errors == 0, who + "no slot misuse");
+  }
+  {  // the prompt's share: a longer stall budget gives longer calls from the next call on
+    FakeModel fm(2, 8192, 256, kVocab);
+    fm.pf_us_fixed = 2000, fm.pf_us_row = 50;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = 6;  // 64 rows
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.ignore_eos = true, p.temperature = 0, p.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), p);
+    until([&] { return e.stats().generation_tokens > 0; });
+    p.max_tokens = 1;
+    e.submit(2, prompt_of(9, 1000), p);
+    c.wait(1, 30);
+    core::ControlValues v = e.controls()->start;
+    v.prefill_stall_ms = 0;  // whole chunks
+    e.control(v);
+    const bool ok = taken(e);
+    e.submit(3, prompt_of(10, 1000), p);
+    c.wait(2, 30);
+    e.cancel(1);
+    c.wait(3, 30);
+    e.stop();
+    int most_before = 0, most_after = 0, rows = 0;
+    for (const auto &call : fm.pf_log) {
+      if (call.slot == 0) continue;
+      (rows < 1000 ? most_before : most_after) = std::max(rows < 1000 ? most_before : most_after, call.n);
+      rows += call.n;
+    }
+    expect(ok && most_before < 256 && most_after == 256, "controls: prefill_stall_ms takes effect at the next prompt call (" + std::to_string(most_before) + " rows a call, then " + std::to_string(most_after) + ")");
+  }
+}
+
+// A request paused in host memory keeps its drafts while it waits: drafting switched off meanwhile drops them too, so none
+// of them is verified when it comes back.
+void test_controls_paused_drafts() {
+  const auto until = [](const std::function<bool()> &ok) {
+    for (int i = 0; i < 20000 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return ok();
+  };
+  constexpr int kRequests = 8, kSlots = 4, kPool = 40, kHost = 256;  // pages of FakeModel::kPage tokens
+  constexpr int kPromptTokens[kRequests] = {5, 40, 17, 90, 3, 61, 120, 33};
+  FakeModel fm(kSlots, 256, 16, kVocab);
+  fm.pool_pages = kPool, fm.host_pages = kHost, fm.snap_cap = 64, fm.depth = 7, fm.rows_max = 32, fm.uneq = true, fm.verify_us = 500;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  for (int i = 0; i < kRequests; ++i) {
+    core::SamplingParams p;
+    p.temperature = 0, p.ignore_eos = true, p.max_tokens = 60 + 11 * i;
+    e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, kPromptTokens[i]), p);
+  }
+  const bool paused = until([&] { return e.stats().preemptions_paused > 0 && e.stats().waiting > 0; });
+  core::ControlValues v = e.controls()->start;
+  v.drafting = false;
+  e.control(v);
+  const bool off = until([&] { const auto s = e.controls(); return s->applied_revision == s->revision; });
+  const uint64_t drafted = e.stats().spec_draft_tokens;
+  const bool done = c.wait(kRequests, 60);
+  e.stop();
+  expect(paused && off && done && e.stats().spec_draft_tokens == drafted && fm.errors == 0,
+         "controls: drafting off reaches a request paused in host memory (" + std::to_string(e.stats().spec_draft_tokens - drafted) + " drafts verified after it)");
+}
+
+// GET and POST /xenithium/v1/control: admins only, unknown while the setting is off; a change is whole or refused with the key
+// and the reason.
+void test_controls_route(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string path = "/xenithium/v1/control";
+  const auto with = [](bool on) { return [on](xenithium::server::Config &cfg) { cfg.runtime_control = on; }; };
+  {
+    FakeModel fm(2, 1024, 64, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Running r;
+    start_server(r, e, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(false));
+    const RawReply got = raw_call(r.srv->port(), "GET", path), unknown = raw_call(r.srv->port(), "GET", "/xenithium/v1/nothing");
+    expect(got.status == 404 && got.body == unknown.body && raw_call(r.srv->port(), "POST", path, {}, "{}").status == 404, "control: an unknown path while the setting is off");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
+    expect(raw_call(r.srv->port(), "GET", path).status == 409, "control: an engine without controls says so");
+  }
+  FakeModel fm(2, 1024, 64, kVocab);
+  fm.depth = 3;
+  core::BatchConfig bc;
+  bc.log_interval_s = 0;
+  bc.prefill_stall_ms = 100;
+  bc.prefill_part_ms = 12;
+  core::BatchEngine e(fm, bc);
+  Running r;
+  start_server(r, e, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, with(true));
+  const int port = r.srv->port();
+  const auto state = [&] {
+    json::Value v;
+    json::parse(raw_call(port, "GET", path).body, v);
+    return v;
+  };
+  const auto number = [](const json::Value &v, const char *section, const char *key) {
+    const json::Value *k = v.get(section) && v.get(section)->get(key) ? v.get(section)->get(key) : nullptr;
+    return !k ? -1.0 : k->is_object() && k->get("value") ? k->get("value")->num : k->is_bool() ? (k->b ? 1.0 : 0.0) : k->num;
+  };
+  const json::Value first = state();
+  expect(number(first, "schedule", "prefill_stall_ms") == 100 && number(first, "schedule", "prefill_part_ms") == 12 && number(first, "speculation", "enabled") == 1 &&
+             number(first, "speculation", "limit") == 3 && first.get("expert_exchange")->is_null() && first.get("kv_pool")->is_null() &&
+             first.get("unavailable")->get("expert_exchange")->str == "off in the test" && first.get("unavailable")->get("vision_tower"),
+         "control: the state has the values, the limits and why a section is null");
+  const RawReply set = raw_call(port, "POST", path, {}, R"({"schedule": {"prefill_stall_ms": 40}, "speculation": {"enabled": false, "max_draft_tokens": 2}})");
+  json::Value now = state();
+  for (int i = 0; i < 1000 && now.get("applied_revision")->num < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1)), now = state();
+  expect(set.status == 202 && now.get("applied_revision")->num == 1 && number(now, "schedule", "prefill_stall_ms") == 40 && number(now, "schedule", "prefill_part_ms") == 12 &&
+             number(now, "speculation", "enabled") == 0 && number(now, "speculation", "max_draft_tokens") == 2,
+         "control: a change is 202, taken by the engine, and leaves what it does not name");
+  struct Bad {
+    const char *body, *param;
+    int status;
+  };
+  const Bad refused[] = {{"", "", 400},
+                         {"[]", "", 400},
+                         {"{}", "", 400},
+                         {R"({"speed": {"x": 1}})", "speed", 400},
+                         {R"({"schedule": {}})", "schedule", 400},
+                         {R"({"schedule": {"prefill_rows": 1}})", "schedule.prefill_rows", 400},
+                         {R"({"schedule": {"prefill_stall_ms": -1}})", "schedule.prefill_stall_ms", 400},
+                         {R"({"schedule": {"prefill_part_ms": "12"}})", "schedule.prefill_part_ms", 400},
+                         {R"({"speculation": {"enabled": 1}})", "speculation.enabled", 400},
+                         {R"({"speculation": {"max_draft_tokens": 4}})", "speculation.max_draft_tokens", 400},
+                         {R"({"speculation": {"max_draft_tokens": 0}})", "speculation.max_draft_tokens", 400},
+                         {R"({"speculation": {"max_draft_tokens": 1.5}})", "speculation.max_draft_tokens", 400},
+                         {R"({"expert_exchange": {"paused": true}})", "expert_exchange", 409},
+                         {R"({"kv_pool": {"tokens": 1}})", "kv_pool", 409},
+                         {R"({"schedule": {"prefill_stall_ms": 7}, "expert_exchange": {"paused": true}})", "expert_exchange", 409}};
+  std::string wrong;
+  for (const Bad &b : refused) {
+    const RawReply got = raw_call(port, "POST", path, {}, b.body);
+    json::Value v;
+    const bool parsed = json::parse(got.body, v) && v.get("error");
+    const json::Value *param = parsed ? v.get("error")->get("param") : nullptr;
+    if (got.status != b.status || !parsed || (b.param[0] && (!param || param->str != b.param))) wrong += std::string(b.body) + " -> " + std::to_string(got.status) + " " + got.body + "; ";
+  }
+  const json::Value after = state();
+  expect(wrong.empty(), "control: what is wrong gets 400, what this server lacks 409, both with the key " + wrong);
+  expect(after.get("revision")->num == 1 && number(after, "schedule", "prefill_stall_ms") == 40, "control: a refused body changes nothing, the good half neither");
+  raw_call(port, "POST", path, {}, R"({"schedule": {"prefill_stall_ms": null}, "speculation": {"enabled": true, "max_draft_tokens": null}})");
+  const json::Value back = state();
+  expect(number(back, "schedule", "prefill_stall_ms") == 100 && number(back, "speculation", "enabled") == 1 && number(back, "speculation", "max_draft_tokens") == 3,
+         "control: null goes back to the start's values");
+  expect(raw_call(port, "GET", path, "X-Forwarded-For: 192.168.0.7\r\n").status == 401 &&
+             raw_call(port, "POST", path, "Origin: https://example.com\r\n", R"({"speculation": {"enabled": false}})").status == 401 && raw_call(port, "PUT", path, {}, "{}").status == 405 &&
+             number(state(), "speculation", "enabled") == 1,
+         "control: neither a relayed client nor a web page reads or changes it; another method is 405");
 }
 
 // Wrong bearer tokens: past five from one address, its next tries get 429 with Retry-After and are not judged (the
@@ -11781,12 +12989,10 @@ void test_ctl_engine() {
 
 // defaults.set cjk_mask_default: the Han mask default of a request that names no flag, changed live, null back to the launch value.
 void test_cjk_default_control(const std::string &tokdir) {
-  namespace han = xenithium::text::han;
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(tokdir, err)) return;
   const auto chat = text::open_chat_format("qwen38");
-  const auto set = std::make_shared<const han::Mask>(han::build(tok, tok.vocab_size()));
   core::StubConfig sc;
   sc.model.name = "test-model";
   sc.model.max_model_len = 4096;
@@ -11798,9 +13004,7 @@ void test_cjk_default_control(const std::string &tokdir) {
   RecEngine rec(stub);
   Running r;
   start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &c) {
-    c.cjk_mask = true;
-    c.cjk_mask_default = han::Mode::automatic;
-    c.cjk_mask_set = set;
+    c.cjk_mask = xenithium::server::Config::CjkMask::automatic;
     c.enable_runtime_control = true;
   });
   auto turn = [&](const std::string &user, const std::string &extra = "") {
@@ -11810,12 +13014,12 @@ void test_cjk_default_control(const std::string &tokdir) {
     size_t before;
     {
       std::lock_guard<std::mutex> lk(rec.mu);
-      before = rec.cjk.size();
+      before = rec.sampling.size();
     }
     int st = 0;
     post(r.base + "/v1/chat/completions", "{\"messages\":[" + json::dump(m) + "],\"max_tokens\":4" + (extra.empty() ? "" : "," + extra) + "}", &st);
     std::lock_guard<std::mutex> lk(rec.mu);
-    return rec.cjk.size() == before + 1 ? static_cast<int>(rec.cjk.back()) : -1;
+    return rec.sampling.size() == before + 1 ? static_cast<int>(rec.sampling.back().deny_tokens) : -1;
   };
   auto rc = [&](const std::string &verb, const std::string &body, int *st) { return post(r.base + "/runtime_control/" + verb, body, st); };
   const std::string bg = "Здравей, как си?", zh = "用中文解释";
@@ -12370,6 +13574,7 @@ int main() {
   test_lane_workers();
   test_structured_fields_pass();
   test_foreign_draft_cands();
+  test_denied_tokens();
   test_waiting_constraint_not_copied();
   test_grammar_draft_pick();
   test_constraint_note();
@@ -12394,6 +13599,10 @@ int main() {
   test_kv_pool();
   test_kv_lend_park();
   test_kv_cached_free();
+  test_kv_host_pool();
+  test_prefix_disk_tier();
+  test_kv_preempt_to_host();
+  test_kv_preempt_to_host_cancel();
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
@@ -12402,16 +13611,22 @@ int main() {
   test_prefix_head_two_chats();
   test_prefill_fit();
   test_part_follows_step();
+  test_long_prompt_parts();
+  test_controls_engine();
+  test_controls_paused_drafts();
   test_prefill_inputs();
   test_vision_stall();
   test_warm_up();
   test_constraint(dir);
   test_server(dir);
   test_health_readiness(dir);
+  test_cjk_mask_route(dir);
   test_prefix_mark(dir);
   test_cjk_mask(dir);
+  test_schema_lengths(dir);
   test_prefix_mark(dir, "qwen4");
   test_context_error(dir);
+  test_schema_objects(dir);
   test_image_refusal_status();
   test_images(dir);
   test_media_lane(dir);
@@ -12420,8 +13635,10 @@ int main() {
   test_responses_tools(dir);
   test_responses_codex_translation();
   test_responses_codex_calls(dir);
+  test_required_defs(dir);
   test_messages_translation();
   test_messages(dir);
+  test_seed_per_choice(dir);
   test_messages_tools(dir);
   test_messages_errors(dir);
   test_messages_effort(dir);
@@ -12429,6 +13646,7 @@ int main() {
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();
+  test_muse_effort_thinking_off();
   test_steering(dir);
   test_cached_usage(dir);
   test_prepare(dir);
@@ -12449,6 +13667,7 @@ int main() {
   test_stop_wait();
   test_loopback_admin(dir);
   test_runtime_control_admin(dir);
+  test_controls_route(dir);
   test_bearer_backoff(dir);
   test_queue_auto(dir);
   test_media_client_left(dir);

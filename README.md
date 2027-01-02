@@ -200,9 +200,12 @@ Both rows predate the integer-XMX prompt attention, now the default (`XEN_QSA_PR
 
 | Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **2 Cards** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
+| **2× Arc Pro B70** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
+| **2× Arc B580** | `DFlash 2` | 16 | **222** | 189 / 276 / 329 / **347** | 5,510 / 5,526 / 5,145 | 195 / 186 | 1.4 | 97% |
 
 The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
+
+The 2× Arc B580 row is a contributor's `xenithium-bench` `standard` run on two 12 GB cards at engine v0.4.0: the same W4A16 AutoRound checkpoint and DFlash 2 drafter, 32-row steps, 16 slots (16 was benchmark-only), and a 262,144-token context on a 262,144-token KV pool against the 4,161,472 above. It left `XEN_QSA_PREFILL` at `auto`, which takes the integer-XMX prompt attention only where that kernel is built for the card's shape and the bf16 `simd` path otherwise, so the two rows need not share the prompt attention: each row is one complete configuration, not a GPU-to-GPU comparison. Seed 1, temperature 0.7, top-p 0.95, top-k 20; 33 of 34 quality checks answered, no request errors.
 
 </details>
 
@@ -494,6 +497,7 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
 | `/v1/messages` | `POST` | The Anthropic Messages API: system, text, image, tool_use, tool_result and thinking blocks, tools, SSE streaming |
 | `/v1/messages/count_tokens` | `POST` | The token count of a Messages request's prompt |
+| `/v1/audio/speech` | `POST` | Speech from a speech model (Qwen3-TTS VoiceDesign): `input`, the voice described in `instructions`, `language`; WAV, or 16-bit PCM streamed as it is decoded |
 | `/v1/models` | `GET` | List currently loaded active model |
 | `/health`, `/version`, `/metrics` | `GET` | Readiness probe (`503` with `Retry-After: 1` while the prefix cache host buffers are not yet pinned, `200` once ready), the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
 
@@ -507,6 +511,14 @@ xhigh and max: xhigh) where thinking is on, and never turns thinking on.
 `max_tokens` past the context's room is cut to the room. Not supported (400): server tools (web search, code execution), tool search
 (`defer_loading`, `tool_reference`), document and redacted_thinking blocks; `cache_control` is accepted and ignored. Claude Code works around
 the tool search refusal by itself; set its context window to the server's (`/v1/models` shows `max_model_len`), as it assumes 1M tokens.
+
+`/v1/audio/speech` is served for a speech model only (404 on a text model; a speech model answers its text routes with 400). `voice` is
+accepted and has no effect: a VoiceDesign checkpoint takes the voice as a description in `instructions`. `response_format` `wav` (the whole
+file once the utterance is decoded) or `pcm` (24 kHz mono 16-bit little-endian, sent in chunks as it is decoded); `speed` 1 only.
+`temperature`, `top_p`, `top_k` and `seed` work as on the text routes (defaults from `generation_config.json`). `max_duration` (seconds, in
+(0, 3600]; an extension) stops the utterance after the frames that fill it, as `max_tokens` stops a text reply; without it a request may run
+to the decoder's 8,000 frames (about 11 minutes of audio). The model runs on one card, `XEN_CARD`'s (card 0 by default). The codec's
+convolutions run in bf16 by default (`XEN_CODEC_CONV=fp32` gives the checkpoint's fp32 numbers, about half the codec's speed).
 
 ### Example: Tool Calling & Reasoning
 

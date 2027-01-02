@@ -112,9 +112,15 @@ std::string value_problem(const Setting &s, std::string_view v) {
       if (b.multiple_of > 0 && x % b.multiple_of) return "a multiple of " + std::to_string(b.multiple_of);
       return "";
     }
+    case Kind::duration: {
+      int64_t x = 0;
+      if (!parse_duration_seconds(v, x)) return "seconds (a whole number, optionally with s, m, h or d)";
+      if (!in_range(b, static_cast<double>(x))) return range_text(b);
+      return "";
+    }
     case Kind::real: {
       double x = 0;
-      if (!parse_value(v, x)) return "a number";
+      if (!parse_value(v, x)) return b.words.empty() ? "a number" : "a number or " + std::string(b.words.front());
       return in_range(b, x) ? "" : range_text(b);
     }
     case Kind::choice:
@@ -180,6 +186,12 @@ std::optional<PathVerdict> path_problem(const Setting &s, std::string_view v, co
     default: break;
   }
   const std::string path = absolute(root, v);
+  if (s.path == PathRole::created_directory) {
+    std::error_code ec;
+    const auto st = std::filesystem::status(path, ec);
+    if (std::filesystem::exists(st) && !std::filesystem::is_directory(st)) return PathVerdict{.message = "not a directory"};
+    return std::nullopt;
+  }
   if (!is_dir(path)) return PathVerdict{.message = "directory not found"};
   if (s.path == PathRole::checkpoint && !is_file(path + "/config.json") && !is_file(path + "/params.json"))
     return PathVerdict{.message = "no config.json or params.json in this directory"};

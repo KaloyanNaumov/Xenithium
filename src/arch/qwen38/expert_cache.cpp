@@ -50,7 +50,7 @@ void Model::cache_release(size_t e) {
 
 std::optional<std::string> Model::cache_refusal() const {
   if (!experts_ || !opt_.moe_tp) return "needs the expert TP layout";
-  if (cpu_on_ || opt_.moe_cpu.mode != "off") return "the MoE CPU path is on";
+  if (cpu_on_) return "the MoE CPU path is on";
   if (ls_.cold[0] == 0) return "every expert is in VRAM";
   if (!hits_) return "no reads histogram";
   if (experts_->per_card() != cfg_.experts) return "needs every expert on every card";
