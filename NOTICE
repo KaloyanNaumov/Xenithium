@@ -34,6 +34,10 @@ of Code000 and follow the RadianceOpenCast plugin, https://github.com/Code000-21
 the phases of a reply and the think exit follow the Radiance engine it was made for (Apache License 2.0). No steering
 bundle is distributed with Xenithium; a bundle carries the licence of the repository it comes from.
 
+Requests — from b-line (https://github.com/nxtlvlyt/b-line, Copyright 2026 nxtlvltech, Apache License 2.0), a modified copy of
+Xenithium: the streamed call ids in response.completed (commit 77e009e4; src/server/responses.cpp) and one seed per choice
+(b4ab8dc1; src/server/server.cpp).
+
 xgrammar — structured output through regular expressions, grammars and structural tags (src/text/xgrammar_constraint.cpp).
 https://github.com/mlc-ai/xgrammar (Apache License 2.0), an optional library: no source of it is in this repository, and
 only a build configured with XENITHIUM_XGRAMMAR=ON links it, from a checkout the builder provides. A binary built that

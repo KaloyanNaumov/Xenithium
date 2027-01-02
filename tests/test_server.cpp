@@ -6623,6 +6623,14 @@ void test_responses_codex_calls(const std::string &tokdir) {
   expect(res.status == 200 && calls_of(done) == want && custom_delta == "text(1)" && function_delta == "{\"ms\": 5}" && !ev.empty() &&
              ev.back().first == "response.completed",
          "server: /v1/responses stream: custom input and function arguments deltas, done items (" + calls_of(done) + ")");
+  std::string sent, completed;
+  const auto ids = [](const json::Value &it) { return *it.get_string("call_id") + " " + *it.get_string("id") + ";"; };
+  for (const json::Value *it : done) sent += ids(*it);
+  if (const json::Value *resp = ev.empty() ? nullptr : ev.back().second.get_object("response"))
+    if (const json::Value *out = resp->get_array("output"))
+      for (const auto &it : out->arr)
+        if (it.get_string("type") && it.get_string("type")->ends_with("_call")) completed += ids(it);
+  expect(!sent.empty() && sent == completed, "server: /v1/responses stream: response.completed repeats the streamed call ids (" + sent + " / " + completed + ")");
 }
 
 // tool_choice required over tools that each define an "Item" (one in the older spelling), and one whose schema refers to itself:
@@ -7351,6 +7359,32 @@ void test_cached_usage(const std::string &tokdir) {
     const int c = u ? details(*u, "input_tokens_details") : -2;
     expect(in > 1 && c == in - 1, "server: /v1/responses usage reports input_tokens_details.cached_tokens (" + std::to_string(c) + " of " + std::to_string(in) + ")");
   }
+}
+
+// n with a seed: every draw is a function of the seed and the position, so each choice needs a seed of its own.
+void test_seed_per_choice(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("ok");
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  int st = 0;
+  post(r.base + "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"n":3,"seed":42})", &st);
+  std::lock_guard<std::mutex> lk(rec.mu);
+  std::set<uint64_t> seeds;
+  for (const auto &p : rec.sampling) seeds.insert(p.seed);
+  expect(st == 200 && rec.sampling.size() == 3 && seeds.size() == 3 && rec.sampling[0].seed == 42, "server: n 3 with a seed: three seeds, the first as sent");
 }
 
 // A prompt longer than the window with no max_tokens is a context-length error, not "max_tokens must be at least 1":
@@ -10826,6 +10860,7 @@ int main() {
   test_required_defs(dir);
   test_messages_translation();
   test_messages(dir);
+  test_seed_per_choice(dir);
   test_messages_tools(dir);
   test_messages_errors(dir);
   test_messages_effort(dir);
