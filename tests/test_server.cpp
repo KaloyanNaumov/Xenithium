@@ -5287,7 +5287,7 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
   if (const int32_t te = tok.token_id("</think>"), tc = tok.token_id("<tool_call>"); te >= 0 && tc >= 0) {  // a call opened inside the reasoning
     json::Value tl;
     json::parse(R"([{"type":"function","function":{"name":"click","parameters":{"type":"object","properties":{}}}}])", tl);
-    const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("qwen4")->tool_call_grammar(tl, true, false)), te, err, {tc, 11});
+    const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format("qwen4")->tool_call_grammar(tl, true, false)), te, err, {tc, static_cast<int>(text::kCallOpening.size())});
     auto first = [&](const char *s) { return spec ? text::walk_xgrammar(*spec, tok.encode(s)).first_rejected : -2; };
     const char *call = "<tool_call>\n<function=click>\n</function>\n</tool_call>";
     int ok = 0;

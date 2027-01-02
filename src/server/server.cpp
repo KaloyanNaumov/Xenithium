@@ -3224,9 +3224,9 @@ struct Server::Impl final : core::EventSink {
       // a reply that goes on inside a message has no header to follow: unconstrained
     } else if (xg.on) {
       // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
-      // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
+      // written <tool_call> and <function itself (a <tool_call> alone may be a mention, and is never made into a call)
       text::StartWith with;
-      if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
+      if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(text::kCallOpening.size())};
       const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, wait, with);
       if (deferred(c)) return PrepareStep::deferred;
       sp.constraint = c.spec;
