@@ -110,6 +110,11 @@ class Model {
   void snap_free(int id);
   bool snap_live(int slot) const;
   void resume(int slot);
+  // Disk prefix-cache snapshots: the snapshot's recurrent state plus the slot's DSA/MTP KV pages.
+  std::string snap_disk_key() const { return disk_key_; }
+  size_t snap_disk_bytes(int slot, int64_t pos) const;
+  bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes);
+  bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes);
 
  private:
   struct CardMem;
@@ -197,6 +202,7 @@ class Model {
 
   std::vector<int64_t> pos_;  // [slots]
   std::vector<bool> mtp_needs_prev_;  // [slots] refresh MTP KV row (pos-1) on next prefill after cache resume/restore
+  bool prefill_wire_sync_ = false;    // four-card mailbox all-reduces run one at a time during a prefill
   struct SnapEntry {
     bool used = false;
     int64_t pos = 0;
@@ -206,6 +212,7 @@ class Model {
   int snap_cap_ = 0;
   size_t snap_card_bytes_ = 0;
   double snap_gib_ = 0.0;
+  std::string disk_key_;
   std::vector<int> verify_slots_;
   std::vector<int64_t> verify_pos0_;
   int verify_seg_rows_ = 0;

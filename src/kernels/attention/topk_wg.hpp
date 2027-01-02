@@ -246,4 +246,18 @@ void topk_long_wg(sycl::nd_item<1> it, const SelSlm &m, const SelCand &c, int N,
   topk_wg(it, m, nc, every, [&](int j) { return c.key[j]; }, [&](int j) { return id(c.idx[j]); }, K, out, out_n);
 }
 
+// The candidates per row (or chunk) a select kernel keeps in SLM (topk_long_wg): the keys at or above the floor. Recorded
+// prefill and decode rows hold ~500-1,700 of them a work-group, more (heavy ties) take the slower exact fallback.
+inline constexpr int kSelCand = 4096;
+
+// A select kernel's SLM: topk_wg's histograms and the floor's candidates (topk_long_wg).
+struct SelLocal {
+  sycl::local_accessor<uint32_t, 1> hist, ckey;
+  sycl::local_accessor<int32_t, 1> sh, cidx;
+  explicit SelLocal(sycl::handler &h)
+      : hist(sycl::range<1>(512), h), ckey(sycl::range<1>(kSelCand), h), sh(sycl::range<1>(8), h), cidx(sycl::range<1>(kSelCand), h) {}
+  SelSlm slm() const { return {&hist[0], &sh[0]}; }
+  SelCand cand() const { return {&ckey[0], &cidx[0], kSelCand}; }
+};
+
 }  // namespace xenithium::kernels::topk

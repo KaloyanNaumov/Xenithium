@@ -653,7 +653,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   }
 
   // KV per token per card per slot. K and V of every KV head (+ one fp32 scale per token and
-  // head for 8-bit KV), plus the indexer's compressed key (bf16, replicated: every card selects). Split over the cards:
+  // head for 8-bit KV), plus the indexer's compressed key (bf16, on every card or split by blocks). Split over the cards:
   //   heads:  each card stores all tokens of its kv heads; with fewer kv heads than cards (TP4) a kv head's cards each
   //           store all of them (KV per card as at kv_heads cards).
   //   tokens: (fewer kv heads than cards) a kv head's cards split its tokens: each stores 1 / C of the K / V.
@@ -665,7 +665,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
                         (p.kv_bytes == 1 ? (4.0 + (p.kv_v4 ? 2.0 * kernels::kQsaV4Scales : 4.0)) * c_.kv_heads : 0);
   const double idx_all = static_cast<double>(c_.idx_head_dim) * 2 / c_.idx_compress;
   const double kv_tok_layer = by_tokens ? kv_all / C : kv_all / KVC;
-  const double idx_tok_layer = idx_all;
+  const double idx_tok_layer = p.index_keys_split ? idx_all / C : idx_all;
   b.kv_bytes_per_token = kv_layers * (kv_tok_layer + idx_tok_layer);
   {
     const double ctx = static_cast<double>(p.context);
