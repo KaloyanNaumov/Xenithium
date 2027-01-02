@@ -58,6 +58,7 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
     // the next chunk's rows while this one runs (as the engine's hint; queued after this call's own: a take drops the
     // reads queued before the one it takes)
     if (r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
+    wires_part_begin();
     pf_layers_run(cfg_.layers);
     pf_finish();
   }
@@ -102,11 +103,13 @@ void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
 
 bool Model::prefill_advance(int layers) {
   if (!pf_run_) throw std::logic_error("qwen38 model: prefill_advance without a pending prefill call");
+  wires_part_begin();
   pf_layers_run(std::max(1, layers));
   if (pf_run_->l < cfg_.layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
     // last part waits in the head
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    wires_check_prompt(false);
     return false;
   }
   pf_finish();
@@ -234,6 +237,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   if (members.empty()) kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter)
   for (const pf_merge::Member &mb : members) kv_need(mb.slot, mb.pos + mb.rows);
   pf_run_ = std::make_unique<PfRun>();
+  ++pf_calls_;
   PfRun &R = *pf_run_;
   R.tokens.assign(tokens, tokens + m);
   R.m = m;
@@ -416,16 +420,16 @@ void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const
     }
     R.split_span.push_back(s);
   }
-  pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+  const uint32_t seq = pf_seq_.lane(0);  // (pf.split's lines are lane 0's)
   k::PairSplitEvents ev;
   // With the producers' sends the consumer mixer takes the peer's rows late (pf_mix_rows), so the back copy runs beside
   // the card's own rows (from kPairSplitDeferMinRows).
   const bool defer = sent && m >= k::kPairSplitDeferMinRows;
   if (sent) {
-    ev = k::pair_split_finish(q, side, m, cfg_.hidden, part, out, sp, pf_split_seq_, add ? ad : nullptr, defer ? k::SplitRows::deferred : k::SplitRows::all);
+    ev = k::pair_split_finish(q, side, m, cfg_.hidden, part, out, sp, seq, add ? ad : nullptr, defer ? k::SplitRows::deferred : k::SplitRows::all);
     for (int c = 0; c < nc_; ++c) ev.copy[c] = sent[c];
   } else {
-    ev = k::pair_split_rows(q, m, cfg_.hidden, part, out, sp, pf_split_seq_, add ? ad : nullptr, side);
+    ev = k::pair_split_rows(q, m, cfg_.hidden, part, out, sp, seq, add ? ad : nullptr, side);
   }
   if (pf_eprof()) {
     PfRun::SplitRec rec{kind, ev, {}};
@@ -433,7 +437,7 @@ void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const
     pf_run_->split_ev.push_back(rec);
   }
   if (defer) {
-    pf_run_->pend_seq = pf_split_seq_;
+    pf_run_->pend_seq = seq;
     pf_run_->pend_rec = pf_eprof() ? static_cast<int>(pf_run_->split_ev.size()) - 1 : -1;
     for (int c = 0; c < nc_; ++c) pf_run_->pend_span[c] = spans ? sp[c].wait_span : nullptr;
   }
@@ -591,7 +595,7 @@ void Model::pf_lane_share(int lane, std::span<const PfShared> sets, std::span<co
     for (int c = 0; c < nc_; ++c) set.bufs[c] = static_cast<std::byte *>(set.bufs[c]) + static_cast<size_t>(ln.r0) * set.row_bytes;
     shares.push_back({set.bufs, set.row_bytes});
   }
-  ln.share_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+  ln.share_seq = ple ? pf_seq_.select(lane) : pf_seq_.lane(lane);  // the number of the lines it goes over
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     const sycl::event *after = written.empty() ? nullptr : &written[static_cast<size_t>(c)];
@@ -609,7 +613,9 @@ void Model::pf_lane_wait(int lane, PfReader reader) {
   span.lane = lane;
   for (int c = 0; c < nc_; ++c) {
     const Card &K = *cards_[static_cast<size_t>(c)];
-    k::PairSplit sp = reader == PfReader::ple ? K.pf.sel[lane] : K.pf.lane[lane];
+    const bool ple = reader == PfReader::ple;
+    k::PairSplit sp = ple ? K.pf.sel[lane] : K.pf.lane[lane];
+    sp.error = wires_.at(c, (ple ? wires::kLaneSelect : wires::kLaneShare) + lane);
     if (spans) {
       span.at[c] = R.stamp_n[c];
       sp.wait_span = pf_stamps_[c] + R.stamp_n[c];
@@ -785,17 +791,18 @@ void Model::pf_lane_attention(int lane, int layer) {
       dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], rows + at, ln.m,
                        dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
     }
-  ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+  ln.pend_seq = pf_seq_.lane(lane);
   ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
   // The QSA indexer by owner rows: each card scores and selects its own rows of the lane and shares their selection
   // (sel, sel_n), instead of every card selecting every row (the same bits: a row's top-512 depends only on its own
   // scores). Only where a select runs: the lane's last row past 512 complete blocks. (The lanes are the rows-by-owner
   // path: four cards, or two with ModelOptions::prefill_owner_rows_tp2.)
   const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
-  const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
+  const uint32_t sel_seq = sel_owner ? pf_seq_.select(lane) : 0;
   // The index keys split by blocks: each card scores every row of the lane over its own blocks, the lists go to the rows'
   // owners, which merge them and share the selection as above.
   const bool lists_to_owner = sel_owner && qs_.shape.idx_ways() > 1;
+  const uint32_t list_seq = lists_to_owner ? pf_seq_.lists(lane) : 0;
   k::PairSplitSend index_send[kMaxCards];
   uint64_t *sel_span[kMaxCards] = {};  // the selection wait's stamp words
   if (sel_owner && pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord) {
@@ -873,7 +880,7 @@ void Model::pf_lane_attention(int lane, int layer) {
         };
         sc.between = &between;
         if (lists_to_owner) {
-          index_send[c] = {&*K.pf.side, &K.pf.sel[lane], sel_seq};  // (the recv lines; the share raises the out lines)
+          index_send[c] = {&*K.pf.side, &K.pf.sel[lane], list_seq};  // (the recv lines; the share raises the out lines)
           sc.index_send = &index_send[c];
         }
       }
@@ -893,7 +900,7 @@ void Model::pf_lanes_moe(int lane0, int count, int layer) {
   for (int j = lane0; j < lane0 + count; ++j) {
     PfRun::Lane &ln = R.lanes[static_cast<size_t>(j)];
     pf_lane_wait(j, PfReader::moe);
-    ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+    ln.pend_seq = pf_seq_.lane(j);
     ln.pend_kind = 2;
     m += ln.m;
   }
@@ -1213,7 +1220,7 @@ void Model::pf_layers(int count) {
         k::PairRowsWire pw = K.pf.pw;
         pw.split = split;
         if (send_ok) {
-          send[c] = {&*K.pf.side, &K.pf.split, k::pair_split_next_seq(pf_split_seq_)};
+          send[c] = {&*K.pf.side, &K.pf.split, pf_seq_.peek_lane(0)};
           pw.send = &send[c];
         }
         k::GdnRowsScratch gsc = K.pf.gdn;
@@ -1230,7 +1237,7 @@ void Model::pf_layers(int count) {
         k::PairRowsWire pw = K.pf.pw;
         pw.split = split;
         if (send_ok) {
-          send[c] = {&*K.pf.side, &K.pf.split, k::pair_split_next_seq(pf_split_seq_)};
+          send[c] = {&*K.pf.side, &K.pf.split, pf_seq_.peek_lane(0)};
           pw.send = &send[c];
         }
         k::QsaRowsScratch qrs = K.pf.qsa;
@@ -1280,7 +1287,7 @@ void Model::pf_layers(int count) {
         k::PairSplit msp = K.pf.split;
         msp.bf16 = false;  // fp32 MoE sums (pf_split_sum)
         if (send_ok) {
-          send[c] = {&*K.pf.side, &msp, k::pair_split_next_seq(pf_split_seq_)};
+          send[c] = {&*K.pf.side, &msp, pf_seq_.peek_lane(0)};
           mw.send = &send[c];
         }
         const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
@@ -1543,6 +1550,7 @@ void Model::pf_finish() {
       k::copy_by_kernel(q, hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
     }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
+    if (deny_) deny_->mark(0, rows, R.slot);
     head_->lm_pick(rows);
     head_->wait();
     if (on_rows) on_rows(row_base + 4 * s, rows);
@@ -1577,6 +1585,7 @@ void Model::pf_finish() {
     }
   }
   pf_mark(4);
+  wires_check_prompt(true);  // (every card was just waited for)
   if (dmode == MtpPrefill::rows) {
     std::vector<int32_t> next(static_cast<size_t>(m));
     for (int i = 0; i < m; ++i) next[static_cast<size_t>(i)] = next_of(i, last_picks);
@@ -1592,10 +1601,12 @@ void Model::pf_finish() {
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       pw[c] = K.pf.pw;
+      pw[c].error = wires_.at(c, wires::kDrafterContext);  // it runs behind the call: its error is read at the next one
       pw[c].split = false;
       pw[c].send = nullptr;
       lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
     }
+    ctx_slots_ |= uint64_t{1} << R.slot;
     dflash_->prefill_ctx(m, pos0, R.slot, lend, pf_pair_parity_);
     pf_pair_parity_ ^= 1;
     pf_mark(6);
@@ -1897,7 +1908,7 @@ void Model::pf_members_attention(int layer) {
       const Card &K = *cards_[static_cast<size_t>(c)];
       dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], df_feature_xa() ? K.pf.xa : K.pf.ya, ln.m, dflash_->prefill_features(c));
     }
-  ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
+  ln.pend_seq = pf_seq_.lane(0);
   ln.pend_kind = full ? 1 : 0;
   k::PairSplitSend send[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
@@ -1979,20 +1990,24 @@ void Model::pf_finish_members() {
     }
   }
   head_->final_mix(count, per_card([&](int c) { return cards_[static_cast<size_t>(c)]->pf.xa; }));
+  for (int i = 0; deny_ && i < count; ++i) deny_->mark(i, 1, R.members[static_cast<size_t>(i)].slot);
   head_->lm_pick(count);
   head_->wait();
   pf_mark(4);
+  wires_check_prompt(true);  // (as pf_finish: every card was just waited for)
   if (dflash_) {
     std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
     k::PairRowsWire pw[kMaxCards];
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       pw[c] = K.pf.pw;
+      pw[c].error = wires_.at(c, wires::kDrafterContext);  // (as pf_finish)
       pw[c].split = false;
       pw[c].send = nullptr;
       lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
     }
     for (const pf_merge::Member &mb : R.members) {
+      ctx_slots_ |= uint64_t{1} << mb.slot;
       dflash_->prefill_ctx(mb.rows, mb.pos, mb.slot, lend, pf_pair_parity_, mb.row0);
       pf_pair_parity_ ^= 1;
     }

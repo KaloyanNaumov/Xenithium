@@ -6,7 +6,11 @@
 //
 // A scripted StepModel keeps each slot's token history as its state and picks every token from a hash of it, so an answer over any
 // other history differs from the reference. The cancel comes from inside the call's first part: no timing decides the outcome.
+//
+// The same with a wait between the cards that expires in the rest of the call (util::WireTimeoutError): the requests that stay are
+// computed again, no call runs on a lost slot before its begin(), and the answers are still the reference's.
 // No GPU, no checkpoint, no network.
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -21,6 +25,7 @@
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/util/wire_timeout_error.hpp"
 
 namespace core = xenithium::core;
 
@@ -55,7 +60,7 @@ std::vector<int32_t> reference(std::vector<int32_t> h, int n) {
 
 class SharedModel final : public core::StepModel {
  public:
-  explicit SharedModel(int pad) : hist_(8), pad_(pad) {}
+  explicit SharedModel(int pad) : hist_(8), lost_(8), pad_(pad) {}
 
   int slots() const override { return static_cast<int>(hist_.size()); }
   int64_t capacity() const override { return 4096; }
@@ -64,7 +69,10 @@ class SharedModel final : public core::StepModel {
   int prefill_chunk() const override { return 1024; }
   int prefill_layers() const override { return 8; }
 
-  void begin(int s) override { at(s).clear(); }
+  void begin(int s) override {
+    lost_.at(static_cast<size_t>(s)) = false;
+    at(s).clear();
+  }
   void prefill(int s, const int32_t *t, int n, int32_t) override {
     work(prefill_layers());
     at(s).insert(at(s).end(), t, t + n);
@@ -75,11 +83,13 @@ class SharedModel final : public core::StepModel {
     begin_call(segs);
     ++shared_calls_;
     shared_members_ = static_cast<int>(segs.size());
+    most_members_ = std::max(most_members_, shared_members_);
   }
   bool prefill_advance(int layers) override {
     if (call_.empty()) throw std::logic_error("shared model: no call pending");
     work(layers);
     left_ -= layers;
+    if (std::exchange(lose_next, false)) lose_call();
     if (call_.size() > 1 && left_ > 0 && on_part) std::exchange(on_part, nullptr)();
     if (left_ > 0) return false;
     for (const auto &[s, rows] : call_) {
@@ -89,7 +99,10 @@ class SharedModel final : public core::StepModel {
     call_.clear();
     return true;
   }
-  void prefill_abort() override { call_.clear(); }
+  void prefill_abort() override {
+    for (const auto &[s, rows] : call_) lost_.at(static_cast<size_t>(s)) = true;
+    call_.clear();
+  }
   int prefill_merge_max() const override { return 16; }
   int prefill_merge_rows() const override { return 1024; }
   int prefill_merge_pad() const override { return pad_; }
@@ -128,10 +141,11 @@ class SharedModel final : public core::StepModel {
     snaps_[next_snap_] = at(s);
     return next_snap_++;
   }
-  void snap_restore(int s, int id) override { at(s) = snaps_.at(id); }
-  void snap_fork(int dst, int, int id) override { at(dst) = snaps_.at(id); }
+  void snap_restore(int s, int id) override { hold_again(s, id); }
+  void snap_fork(int dst, int, int id) override { hold_again(dst, id); }
   void snap_free(int id) override { snaps_.erase(id); }
-  bool snap_live(int) const override { return true; }  // as the models: the slot can take a prefill call next, whatever its position
+  // as the models: the slot can take a prefill call next, whatever its position, unless its last call was lost
+  bool snap_live(int s) const override { return !lost_.at(static_cast<size_t>(s)); }
 
   // The decoding request's next step waits, so what is submitted meanwhile is admitted together.
   void hold() {
@@ -147,11 +161,31 @@ class SharedModel final : public core::StepModel {
   }
 
   std::function<void()> on_part;  // called once, on the engine thread, after the first part of a shared call that has more to come
+  bool lose_next = false;         // set there: a wait between the cards expires in the call's next part
+  int on_lost() const { return on_lost_; }  // calls and steps on a lost slot
+  int most_members() const { return most_members_; }
   int shared_calls() const { return shared_calls_; }
   int shared_members() const { return shared_members_; }
 
  private:
-  std::vector<int32_t> &at(int s) { return hist_.at(static_cast<size_t>(s)); }
+  std::vector<int32_t> &at(int s) {
+    on_lost_ += lost_.at(static_cast<size_t>(s));
+    return hist_.at(static_cast<size_t>(s));
+  }
+  void hold_again(int s, int id) {
+    lost_.at(static_cast<size_t>(s)) = false;
+    at(s) = snaps_.at(id);
+  }
+  void lose_call() {  // every member's slot is broken, its state wrong
+    std::vector<int> slots;
+    for (const auto &[s, rows] : call_) {
+      at(s).push_back(kVocab - 1);
+      lost_.at(static_cast<size_t>(s)) = true;
+      slots.push_back(s);
+    }
+    call_.clear();
+    throw xenithium::util::WireTimeoutError("shared model: a wait expired", slots, true);
+  }
   // the engine cuts a call into parts by what its earlier calls took
   static void work(int layers) { std::this_thread::sleep_for(std::chrono::milliseconds(5 * layers)); }
   void begin_call(const std::vector<PrefillSeg> &segs) {
@@ -160,9 +194,10 @@ class SharedModel final : public core::StepModel {
     left_ = prefill_layers();
   }
   std::vector<std::vector<int32_t>> hist_;
+  std::vector<bool> lost_;
   int pad_;
   std::vector<std::pair<int, std::vector<int32_t>>> call_;
-  int left_ = 0, result_ = 0, shared_calls_ = 0, shared_members_ = 0;
+  int left_ = 0, result_ = 0, shared_calls_ = 0, shared_members_ = 0, most_members_ = 0, on_lost_ = 0;
   std::vector<int32_t> picks_;
   std::map<int, std::vector<int32_t>> snaps_;
   int next_snap_ = 0;
@@ -220,11 +255,7 @@ std::vector<int32_t> with_head(int tail, uint32_t seed) {
   return p;
 }
 
-// leaver: 0 = the call's first request (the shortest), 1 = a later one; retry: the cancelled prompt again, else another with its head.
-void test_cancel(int pad, int leaver, bool retry) {
-  const std::string w = "pad " + std::to_string(pad) + (leaver ? ", a later member leaves" : ", the first member leaves") + (retry ? ", the same prompt again: " : ", another prompt with the head: ");
-  constexpr int kOut = 12;
-  SharedModel m(pad);
+core::BatchConfig shared_config() {
   core::BatchConfig bc;
   bc.eos_ids = {kEos};
   bc.log_interval_s = 0;
@@ -232,24 +263,35 @@ void test_cancel(int pad, int leaver, bool retry) {
   bc.prefill_merge = 16;
   bc.prefill_stall_ms = 0;  // whole calls, so the prompts share one beside the running request
   bc.prefill_part_ms = 5;   // and in parts: a shared call never runs in one
-  core::BatchEngine e(m, bc);
-  Collect sink;
-  e.start(&sink);
+  return bc;
+}
+
+// Three prompts (requests 10, 11, 12; two open with the cached head) in one call beside a decoding request (2).
+std::vector<std::vector<int32_t>> share_call(core::BatchEngine &e, SharedModel &m, Collect &sink, int out) {
   e.submit(1, text(kHead, 1), greedy(1));  // leaves the head's snapshot
   sink.wait(1);
   auto other = text(90, 2);
   other[0] = 1;
   e.submit(2, other, greedy(2000));  // decodes beside the call
   m.hold();
-  const std::vector<std::vector<int32_t>> prompts{with_head(100, 11), with_head(130, 12), [] {
-                                                    auto p = text(150, 13);
-                                                    p[0] = 2;
-                                                    return p;
-                                                  }()};
+  std::vector<std::vector<int32_t>> prompts{with_head(100, 11), with_head(130, 12), text(150, 13)};
+  prompts[2][0] = 2;
+  for (size_t i = 0; i < prompts.size(); ++i) e.submit(10 + i, prompts[i], greedy(out));
+  m.release();
+  return prompts;
+}
+
+// leaver: 0 = the call's first request (the shortest), 1 = a later one; retry: the cancelled prompt again, else another with its head.
+void test_cancel(int pad, int leaver, bool retry) {
+  const std::string w = "pad " + std::to_string(pad) + (leaver ? ", a later member leaves" : ", the first member leaves") + (retry ? ", the same prompt again: " : ", another prompt with the head: ");
+  constexpr int kOut = 12;
+  SharedModel m(pad);
+  core::BatchEngine e(m, shared_config());
+  Collect sink;
+  e.start(&sink);
   const uint64_t gone = 10 + static_cast<uint64_t>(leaver);
   m.on_part = [&] { e.cancel(gone); };
-  for (size_t i = 0; i < prompts.size(); ++i) e.submit(10 + i, prompts[i], greedy(kOut));
-  m.release();
+  const auto prompts = share_call(e, m, sink, kOut);
   for (size_t i = 0; i < prompts.size(); ++i) {
     const Got g = sink.wait(10 + i);
     if (10 + i == gone) expect(g.fin == core::Finish::cancelled && g.toks.empty(), w + "the cancelled request ended without a token");
@@ -272,6 +314,46 @@ void test_cancel(int pad, int leaver, bool retry) {
   e.stop();
 }
 
+// leavers: the members cancelled (none, one or two, in one turn of the engine's loop) before the rest of the call is lost.
+void test_lost(int pad, const std::vector<size_t> &leavers) {
+  std::string w = "pad " + std::to_string(pad) + ", a wait expires in the call, members cancelled before it:";
+  for (const size_t i : leavers) w += " " + std::to_string(i);
+  w += leavers.empty() ? " none: " : ": ";
+  constexpr int kOut = 12;
+  SharedModel m(pad);
+  core::BatchEngine e(m, shared_config());
+  Collect sink;
+  e.start(&sink);
+  m.on_part = [&] {
+    for (const size_t i : leavers) e.cancel(10 + i);
+    m.lose_next = true;
+  };
+  const auto prompts = share_call(e, m, sink, kOut);
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    const Got g = sink.wait(10 + i);
+    if (std::find(leavers.begin(), leavers.end(), i) != leavers.end())
+      expect(g.fin == core::Finish::cancelled && g.toks.empty(), w + "the cancelled member " + std::to_string(i) + " ended without a token");
+    else expect(g.fin == core::Finish::length && g.toks == reference(prompts[i], kOut), w + "member " + std::to_string(i) + " keeps its answer");
+  }
+  const auto again = e.stats().wire_recomputed;
+  expect(m.most_members() == 3 && again == prompts.size() - leavers.size(), w + "every member that stayed was computed again (" + std::to_string(again) + ")");
+  bool right = true;
+  for (uint64_t k = 0; k < 6; ++k) {
+    const auto p = k < prompts.size() ? prompts[k] : with_head(100, 50 + static_cast<uint32_t>(k));
+    e.submit(20 + k, p, greedy(kOut));
+    const Got g = sink.wait(20 + k);
+    right &= g.fin == core::Finish::length && g.toks == reference(p, kOut);
+  }
+  expect(right, w + "later answers are a cold run's");
+  e.cancel(2);
+  const Got beside = sink.wait(2);
+  auto other = text(90, 2);
+  other[0] = 1;
+  expect(!beside.toks.empty() && beside.toks == reference(other, static_cast<int>(beside.toks.size())), w + "the answer beside the call is untouched");
+  e.stop();
+  expect(m.on_lost() == 0, w + "no call on a lost slot (" + std::to_string(m.on_lost()) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -279,6 +361,8 @@ int main() {
     for (const int pad : {1, 64})
       for (const int leaver : {0, 1})
         for (const bool retry : {true, false}) test_cancel(pad, leaver, retry);
+    for (const int pad : {1, 64})
+      for (const std::vector<size_t> &leavers : {std::vector<size_t>{}, {0}, {1}, {0, 1}, {1, 2}}) test_lost(pad, leavers);
   } catch (const std::exception &x) {
     std::printf("[FAIL] exception: %s\n", x.what());
     ++g_failures;

@@ -75,6 +75,7 @@ class StepModelAdapter final : public core::StepModel {
   }
   void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
   void prefill_result(int slot) override;
+  std::span<const core::WireTimeouts> wire_timeouts() const override { return m_.wire_timeouts(); }
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
   bool prefill_inputs_advance(double budget_ms) override;
@@ -194,6 +195,13 @@ class StepModelAdapter final : public core::StepModel {
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
+  bool deny_tokens(std::span<const uint64_t> bits) override {
+    if (m_.token_deny()) m_.token_deny()->set(bits);
+    return m_.token_deny() != nullptr;
+  }
+  void deny_slot(int slot, bool on) override {
+    if (m_.token_deny()) m_.token_deny()->slot(slot, on);
+  }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   int32_t prefill_pick() override;

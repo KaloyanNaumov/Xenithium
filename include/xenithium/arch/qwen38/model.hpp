@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -34,11 +35,15 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/expert_store.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/common/wire_bufs.hpp"
+#include "xenithium/arch/common/wire_words.hpp"
+#include "xenithium/arch/qwen38/flag_seq.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/arch/qwen38/pf_merge.hpp"
@@ -49,6 +54,8 @@
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/ple_table.hpp"
 #include "xenithium/arch/qwen38/qsa.hpp"
+#include "xenithium/arch/qwen38/wires.hpp"
+#include "xenithium/core/wire_timeouts.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
@@ -208,6 +215,7 @@ struct ModelOptions {
   // head_rescore T > 0: the two-stage lm_head on decode steps (Head: an int4 RTN copy at load, ~0.27 GB per card for
   // Qwen4-35B-A3B's vocab, scores; each row's top T 16-column tiles rescored by the int8 rows). --lm-head int4-rescore.
   int head_rescore = 0;
+  bool deny_tokens = false;  // room for a set of token ids a slot's picks may not take (TokenDeny)
   bool verify_experts = false;        // hash every expert blob at load and verify after
   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
@@ -891,6 +899,7 @@ class Model {
   // T + util::gumbel(key, pos + pass, token)) with inv_t = 1 / T; inv_t 0 = argmax (greedy). Only with the draft
   // vocabulary head (ModelOptions::mtp_vocab); the target's-lm_head path keeps argmax drafts.
   void set_draft_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
+  TokenDeny *token_deny() { return deny_.get(); }  // null without ModelOptions::deny_tokens
   const StepTimes &times() const { return t_; }
   // Step graphs recorded so far and the host time spent recording + finalizing them (ms).
   int graphs_recorded() const { return graphs_n_; }
@@ -993,7 +1002,8 @@ class Model {
   // Do the two cards hold bit-identical residuals and final-mixer outputs now?
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE, the drafter's << 4), OR over the cards; 0 = none.
-  uint32_t wire_errors();
+  uint32_t wire_errors();  // the waits between the cards that expired so far (bit = wire); 0 = none
+  [[nodiscard]] std::span<const core::WireTimeouts> wire_timeouts() const;  // the expired waits so far, by wire
 
   // The last step's routing (card 0's records; both cards route identically): ids
   // [layer][rows][topk], global expert ids, descending weight.
@@ -1283,6 +1293,7 @@ class Model {
   void gdn_cap_stage(int layer, int rows);  // queues layer's copies (the step's submission)
   void gdn_cap_deliver();                   // after the step: fn per linear layer, in order
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+  std::unique_ptr<TokenDeny> deny_;   // ModelOptions::deny_tokens; null: off
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
   MoeSet ms_;
@@ -1501,7 +1512,8 @@ class Model {
     bool run_tree = false;
     uint64_t path = 0;                 // the last commit's tree path word (rows.hpp kSegPath; 0 = a chain): the GDN replays it
     bool pf_committed = false;        // the last call on the slot was a prefill call (a snapshot may follow)
-    bool broken = false;              // a prefill call of the slot was aborted (no live resume)
+    bool broken = false;              // a prefill call of the slot was aborted, or a wait of its step expired (no live resume)
+    bool tainted = false;             // the drafter's rows of it may be wrong (an expired wait): no snapshot, no live resume
   };
   std::vector<Seq> seqs_;
   int slot_ = 0;
@@ -1572,7 +1584,29 @@ class Model {
   int pf_kv_parity_ = 0;
   // A copy of `sc` with the pair's mailbox at decode region `region` (qs_.layers.size() = the MTP layer's).
   kernels::QsaScratch qsa_pair_region(const kernels::QsaScratch &sc, int region) const;
-  uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
+  // ---- the waits between the cards (wires.cpp) ----
+  void *wire_mem_ = nullptr;     // their error words, pinned host
+  WireWords wires_;
+  WireBufs dec_wire_bufs_, pf_wire_bufs_;  // what an expired wait of a decode step / a prompt call leaves behind
+  std::array<core::WireTimeouts, wires::kKinds.size()> wire_counts_ = [] {
+    std::array<core::WireTimeouts, wires::kKinds.size()> n{};
+    for (size_t i = 0; i < n.size(); ++i) n[i].wire = wires::kKinds[i];
+    return n;
+  }();
+  uint64_t wire_steps_ = 0, pf_calls_ = 0;        // the steps and prompt calls so far
+  uint64_t draft_slots_ = 0, ctx_slots_ = 0;      // the slots of the drafter's passes, and of its context passes, since the last check
+  void wires_init();
+  void wires_count(const std::vector<WireWords::Hit> &hits);
+  void wires_taint(uint64_t slots);
+  void wires_reset(bool step, bool prompt);
+  std::string wires_lines(const std::vector<WireWords::Hit> &hits);
+  void wires_note_draft(int slot);
+  void wires_part_begin();
+  // Called where the host has waited for the step / the prompt call's part (end: the call is done but for the drafter's
+  // context). Throws util::WireTimeoutError with the call's slots when its rows cannot be trusted.
+  void wires_check_step(const std::vector<SeqRows> &segs, std::chrono::steady_clock::time_point t0);
+  void wires_check_prompt(bool end);
+  PromptFlagSeq<kPfLanesMax, kernels::kPairSplitSeqs> pf_seq_;  // the numbers on the split sums' flag lines, per lane
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
   // queues stay as served (without event profiling)

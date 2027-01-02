@@ -204,6 +204,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     if (const std::optional<std::string> why = uneven_mlp_conflict(o))
       throw serve::OptionError(backend_rule(BackendRule::tp_split), "--tp-split " + o.tp_split + " (" + mlp_split_text(c, mo.mlp_columns) + "): " + *why);
   mo.slots = o.slots;
+  mo.deny_tokens = o.cjk_mask != 0;
   mo.step_rows = o.step_rows_or(32);  // 32 = the default (the model runs llama / flint at 8)
   mo.context = o.context;
   mo.kv_pool_tokens = o.kv_pool_tokens;
@@ -563,8 +564,10 @@ class Backend final : public serve::Backend {
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     if (warmup) {
+      model_->set_wire_throw(false);
       const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs));
       std::fprintf(stderr, "server: warm-up took %.0f ms; VRAM free %.2f GiB\n", ms, serve::vram_free_gib(*loader_, *fab_));
+      model_->set_wire_throw(true);
       serve::log_warm_up_wire_errors(model_->wire_errors());
     }
     if (o_.kv_pool_tokens < 0) {  // the auto pool takes the VRAM left once the kernels ran (the warm-up)

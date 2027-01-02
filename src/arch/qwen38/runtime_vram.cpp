@@ -6,6 +6,7 @@
 
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
@@ -50,6 +51,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   ModelVram v{.state_bytes = dec.state_bytes() + pf.state_bytes(),
               .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows, opt.head_rescore).card_bytes() +
                                HeadCands::card_bytes(d.vocab_per_card, d.buf_rows)};
+  if (opt.deny_tokens) v.scratch_bytes += TokenDeny::card_bytes(cfg.vocab);
   if (d.cards == kMaxCards) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)
@@ -152,7 +154,6 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
   z.act = R8 * H * 2;
   z.seg = kStepSegBytes;
   z.lp = R8 * k::kLpRec * 4;
-  z.wire_error = sizeof(uint32_t);
   if (d.cards > 1) {  // one card has no wire
     z.pair_inbox = k::pair_wire_words(cfg.hidden, d.cards) * 4;
     z.moe_inbox = k::moe_wire_words(msh) * 4;
@@ -242,7 +243,7 @@ size_t DecodeBytes::state_bytes() const {
 }
 
 size_t DecodeBytes::scratch_bytes() const {
-  size_t sum = kActBuffers * buf(act) + buf(seg) + buf(lp) + kWireErrors * buf(wire_error) + pair_inbox + moe_inbox;
+  size_t sum = kActBuffers * buf(act) + buf(seg) + buf(lp) + pair_inbox + moe_inbox;
   sum += buf(moe_logits) + buf(moe_route) + buf(moe_h) + buf(moe_partial) + buf(moe_xr);
   if (moe_xq > 0) sum += buf(moe_xq) + buf(moe_xs) + buf(moe_hq) + buf(moe_hs);
   if (hits > 0) sum += buf(hits);

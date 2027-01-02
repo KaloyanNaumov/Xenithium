@@ -33,11 +33,15 @@ xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals 
 xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(pf-merge-host)  # qwen38: the plan of a prompt call for several sequences
+xenithium_test(pad-groups-host)  # the drafter's segment groups at the context limit
+xenithium_test(wires-host)  # qwen38: the error words of the waits between the cards, and the report of one that expired
+xenithium_test(flag-seq-host)  # qwen38: the numbers on the prompt path's flag lines, per line
 xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
 xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
+xenithium_test(han-mask LIBS xenithium_text)  # XENITHIUM_TOKENIZER_MODEL adds a checkpoint's vocabulary
 xenithium_test(chat LIBS xenithium_text)
 target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)

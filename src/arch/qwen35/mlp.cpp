@@ -108,11 +108,11 @@ Mlp::Mlp(Fabric &fab, const Config &cfg, const util::CardSpans &columns, int row
 Mlp::~Mlp() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
-    for (void *p : {(void *)k.gu, (void *)k.h, (void *)k.part, (void *)k.out, (void *)k.silu, (void *)k.wire.inbox, (void *)k.wire.error})
+    for (void *p : {(void *)k.gu, (void *)k.h, (void *)k.part, (void *)k.out, (void *)k.silu, (void *)k.wire.inbox, ext_words_ ? nullptr : (void *)k.wire.error})
       if (p) fab_.release(p);
   for (Rows &r : rows_)
     for (void *p : {(void *)r.gu, h_ext_ ? nullptr : (void *)r.h, (void *)r.part, wire_ext_ ? nullptr : (void *)r.wire.inbox,
-                    wire_ext_ ? nullptr : (void *)r.wire.error})
+                    wire_ext_ || ext_words_ ? nullptr : (void *)r.wire.error})
       if (p) fab_.release(p);
 }
 
@@ -326,6 +326,25 @@ uint32_t Mlp::wire_error(int c) {
   if (!rows_.empty() && rows_[static_cast<size_t>(c)].wire.error)
     fab_.compute(static_cast<size_t>(c)).memcpy(&f, rows_[static_cast<size_t>(c)].wire.error, 4).wait();
   return e | f;
+}
+
+void Mlp::set_wires(int c, uint32_t *word, uint32_t *rows_word, WireBufs &bufs) {
+  const size_t i = static_cast<size_t>(c), C = cards_.size();
+  if (C < 2) return;
+  ext_words_ = true;
+  Card &k = cards_[i];
+  const MlpBytes bytes = bytes_of(cfg_, columns_, c, step_rows_);
+  if (k.wire.error) fab_.release(k.wire.error);
+  k.wire.error = word;
+  bufs.mailbox(i, k.wire.inbox, kernels::pair_wire_words(hidden_, static_cast<int>(C)) * 4);
+  bufs.zero(i, k.gu, bytes.gate_up);
+  bufs.zero(i, k.h, bytes.h);
+  bufs.zero(i, k.part, bytes.part);
+  if (rows_.empty() || wire_ext_) return;
+  Rows &r = rows_[i];
+  if (r.wire.error) fab_.release(r.wire.error);
+  r.wire.error = rows_word;
+  bufs.mailbox(i, r.wire.inbox, kernels::pair_rows_wire_words(rows_max_, hidden_, static_cast<int>(C)) * 4);
 }
 
 }  // namespace xenithium::arch::qwen35
