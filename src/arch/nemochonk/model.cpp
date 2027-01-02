@@ -393,6 +393,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
     log_launches(&prof_log_);
   }
   load_weights(loader, model_dir, opt.draft_head);
+  disk_key_ = "nemochonk:v1:" + model_dir + ":cards=" + std::to_string(nc_) + ":cap=" + std::to_string(cap_) +
+              ":kv=" + std::to_string(kv_int8_ ? 1 : 0) + ":mtp=" + std::to_string(mtp_loaded_ ? 1 : 0) +
+              ":mtp_depth=" + std::to_string(mtp_depth_) + ":draft=" + std::to_string(static_cast<int>(opt.draft_head)) +
+              ":dense_i8=" + std::to_string(dense_int8_ ? 1 : 0) + ":lm_i8=" + std::to_string(lm_head_int8_ ? 1 : 0) +
+              ":hidden=" + std::to_string(cfg_.hidden) + ":head=" + std::to_string(cfg_.n_linear) + "/" + std::to_string(cfg_.n_attn);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   stats_.total_s = std::chrono::duration<double>(Clock::now() - t0).count();
   stats_.vram_per_card_gib = static_cast<double>(card_[0]->total_vram_bytes) / 1073741824.0;
@@ -1567,6 +1572,12 @@ sycl::event Model::all_reduce(int rows, int n, float *CardMem::*part, bf16 *Card
                               : k::pair_reduce_rows(q, rows, n, cm.*part, &cm.rows_wire, par, cm.*out);
     if (c == 0) ev0 = ev;
   }
+  // The mailbox wire has two parity slots. In a prefill, a fast pair of cards can lap a slow pair by a whole call and
+  // its next store to the same parity slot can overtake the slow pair's clear; keep the calls one at a time here. (The
+  // many-row split path has sequence-numbered flags and does not need this; decode steps are already synchronized.)
+  if (prefill_wire_sync_ && nc_ == k::kWireCardsMax && rows < k::kPairSplitMinRows &&
+      fab_.compute(0).ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording)
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   return ev0;
 }
 
@@ -2347,6 +2358,12 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   tokens = vis_map(tokens, n);
   int32_t next_mapped = next_tok;
   if (mtp_loaded_ && vis_ && next_tok >= 0 && next_tok >= vis_->vocab()) vis_->prepare(&next_tok, 1, &next_mapped);
+  struct PrefillSyncGuard {
+    bool &flag;
+    bool prev;
+    ~PrefillSyncGuard() { flag = prev; }
+  } prefill_sync_guard{prefill_wire_sync_, prefill_wire_sync_};
+  prefill_wire_sync_ = true;
 
   const auto t0 = Clock::now();
   if (mtp_loaded_ && mtp_needs_prev_[static_cast<size_t>(slot)]) {
@@ -3009,6 +3026,151 @@ void Model::snap_restore(int slot, int id) {
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   pos_[static_cast<size_t>(slot)] = sn.pos;
   mtp_needs_prev_[static_cast<size_t>(slot)] = mtp_loaded_;
+}
+
+size_t Model::snap_disk_bytes(int slot, int64_t pos) const {
+  if (slot < 0 || slot >= slots_ || pos < 0 || pos > cap_) return 0;
+  const int64_t m_toks = mtp_loaded_ ? std::max<int64_t>(0, pos - 1) : 0;
+  const size_t per = kv_int8_ ? (static_cast<size_t>(2 * cfg_.head_dim + cfg_.dsa_idx_dim) + 12)
+                              : static_cast<size_t>(2 * cfg_.head_dim + cfg_.dsa_idx_dim) * sizeof(bf16);
+  const size_t kv = (static_cast<size_t>(cfg_.n_attn) * static_cast<size_t>(pos) + static_cast<size_t>(m_toks)) * per;
+  return static_cast<size_t>(nc_) * (snap_card_bytes_ + kv);
+}
+
+bool Model::snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes) {
+  const size_t want = snap_disk_bytes(slot, pos);
+  if (slot < 0 || slot >= slots_ || pos <= 0 || pos > cap_ || snap_id < 0 || snap_id >= snap_cap_ || !snaps_[static_cast<size_t>(snap_id)].used ||
+      snaps_[static_cast<size_t>(snap_id)].pos != pos || bytes != want || !dst) {
+    if (util::env_flag("XEN_PF_LOG"))
+      std::fprintf(stderr, "nemochonk: disk export refused slot=%d snap=%d used=%d snap_pos=%lld pos=%lld bytes=%zu want=%zu\n",
+                   slot, snap_id, snap_id >= 0 && snap_id < snap_cap_ ? int(snaps_[static_cast<size_t>(snap_id)].used) : -1,
+                   snap_id >= 0 && snap_id < snap_cap_ ? static_cast<long long>(snaps_[static_cast<size_t>(snap_id)].pos) : -1ll,
+                   static_cast<long long>(pos), bytes, want);
+    return false;
+  }
+  const int64_t m_toks = mtp_loaded_ ? std::max<int64_t>(0, pos - 1) : 0;
+  const size_t slot_off = static_cast<size_t>(slot) * static_cast<size_t>(cap_);
+  const size_t hd = static_cast<size_t>(cfg_.head_dim), idxd = static_cast<size_t>(cfg_.dsa_idx_dim);
+  const auto &sn = snaps_[static_cast<size_t>(snap_id)];
+  uint8_t *p = dst;
+  for (int c = 0; c < nc_; ++c) {
+    if (!sn.host_buf[c]) {
+      if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "nemochonk: disk export: card %d has no host buffer\n", c);
+      return false;
+    }
+    std::memcpy(p, sn.host_buf[c], snap_card_bytes_);
+    p += snap_card_bytes_;
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    auto get = [&](const void *dev, size_t n) {
+      if (n == 0) return;
+      q.memcpy(p, dev, n);
+      p += n;
+    };
+    if (kv_int8_) {
+      for (int i = 0; i < cfg_.n_attn; ++i) {
+        get(cm.dsa_k_cache_i8[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd);
+        get(cm.dsa_v_cache_i8[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd);
+        get(cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] + slot_off * idxd, static_cast<size_t>(pos) * idxd);
+        get(cm.dsa_k_scale[static_cast<size_t>(i)] + slot_off, static_cast<size_t>(pos) * sizeof(float));
+        get(cm.dsa_v_scale[static_cast<size_t>(i)] + slot_off, static_cast<size_t>(pos) * sizeof(float));
+        get(cm.dsa_idx_k_scale[static_cast<size_t>(i)] + slot_off, static_cast<size_t>(pos) * sizeof(float));
+      }
+      if (mtp_loaded_ && m_toks > 0) {
+        get(cm.mtp_k_cache_i8 + slot_off * hd, static_cast<size_t>(m_toks) * hd);
+        get(cm.mtp_v_cache_i8 + slot_off * hd, static_cast<size_t>(m_toks) * hd);
+        get(cm.mtp_idx_k_cache_i8 + slot_off * idxd, static_cast<size_t>(m_toks) * idxd);
+        get(cm.mtp_k_scale + slot_off, static_cast<size_t>(m_toks) * sizeof(float));
+        get(cm.mtp_v_scale + slot_off, static_cast<size_t>(m_toks) * sizeof(float));
+        get(cm.mtp_idx_k_scale + slot_off, static_cast<size_t>(m_toks) * sizeof(float));
+      }
+    } else {
+      for (int i = 0; i < cfg_.n_attn; ++i) {
+        get(cm.dsa_k_cache[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd * sizeof(bf16));
+        get(cm.dsa_v_cache[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd * sizeof(bf16));
+        get(cm.dsa_idx_k_cache[static_cast<size_t>(i)] + slot_off * idxd, static_cast<size_t>(pos) * idxd * sizeof(bf16));
+      }
+      if (mtp_loaded_ && m_toks > 0) {
+        get(cm.mtp_k_cache + slot_off * hd, static_cast<size_t>(m_toks) * hd * sizeof(bf16));
+        get(cm.mtp_v_cache + slot_off * hd, static_cast<size_t>(m_toks) * hd * sizeof(bf16));
+        get(cm.mtp_idx_k_cache + slot_off * idxd, static_cast<size_t>(m_toks) * idxd * sizeof(bf16));
+      }
+    }
+    q.wait();
+  }
+  return p == dst + bytes;
+}
+
+bool Model::snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes) {
+  if (slot < 0 || slot >= slots_ || pos <= 0 || pos > cap_ || bytes != snap_disk_bytes(slot, pos) || !src) return false;
+  wait_meta_evs();
+  const int64_t m_toks = mtp_loaded_ ? std::max<int64_t>(0, pos - 1) : 0;
+  const size_t slot_off = static_cast<size_t>(slot) * static_cast<size_t>(cap_);
+  const size_t hd = static_cast<size_t>(cfg_.head_dim), idxd = static_cast<size_t>(cfg_.dsa_idx_dim);
+  const int H = cfg_.hidden;
+  const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
+  const int qkv_ch_l = local_gdp_heads * (cfg_.gdp_qk_dim * (1 + cfg_.gdp_householder) + cfg_.gdp_v_dim * cfg_.gdp_householder);
+  const size_t conv_elems = static_cast<size_t>(3) * qkv_ch_l;
+  const size_t ssm_elems = static_cast<size_t>(local_gdp_heads) * cfg_.gdp_v_dim * cfg_.gdp_qk_dim;
+  const size_t cb = conv_elems * sizeof(bf16);
+  const size_t sb = ssm_elems * sizeof(float);
+  const uint8_t *p = src;
+  for (int c = 0; c < nc_; ++c) {
+    const uint8_t *sp = p;
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    for (int i = 0; i < cfg_.n_linear; ++i) {
+      q.memcpy(cm.gdp_conv_state[static_cast<size_t>(i)] + static_cast<size_t>(slot) * conv_elems, sp, cb);
+      sp += cb;
+      q.memcpy(cm.gdp_ssm_state[static_cast<size_t>(i)] + static_cast<size_t>(slot) * ssm_elems, sp, sb);
+      sp += sb;
+    }
+    if (mtp_loaded_) {
+      q.memcpy(cm.last_h_slots + static_cast<size_t>(slot) * H, sp, static_cast<size_t>(H) * sizeof(bf16));
+      sp += static_cast<size_t>(H) * sizeof(bf16);
+    }
+    if (sp - p != static_cast<std::ptrdiff_t>(snap_card_bytes_)) return false;
+    p += snap_card_bytes_;
+    auto put = [&](void *dev, size_t n) {
+      if (n == 0) return;
+      q.memcpy(dev, p, n);
+      p += n;
+    };
+    if (kv_int8_) {
+      for (int i = 0; i < cfg_.n_attn; ++i) {
+        put(cm.dsa_k_cache_i8[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd);
+        put(cm.dsa_v_cache_i8[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd);
+        put(cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] + slot_off * idxd, static_cast<size_t>(pos) * idxd);
+        put(cm.dsa_k_scale[static_cast<size_t>(i)] + slot_off, static_cast<size_t>(pos) * sizeof(float));
+        put(cm.dsa_v_scale[static_cast<size_t>(i)] + slot_off, static_cast<size_t>(pos) * sizeof(float));
+        put(cm.dsa_idx_k_scale[static_cast<size_t>(i)] + slot_off, static_cast<size_t>(pos) * sizeof(float));
+      }
+      if (mtp_loaded_ && m_toks > 0) {
+        put(cm.mtp_k_cache_i8 + slot_off * hd, static_cast<size_t>(m_toks) * hd);
+        put(cm.mtp_v_cache_i8 + slot_off * hd, static_cast<size_t>(m_toks) * hd);
+        put(cm.mtp_idx_k_cache_i8 + slot_off * idxd, static_cast<size_t>(m_toks) * idxd);
+        put(cm.mtp_k_scale + slot_off, static_cast<size_t>(m_toks) * sizeof(float));
+        put(cm.mtp_v_scale + slot_off, static_cast<size_t>(m_toks) * sizeof(float));
+        put(cm.mtp_idx_k_scale + slot_off, static_cast<size_t>(m_toks) * sizeof(float));
+      }
+    } else {
+      for (int i = 0; i < cfg_.n_attn; ++i) {
+        put(cm.dsa_k_cache[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd * sizeof(bf16));
+        put(cm.dsa_v_cache[static_cast<size_t>(i)] + slot_off * hd, static_cast<size_t>(pos) * hd * sizeof(bf16));
+        put(cm.dsa_idx_k_cache[static_cast<size_t>(i)] + slot_off * idxd, static_cast<size_t>(pos) * idxd * sizeof(bf16));
+      }
+      if (mtp_loaded_ && m_toks > 0) {
+        put(cm.mtp_k_cache + slot_off * hd, static_cast<size_t>(m_toks) * hd * sizeof(bf16));
+        put(cm.mtp_v_cache + slot_off * hd, static_cast<size_t>(m_toks) * hd * sizeof(bf16));
+        put(cm.mtp_idx_k_cache + slot_off * idxd, static_cast<size_t>(m_toks) * idxd * sizeof(bf16));
+      }
+    }
+    q.wait();
+  }
+  if (p != src + bytes) return false;
+  pos_[static_cast<size_t>(slot)] = pos;
+  mtp_needs_prev_[static_cast<size_t>(slot)] = mtp_loaded_;
+  return p == src + bytes;
 }
 
 void Model::snap_fork(int dst, int src, int id) {

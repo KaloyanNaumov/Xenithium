@@ -7,6 +7,7 @@
 #include "paths.hpp"
 #include "xenithium/serve/tp_split.hpp"
 #include "xenithium/settings/profile.hpp"
+#include "xenithium/util/cards.hpp"
 #include "xenithium/util/token_rules.hpp"
 
 namespace xenithium::settings {
@@ -141,6 +142,36 @@ std::string pool_text(const View &v) { return "must hold at least one context ("
 // A text that is none of the split's forms (the one parser of the value: serve/tp_split.hpp).
 bool tp_split_malformed(const View &v) { return !serve::parse_tp_split(v.get("XEN_TP_SPLIT")); }
 
+// The card spec (XEN_CARD / XEN_Q38_CARD) against the setup's card count: the same expansion the engine's cards_for
+// and the memory plan make (util::card_plan). Syntax, count and duplicates are pure values, judged here; whether a
+// named card is visible is the load's question (the cards.visible engine rule).
+bool card_spec_bad(const View &v, std::string_view card_key, std::string_view tp_key) {
+  const std::string_view spec = v.get(card_key);
+  if (spec.empty()) return false;  // empty = the first cards: always fits the setup
+  const auto tp = v.integer(tp_key);
+  return tp && !util::card_plan(spec, static_cast<int>(*tp)).ok();
+}
+bool card_spec_bad_tp(const View &v) { return card_spec_bad(v, "XEN_CARD", "XEN_TP"); }
+bool card_spec_bad_q38(const View &v) { return card_spec_bad(v, "XEN_Q38_CARD", "XEN_Q38_TP"); }
+
+std::string card_spec_text(const View &v, std::string_view card_key, std::string_view tp_key) {
+  const std::string spec(v.get(card_key));
+  const int tp = static_cast<int>(v.integer(tp_key).value_or(0));
+  switch (util::card_plan(spec, tp).error) {
+    case util::CardSpecError::syntax: return "'" + spec + "' is not a comma-separated list of card numbers";
+    case util::CardSpecError::duplicate: return "'" + spec + "' names a card twice";
+    case util::CardSpecError::count: {
+      std::string all;  // the list example: '1,2' at TP2, '1,2,3,4' at TP4
+      for (int c = 1; c <= tp; ++c) all += (all.empty() ? "" : ",") + std::to_string(c);
+      return "'" + spec + "': TP" + std::to_string(tp) + (tp > 1 ? " runs on one starting card or the cards '" + all + "'" : " runs on one card");
+    }
+    case util::CardSpecError::none: return "'" + spec + "' does not fit the setup";  // unreachable: the predicate refuses on an error only
+  }
+  return "'" + spec + "' does not fit the setup";
+}
+std::string card_spec_text_tp(const View &v) { return card_spec_text(v, "XEN_CARD", "XEN_TP"); }
+std::string card_spec_text_q38(const View &v) { return card_spec_text(v, "XEN_Q38_CARD", "XEN_Q38_TP"); }
+
 bool hot_past_experts(const View &v) {
   const auto hot = v.integer("XEN_HOT");
   return v.profile().max_hot > 0 && hot && *hot > v.profile().max_hot;
@@ -184,7 +215,7 @@ std::vector<Rule> make_generic_rules() {
        .why = "only with lm_head int4-rescore (or auto on a two-head directory)"},
       {.id = "draft-head.needs-checkpoint-drafter", .keys = {"XEN_DRAFT_HEAD"}, .when = is("XEN_DRAFTER", "1"), .why = "needs the checkpoint drafter on"},
       {.id = "prefix-cache.needs-cache",
-       .keys = {"XEN_PREFIX_CACHE_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PREFIX_LIVE", "XEN_PF_RESUME_ALIGN", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE",
+       .keys = {"XEN_PREFIX_CACHE_GIB", "XEN_KV_HOST_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PREFIX_LIVE", "XEN_PF_RESUME_ALIGN", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE",
                 "XEN_PC_FORK_UNSHARED",
                 "XEN_PC_LCP_LOG"},
        .when = is("XEN_PREFIX_CACHE", "1"),
@@ -200,18 +231,19 @@ std::vector<Rule> make_generic_rules() {
        .why = "needs a video decoder (XEN_VISION_FFMPEG)"},
       {.id = "vision.links-need-urls", .keys = {"XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT"}, .when = is_not("XEN_MEDIA_URLS", "0"),
        .why = "needs images by link on"},
-      {.id = "card.tp1-only", .keys = {"XEN_CARD"}, .when = is("XEN_TP", "1"), .why = "only with TP1 (TP2 runs on cards 0 and 1)",
-       .unsupported = Unsupported::refused},
       {.id = "kv-split.four-cards", .keys = {"XEN_KV_SPLIT"}, .when = is("XEN_Q38_TP", "4"),
        .why = "only with TP4 (at TP1 / TP2 each card holds whole KV heads)", .unsupported = Unsupported::refused},
-      {.id = "q38-card.tp1-only", .keys = {"XEN_Q38_CARD"}, .when = is("XEN_Q38_TP", "1"), .why = "only with TP1 (TP2 runs on cards 0 and 1, TP4 on 0-3)",
-       .unsupported = Unsupported::refused},
       {.id = "wire.two-cards", .keys = {"XEN_WIRE"}, .when = is_not("XEN_TP", "1"), .why = "TP1 has no two-card sums"},
 
       // ---- refuses / warns ----
       {.id = "kv-pool.holds-a-context", .kind = RuleKind::refuses, .keys = {"XEN_KV_POOL_TOKENS", "XEN_CONTEXT"}, .custom = pool_below_context,
        .message = pool_text, .fix = "raise XEN_KV_POOL_TOKENS to the max context or more, or lower XEN_CONTEXT"},
       {.id = "tp-split.form", .kind = RuleKind::refuses, .keys = {"XEN_TP_SPLIT"}, .custom = tp_split_malformed, .why = serve::kTpSplitForms},
+      {.id = "card.shape", .kind = RuleKind::refuses, .keys = {"XEN_CARD", "XEN_TP"}, .custom = card_spec_bad_tp, .message = card_spec_text_tp,
+       .why = "the card list does not fit the setup", .fix = "XEN_CARD: one card, one starting card, or XEN_TP card numbers in rank order; empty = the first cards"},
+      {.id = "q38-card.shape", .kind = RuleKind::refuses, .keys = {"XEN_Q38_CARD", "XEN_Q38_TP"}, .custom = card_spec_bad_q38,
+       .message = card_spec_text_q38, .why = "the card list does not fit the setup",
+       .fix = "XEN_Q38_CARD: one card, one starting card, or XEN_Q38_TP card numbers in rank order; empty = the first cards"},
       {.id = "context.kernel-limit", .kind = RuleKind::refuses, .keys = {"XEN_CONTEXT"}, .custom = past_kernel_limit, .message = kernel_limit_text,
        .stage = Stage::model},
       {.id = "context.past-trained", .kind = RuleKind::warns, .keys = {"XEN_CONTEXT"}, .custom = past_trained, .message = yarn_note, .stage = Stage::model},
@@ -270,6 +302,8 @@ std::span<const Rule> engine_rules() {
        .why = "the host RAM the load pins does not fit the free RAM", .stage = Stage::plan, .backend_checked = true},
       {.id = "memory.prefix-cut", .kind = RuleKind::warns, .keys = {"XEN_PREFIX_CACHE_GIB"}, .why = "the load cuts the prefix cache to the host RAM left",
        .stage = Stage::plan, .backend_checked = true},
+      {.id = "memory.kv-host-cut", .kind = RuleKind::warns, .keys = {"XEN_KV_HOST_GIB"},
+       .why = "the load cuts the conversations' host memory to the host RAM left", .stage = Stage::plan, .backend_checked = true},
       {.id = "memory.hot-cut", .kind = RuleKind::warns, .keys = {"XEN_HOT"}, .why = "the load cuts the hot-expert count to what fits",
        .stage = Stage::plan, .backend_checked = true},
       {.id = "memory.cards-busy", .kind = RuleKind::warns, .keys = {}, .why = "other processes hold VRAM on the setup's cards", .stage = Stage::plan,

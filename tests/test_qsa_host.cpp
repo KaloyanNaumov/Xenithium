@@ -24,6 +24,40 @@ float bfr(float v) { return k::bf16_value(k::bf16_bits(v)); }
 void test_host() {
   {
     bool ok = true;
+    for (const int ways : {1, 2, 4})
+      for (int n = 0; n < 70; ++n)
+        for (int side = 0; side < ways; ++side) {
+          int held = 0;
+          for (int b = 0; b < n; ++b) held += b % ways == side;
+          ok &= k::qsa_side_blocks(n, ways, side) == held;
+        }
+    expect(ok, "index split: qsa_side_blocks == the blocks b < n with b % ways == side, 1 / 2 / 4 cards");
+  }
+  {  // the top 512 of the union of the cards' own top 512 == the top 512 of all blocks, down to one key value for every block
+    std::mt19937 rng(7);
+    bool ok = true;
+    for (const int ways : {2, 4})
+      for (const int n : {1, 3, 511, 513, 2049, 5000})
+        for (const uint32_t values : {1u, 3u, 40u, 0x7F000000u}) {
+          std::vector<uint32_t> keys(static_cast<size_t>(n));
+          for (uint32_t &key : keys) key = rng() % values;
+          std::vector<int> met;  // the cards' lists as block ids
+          for (int side = 0; side < ways; ++side) {
+            std::vector<uint32_t> own;
+            for (int b = side; b < n; b += ways) own.push_back(keys[static_cast<size_t>(b)]);
+            for (const int place : k::qsa_ref_select(own.data(), static_cast<int>(own.size()), k::kQsaTopBlocks)) met.push_back(place * ways + side);
+          }
+          std::sort(met.begin(), met.end());  // (ties go to the lowest block: the merge reads the union by block)
+          std::vector<uint32_t> met_keys;
+          for (const int b : met) met_keys.push_back(keys[static_cast<size_t>(b)]);
+          std::vector<int> merged;
+          for (const int at : k::qsa_ref_select(met_keys.data(), static_cast<int>(met.size()), k::kQsaTopBlocks)) merged.push_back(met[static_cast<size_t>(at)]);
+          ok &= merged == k::qsa_ref_select(keys.data(), n, k::kQsaTopBlocks);
+        }
+    expect(ok, "index split: the selection from the cards' lists == the selection over all blocks, 2 / 4 cards, random and tied keys");
+  }
+  {
+    bool ok = true;
     const int dims[3] = {64, 128, 256}, lo[3] = {14, 28, 56}, hi[3] = {22, 43, 85};
     for (int i = 0; i < 3; ++i) {
       const auto b = k::qsa_yarn_bounds(dims[i], 1e7, 262144, 32, 1);

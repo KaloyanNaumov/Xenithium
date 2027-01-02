@@ -220,15 +220,19 @@ sycl::event attn_rows(sycl::queue &q, const GqaShape &s, int m, const GqaCache &
 
 }  // namespace
 
+void gqa_attn_rows_check(const GqaShape &s) {
+  if (s.kv == QsaKv::i8v4) throw std::invalid_argument("gqa_attn_rows: int8 | bf16 KV (int8-v4 runs the fa body)");
+  if (s.grp() != 6 && s.grp() != 12) throw std::invalid_argument("gqa_attn_rows: built for 6 or 12 q heads per kv head");
+}
+
 sycl::event gqa_attn_rows(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                           const gqa_bf16 *qb, gqa_bf16 *attn) {
-  if (s.kv == QsaKv::i8v4) throw std::invalid_argument("gqa_attn_rows: int8 | bf16 KV (int8-v4 runs the fa body)");
+  gqa_attn_rows_check(s);
   const bool i8 = s.kv == QsaKv::i8;
   if (s.grp() == 6) {
     return i8 ? attn_rows<QsaKv::i8, 6, 8>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_rows<QsaKv::bf16, 6, 8>(q, s, m, c, pos_word, y, ldy, qb, attn);
   }
-  if (s.grp() == 12) return i8 ? attn_rows<QsaKv::i8, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_rows<QsaKv::bf16, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn);
-  throw std::invalid_argument("gqa_attn_rows: built for 6 or 12 q heads per kv head");
+  return i8 ? attn_rows<QsaKv::i8, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_rows<QsaKv::bf16, 12, 4>(q, s, m, c, pos_word, y, ldy, qb, attn);
 }
 
 }  // namespace xenithium::kernels

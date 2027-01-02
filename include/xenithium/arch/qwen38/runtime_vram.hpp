@@ -131,6 +131,10 @@ struct DecodeBytes {
   size_t kv_pair_region_words{};
   int kv_pair_regions{};
   size_t qsa_pend{}, qsa_pair_inbox{};
+  // the index keys split by blocks (ModelOptions::index_split; 0: off): this card's places per row, its selection, the
+  // cards' lists and their mailbox, for index_rows rows (a step's, or a prompt batch's: qsa_rows shares them)
+  int index_rows{};
+  size_t index_nblk{}, index_sel{}, index_sel_n{}, index_lists{}, index_inbox{};
   // int8-v4 V centring (ModelOptions::kv_v_mean; 0: off): the QSA layers' V means and the calibration's sums, each
   // [qsa layers][hkv][256] fp32 (kernels::QsaWeights::v_mean, QsaRowsScratch::v_sum)
   size_t qsa_v_mean{};

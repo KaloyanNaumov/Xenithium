@@ -157,6 +157,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
   mo.kv_split = o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads;
+  mo.index_split = o.index_split == "blocks" ? kernels::QsaIndexSplit::blocks : kernels::QsaIndexSplit::replicated;
   mo.kv_v_mean = o.kv_v4_centre && mo.kv == kernels::QsaKv::i8v4;  // (on by default: another KV has nothing to centre)
   qsa_prefill_options(o, Config::parse(cfg), mo);
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
@@ -230,6 +231,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
+  mo.kv_host_gib = o.prefix_cache ? o.kv_host_gib : 0;
   mo.mtp_vocab = o.draft_vocab;  // the drafter's lm_head on the draft vocabulary (0 = all)
   mo.rank_file = o.hot_rank;  // read when it exists (the placement), recorded while serving
   mo.moe_cpu.mode = o.moe_cpu;  // the decode MoE's CPU path for cold experts
@@ -297,6 +299,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
   model::DeployParams p;
   p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4", p.drafter = !mo.mtp_dir.empty();
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
+  p.index_keys_split = mo.index_split == kernels::QsaIndexSplit::blocks;
   if (mo.moe_tp) {  // the decode floor counts the card that reads the most of every expert: the widest span
     int widest = 0;
     for (int card = 0; card < mo.expert_spans.cards; ++card) widest = std::max(widest, mo.expert_spans[card].len);
@@ -372,6 +375,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
                                           .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
+                   .kv_host_gib = mo.kv_host_gib,
                    .process_gib = util::kLoadHostOverheadGib + vision_plan(o, cfg).host_gib,
                    .keep_gib = util::kHostKeepGib,
                    // the reader holds at most kExpertReadAhead layers (fewer on a host with less than four times that free)
@@ -390,7 +394,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
 util::CardSpans most_hot_expert_spans(const serve::Options &o, const model::ModelConfig &cfg) {
   const Config c = Config::parse(cfg);
   const util::CardSpans even = expert_spans(c, o.tp);
-  memory::Available cards = memory::read_available({.cards = o.tp, .first_card = o.card, .emu_card = o.emu_card});
+  memory::Available cards = memory::read_available({.cards = o.tp, .card_spec = o.cards, .emu_card = o.emu_card});
   if (!memory::cards_differ_in_memory(cards)) return even;
   for (memory::CardMemory &card : cards.cards) card.free_gib = card.idle_free_gib;
   util::CardSpans most_hot = even;
@@ -469,7 +473,7 @@ class Backend final : public serve::Backend {
       throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
                                "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.cards, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4, on the specced cards
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
@@ -482,8 +486,9 @@ class Backend final : public serve::Backend {
                                      : m.cards() == 4 ? "each split over the four cards"
                                      : uneven_spans   ? "each split " + expert_spans_text(m.config(), mo.expert_spans) + " over the two cards"
                                                       : "each split over both cards";
+    const std::string tp_note = serve::tp_name(o_);  // names the chosen cards when XEN_CARD specced a set
     std::fprintf(stderr, "server: model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s; hot experts %lld of %lld (%s); graphs %s%s%s\n",
-                 ls.total_s, m.cards() == 1 ? ("TP1 on card " + std::to_string(o_.card)).c_str() : m.cards() == 4 ? "TP4" : "TP2", m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), static_cast<long long>(ls.hot[0]),
+                 ls.total_s, tp_note.c_str(), m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), static_cast<long long>(ls.hot[0]),
                  static_cast<long long>(ls.hot[0] + ls.cold[0]), expert_parts.c_str(), o_.graphs ? "on" : "off",
                  m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) + ")" +
                                      (m.dual_drafters() ? " + the MTP layer for steps of " + std::to_string(m.mtp_from()) + "+ sequences" : std::string())).c_str()

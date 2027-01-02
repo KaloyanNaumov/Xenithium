@@ -133,9 +133,10 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
   return lo < 1e30 ? lo / 1073741824.0 : -1.0;
 }
 
-std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok) {
+std::vector<size_t> cards_for(const l0::Loader &loader, int tp, std::string_view cards_spec, std::string_view arch, bool tp1_ok,
+                              bool tp4_ok) {
   char b[160];
-  if (tp == 4) {  // devices 0-3
+  if (tp == 4) {  // four cards; any four visible ones, rank order as specced
     if (!tp4_ok) {
       std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38, nemochonk and muse_glimmer)", static_cast<int>(arch.size()), arch.data(),
                     tp1_ok ? "one or two cards" : "two cards only");
@@ -145,9 +146,7 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
       std::snprintf(b, sizeof b, "--tp 4: needs four devices, %zu visible", loader.size());
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
-    return {0, 1, 2, 3};
-  }
-  if (!tp1_ok) {
+  } else if (!tp1_ok) {
     if (tp != 2) {
       std::snprintf(b, sizeof b, "--tp 1: %.*s runs on %s", static_cast<int>(arch.size()), arch.data(),
                     tp4_ok ? "two or four cards" : "two cards only (TP2)");  // (TP4: above)
@@ -157,17 +156,47 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
       std::snprintf(b, sizeof b, "%.*s: needs two devices (TP2), %zu visible", static_cast<int>(arch.size()), arch.data(), loader.size());
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
-    return {0, 1};
-  }
-  if (tp == 1 && static_cast<size_t>(card) >= loader.size()) {
-    std::snprintf(b, sizeof b, "--card %d: only %zu device(s)", card, loader.size());
-    throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
-  }
-  if (tp == 2 && loader.size() < 2) {
+  } else if (tp == 2 && loader.size() < 2) {
     std::snprintf(b, sizeof b, "--tp 2: needs two devices, %zu visible (one card: --tp 1)", loader.size());
     throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
   }
-  return tp == 1 ? std::vector<size_t>{static_cast<size_t>(card)} : std::vector<size_t>{0, 1};
+  // The spec's cards (XEN_CARD: empty = the first tp, "N" = the block from N, tp numbers = exactly those). The
+  // settings rule checks syntax, count and duplicates before the load; the visible-device count is known only here.
+  const util::CardPlan plan = util::card_plan(cards_spec, tp);
+  switch (plan.error) {
+    case util::CardSpecError::none: break;
+    case util::CardSpecError::syntax:
+      std::snprintf(b, sizeof b, "--card %.*s: card numbers separated by ',' (empty = the first %d)", static_cast<int>(cards_spec.size()),
+                    cards_spec.data(), tp);
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    case util::CardSpecError::count: {
+      const size_t listed = std::ranges::count(cards_spec, ',') + 1;
+      if (tp == 1) std::snprintf(b, sizeof b, "--card %.*s: TP1 runs on one card (%zu listed)", static_cast<int>(cards_spec.size()), cards_spec.data(), listed);
+      else
+        std::snprintf(b, sizeof b, "--card %.*s: TP%d runs on %s cards or one starting card (%zu listed)", static_cast<int>(cards_spec.size()),
+                      cards_spec.data(), tp, tp == 4 ? "four" : "two", listed);
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    }
+    case util::CardSpecError::duplicate:
+      std::snprintf(b, sizeof b, "--card %.*s: a card appears twice (each card once)", static_cast<int>(cards_spec.size()), cards_spec.data());
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+  }
+  for (const int c : plan.cards)
+    if (static_cast<size_t>(c) >= loader.size()) {
+      std::snprintf(b, sizeof b, "--card %.*s: card %d is not visible (%zu device%s)", static_cast<int>(cards_spec.size()), cards_spec.data(), c,
+                    loader.size(), loader.size() == 1 ? "" : "s");
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    }
+  return std::vector<size_t>(plan.cards.begin(), plan.cards.end());
+}
+
+std::string tp_name(const Options &o) {
+  std::string out = "TP" + std::to_string(o.tp);
+  const util::CardPlan plan = util::card_plan(o.cards, o.tp);
+  if (!plan.ok()) return out;  // a spec the load will refuse adds no name: the refusal is the report
+  if (o.tp == 1) return out + " on card " + std::to_string(plan.cards[0]);  // the empty spec names card 0, as the first banners did
+  if (!o.cards.empty()) out += " on cards " + util::card_numbers_text(std::span<const int>(plan.cards));  // only a chosen set is worth naming
+  return out;
 }
 
 std::vector<server::Device> devices_of(const l0::Loader &loader, const Fabric &fab) {
@@ -208,6 +237,7 @@ void log_ranking(const model::RouteRecord *rec, const std::string &file) {
     return;
   }
   if (!rec) return;  // the model said why (another model's file)
+  if (!rec->damage().empty()) std::fprintf(stderr, "server: WARNING hot-expert ranking: %s; recorded anew\n", rec->damage().c_str());
   std::fprintf(stderr, "server: hot-expert ranking %s: %s; recorded while serving, saved every 60 s of decoding and at exit\n", file.c_str(),
                rec->loaded() ? "the hot set placed from it" : "none yet (the default placement this run)");
 }
