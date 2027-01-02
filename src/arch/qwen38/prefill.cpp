@@ -1515,6 +1515,7 @@ void Model::pf_finish() {
       k::copy_by_kernel(q, hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
     }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
+    if (deny_) deny_->mark(0, rows, R.slot);
     head_->lm_pick(rows);
     head_->wait();
     if (on_rows) on_rows(row_base + 4 * s, rows);

@@ -204,6 +204,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     if (const std::optional<std::string> why = uneven_mlp_conflict(o))
       throw serve::OptionError(backend_rule(BackendRule::tp_split), "--tp-split " + o.tp_split + " (" + mlp_split_text(c, mo.mlp_columns) + "): " + *why);
   mo.slots = o.slots;
+  mo.deny_tokens = o.cjk_mask != 0;
   mo.step_rows = o.step_rows_or(32);  // 32 = the default (the model runs llama / flint at 8)
   mo.context = o.context;
   mo.kv_pool_tokens = o.kv_pool_tokens;

@@ -38,6 +38,7 @@ xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bund
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
+xenithium_test(han-mask LIBS xenithium_text)  # XENITHIUM_TOKENIZER_MODEL adds a checkpoint's vocabulary
 xenithium_test(chat LIBS xenithium_text)
 target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)

@@ -3036,6 +3036,7 @@ void BatchEngine::loop() {
       r.tier = tier;
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
+      m_.deny_slot(slot, r.params.deny_tokens);
       m_.steer_begin(slot, r.id, r.params, r.resumed ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
       m_.frame_begin(slot, r.params);
       if (!r.resumed) r.cached = static_cast<size_t>(start);  // preempted inside its prompt: its first token comes from this prefill
@@ -3147,6 +3148,7 @@ void BatchEngine::loop() {
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
       }
       r->slot = slot;
+      m_.deny_slot(slot, r->params.deny_tokens);
       m_.steer_begin(slot, r->id, r->params, {});
       m_.frame_begin(slot, r->params);
       r->tier = tier;

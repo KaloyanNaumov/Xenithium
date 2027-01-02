@@ -84,6 +84,7 @@ std::string_view capability_name(Capability c) {
     case Capability::yarn: return "yarn";
     case Capability::step_graphs: return "step_graphs";
     case Capability::resume_align: return "resume_align";
+    case Capability::deny_tokens: return "deny_tokens";
   }
   return "?";
 }

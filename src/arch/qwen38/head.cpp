@@ -190,10 +190,13 @@ void Head::lm_pick(int rows, const kernels::SteerRowBias *bias) {
       continue;
     }
     lm_gemm(q, rows, k.out, lm4_[c], k.logits);
+    if (deny_) deny_->apply(c, k.logits, rows);  // a denied id must not take a tile
     kernels::head_select_tiles(q, k.logits, vpc_, rows, vpc_, rescore_, k.sel_scratch, k.tiles);
     ev_[c].lm = kernels::dense_gemm_tiles(q, rows, k.out, lm_[c], k.logits, k.tiles, rescore_ * kernels::head_select_parts(vpc_));
   }
   if (bias) kernels::hc_steer_bias(fab_.compute(0), rows, bias, vpc_, cards_[0].logits, vpc_);
+  if (deny_)  // after the rescore: its int8 rows rewrote the tiles
+    for (size_t c = 0; c < C; ++c) deny_->apply(c, cards_[c].logits, rows);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);

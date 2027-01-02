@@ -98,6 +98,11 @@ class StepModel {
   [[nodiscard]] virtual std::optional<std::vector<std::string>> steering_profiles() const { return std::nullopt; }
   virtual void steer_begin(int slot, uint64_t id, const SamplingParams &p, std::span<const int32_t> replied) { (void)slot, (void)id, (void)p, (void)replied; }
   virtual void steer_end(int slot, bool keep) { (void)slot, (void)keep; }
+  // Token ids some requests may not pick. deny_tokens(bits): the set (bit t of word t / 64, vocab() ids), once after the
+  // load; false = the model cannot. deny_slot: whether the request now on the slot is held to it, before its prompt's
+  // calls. Its logits then hold -inf at those ids for every reader: picks, candidates, logits(), the check of drafts.
+  virtual bool deny_tokens(std::span<const uint64_t> bits) { (void)bits; return false; }
+  virtual void deny_slot(int slot, bool on) { (void)slot, (void)on; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /
