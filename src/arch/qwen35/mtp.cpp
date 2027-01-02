@@ -563,4 +563,17 @@ uint32_t Mtp::wire_error() {
   return e;
 }
 
+void Mtp::set_wires(int c, uint32_t *word, WireBufs &bufs) {
+  const size_t i = static_cast<size_t>(c);
+  if (cards_.size() < 2) return;
+  Card &cd = cards_[i];
+  cd.wire.error = word;  // (its own stays in `mem`)
+  const int H = cfg_.hidden;
+  bufs.mailbox(i, cd.wire.inbox, k::pair_wire_words(H) * 4);
+  for (bf16 *p : {cd.e, cd.xin, cd.res, cd.xn, cd.mix, cd.mlp, cd.hout[0], cd.hout[1]}) bufs.zero(i, p, static_cast<size_t>(rows_) * static_cast<size_t>(H) * 2);
+  if (!cd.fl_wire.inbox) return;
+  cd.fl_wire.error = word;
+  bufs.mailbox(i, cd.fl_wire.inbox, k::pair_rows_wire_words(cd.fl_wire.rows_max, H) * 4);
+}
+
 }  // namespace xenithium::arch::qwen35

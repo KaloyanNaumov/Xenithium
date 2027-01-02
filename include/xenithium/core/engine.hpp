@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/core/wire_timeouts.hpp"
+
 
 namespace xenithium::core {
 
@@ -107,6 +109,7 @@ struct SamplingParams {
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
   SteerParams steer;
+  bool deny_tokens = false;  // the picks never take one of the ids the model was given to deny (StepModel::deny_tokens)
   // Prefix cache: where the conversation's fixed head ends (the server: the system message with the tools, when the
   // prompt starts with one). Every conversation with the same head renders the same tokens up to here, so a snapshot
   // here is continued by the next one (a new chat of the same agent, the next step of a stateless agent). -1 = none.
@@ -169,6 +172,9 @@ struct Event {
   uint8_t drafted = 0;
   uint8_t accepted = 0;
   DraftSource draft_source = DraftSource::drafter;
+  // A speech model's step (StepModel::frame_width > 0): the frame its fed token completed, frame_width codes, code 0
+  // first. Empty on a text model's events and on a speech request's first event (its prompt completes no frame).
+  std::vector<int32_t> frame;
 };
 
 class EventSink {
@@ -278,6 +284,8 @@ struct Stats {
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  std::vector<WireTimeouts> wire_timeouts;  // StepModel::wire_timeouts
+  uint64_t wire_recomputed = 0;     // requests computed again because a wait between the cards expired in a call of theirs
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they
@@ -285,11 +293,17 @@ struct Stats {
   // state, in place from a snapshot, a copy into another slot); snapshots held now.
   uint64_t prefix_queries = 0, prefix_hits = 0;
   uint64_t prefix_live = 0, prefix_restores = 0, prefix_forks = 0;
+  uint64_t prefix_disk_restores = 0;  // requests continued from a disk checkpoint
   uint64_t prefix_holds = 0;  // requests that waited for a running request's prefill of their common prefix
   uint32_t prefix_snapshots = 0;
   // The pinned host RAM those snapshots fill (snapshots x StepModel::snap_host_bytes); nullopt = the model does not
   // report its snapshots' bytes (no prefix cache, the stub engine).
   std::optional<uint64_t> prefix_host_bytes;
+  // Sequences in host memory (StepModel::kv_host_tokens; 0 = no host pool): its size, the tokens held there, the
+  // sequences moved out and back (a fork from one counts as back), and those dropped there for newer ones.
+  int64_t kv_host_tokens = 0, kv_host_used_tokens = 0;
+  uint64_t kv_host_moves_out = 0, kv_host_moves_in = 0, kv_host_drops = 0;
+  uint64_t preemptions_paused = 0;  // of the preemptions, requests whose KV waited there (nothing recomputed)
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
   // Request timing, from submit(): time in the queue, admission to the first token

@@ -206,11 +206,12 @@ Value number_lexeme(std::string digits, double d);
 bool py_int(std::string_view s, Value &out);
 bool py_float(std::string_view s, double &out);
 bool json_finite(const Value &v);
-std::vector<std::string> schema_types(const Value *schema);
+std::vector<std::string> schema_types(const Value *schema, const Value *root = nullptr);
 std::string norm_type(std::string_view t);
 bool coerce(const std::string &value, const std::vector<std::string> &types, Value &out);
 void fix_arg_types(Value &args, const Value *tools, std::string_view name);
-// Qwen4Detector's argument reading (qwen4_detector.py _decode_call over a call's body, the text after <function=NAME>).
+// Qwen4Detector's argument reading (qwen4_detector.py _decode_call over a call's body, the text after <function=NAME>),
+// except that a value may hold a "</parameter>" line.
 Value qwen4_args(std::string_view body, const Value *tools, std::string_view name);
 bool find_json_name(std::string_view s, std::string &name);
 
@@ -218,7 +219,8 @@ bool find_json_name(std::string_view s, std::string &name);
 
 // How a qwen3_xml call's <parameter=K> values become JSON. schema: the qwen3 rule (fix_arg_types). qwen4_detector: as
 // Qwen4Detector (qwen4_detector.py) reads them: <parameter=K>, a line, the value, a line, </parameter> (CRLF accepted),
-// each value typed by the schema's first type (no schema: json.loads, else the text).
+// each value typed by the schema's first type (no schema: json.loads, else the text). Unlike there, a value may hold a
+// "</parameter>" line (qwen4_args).
 enum class ToolArgs : uint8_t { schema, qwen4_detector };
 struct Qwen3ParserOptions {
   bool raw_content = false;           // tool_choice "none": calls dropped, the text around them kept as content

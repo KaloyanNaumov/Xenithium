@@ -465,7 +465,26 @@ void recovery_cases(const text::ChatFormat &fmt) {
   const std::string inline_call = "Checking.\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>";
   const Parsed ls = want_of("Checking.\n", "", {{"terminal", "{\"command\": \"ls\"}"}});
   recovery_case(fmt, "call_in_thinking", true, t, inline_call, ls);
-  recovery_case(fmt, "call_in_thinking_cut", true, t, "Checking.\n<function=terminal>\n<parameter=command>\nls", want_of("Checking.\n", "", {{"terminal", "{}"}}));
+  recovery_case(fmt, "call_in_thinking_cut", true, t, "Checking.\n<function=terminal>\n<parameter=command>\nls",
+                want_of("Checking.\n", "<tool_call>\n<function=terminal>\n<parameter=command>\nls", {}));
+  // The output ends inside a call (max_tokens, a stop string): text, not a call with the open argument missing.
+  recovery_case(fmt, "cut_in_name", false, t, "a<tool_call>\n<function=term", want_of("", "a<tool_call>\n<function=term", {}));
+  recovery_case(fmt, "cut_in_second_call", false, t,
+                "<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=execute_code>\n<parameter=code>\nx",
+                want_of("", "<tool_call>\n<function=execute_code>\n<parameter=code>\nx", {{"terminal", "{\"command\": \"ls\"}"}}));
+  json::Value rq;
+  check(json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}])", rq), "required tools parse");
+  recovery_case(fmt, "cut_before_required", false, &rq, "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n",
+                want_of("", "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n", {}));
+  recovery_case(fmt, "closing_tags_missing", false, &rq, "<tool_call>\n<function=write>\n<parameter=path>\n/a\n</parameter>\n<parameter=content>\nx\n</parameter>\n",
+                want_of("", "", {{"write", "{\"path\": \"/a\", \"content\": \"x\"}"}}));
+  // An argument whose schema is a local $ref has that schema's type; references that lead only to each other name none.
+  json::Value rf;
+  check(json::parse(R"([{"type":"function","function":{"name":"find","parameters":{"type":"object","properties":{"filter":{"$ref":"#/$defs/Filter"},"loop":{"$ref":"#/$defs/A"}},
+    "$defs":{"Filter":{"type":"object","properties":{"a":{"type":"integer"}}},"A":{"anyOf":[{"$ref":"#/$defs/B"},{"$ref":"#/$defs/B"}]},"B":{"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/A"}]}}}}}])", rf), "$ref tools parse");
+  recovery_case(fmt, "ref_argument", false, &rf,
+                "<tool_call>\n<function=find>\n<parameter=filter>\n{\"a\": 1}\n</parameter>\n<parameter=loop>\n7\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "", {{"find", "{\"filter\": {\"a\": 1}, \"loop\": \"7\"}"}}));
   // ... another name stays reasoning (the reference does too), and so does a name cut off before its `>`.
   recovery_case(fmt, "call_in_thinking_unknown_name", true, t, "a <function=x> b</think>c", want_of("a <function=x> b", "c", {}));
   recovery_case(fmt, "call_in_thinking_cut_name", true, t, "a <function=termin", want_of("a <function=termin", "", {}));
@@ -699,6 +718,47 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
           for (const auto &g : got) all += "[" + g + "]";
           check(got == c.a && parser->tool_calls() == static_cast<int>(c.a.size()), std::string(format) + " parser: " + c.what + " (pieces of " + std::to_string(step) + "): " + all);
         }
+  }
+  {  // qwen4: a value with a "</parameter>" line of its own. It ends at the one the rest of the call follows
+    auto json_args = [](std::initializer_list<std::pair<const char *, std::string>> args) {
+      json::Value v = json::Value::object();
+      for (const auto &[name, value] : args) v.set(name, json::Value::string(value));
+      return json::dump(v, json::Style::python);
+    };
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}}}])", tools);
+    auto value = [](const std::string &name, const std::string &v) { return "<parameter=" + name + ">\n" + v + "\n</parameter>\n"; };
+    auto call = [](const std::string &values) { return "<tool_call>\n<function=w>\n" + values + "</function>\n</tool_call>"; };
+    const std::string b = value("b", "x"), line = "one\n</parameter>\ntwo", example = "Use:\n```\n" + value("path", "foo") + "```\nend",
+                      two = "```\n" + value("a", "1") + value("b", "2") + "```\nend", quote = "one\n</parameter>\nthen\n" + call(b) + "\nend", open = "one\n<parameter=foo>\ntwo";
+    struct Case { const char *what; std::string reply; std::vector<std::string> args; };
+    const Case cases[] = {
+        {"a line", call(value("a", line)), {json_args({{"a", line}})}},
+        {"a line, then a parameter", call(value("a", line) + b), {json_args({{"a", line}, {"b", "x"}})}},
+        {"a line, then a second call", call(value("a", line)) + "\n" + call(b), {json_args({{"a", line}}), json_args({{"b", "x"}})}},
+        {"an example", call(value("a", example)), {json_args({{"a", example}})}},
+        {"an example, then a parameter", call(value("a", example) + b), {json_args({{"a", example}, {"b", "x"}})}},
+        {"an example with the tool's own names", call(value("a", two)), {json_args({{"a", two}})}},
+        {"a line, then a whole call", call(value("a", quote)), {json_args({{"a", quote}})}},
+        {"an opening line alone", call(value("a", open) + b), {json_args({{"a", open}, {"b", "x"}})}},
+        {"a parameter the tool does not have", call(value("a", "1y") + value("c", "z")), {json_args({{"a", "1y"}, {"c", "z"}})}},
+        {"closed twice", call(value("a", "1y\n</parameter>") + b), {json_args({{"a", "1y"}, {"b", "x"}})}},
+        {"text after the last value", call(value("a", "1y") + "stray\n"), {json_args({{"a", "1y"}})}},
+        {"text between two parameters", call(value("a", "1y") + ",\n" + b), {json_args({{"a", "1y"}, {"b", "x"}})}},
+        {"a misspelt next parameter", call(value("a", "1y") + "<parameter name=\"b\">\nx\n</parameter>\n"), {json_args({{"a", "1y"}})}},
+        {"text for </function>, then a second call", "<tool_call>\n<function=w>\n" + value("a", "1y") + "Done.\n</tool_call>\n" + call(b), {json_args({{"a", "1y"}}), json_args({{"b", "x"}})}}};
+    for (const Case &c : cases)
+      for (const size_t step : {size_t{1}, size_t{9}, c.reply.size()}) {
+        auto parser = text::open_chat_format("qwen4")->parser(false, &tools);
+        std::vector<text::Delta> d;
+        for (size_t i = 0; i < c.reply.size(); i += step) parser->feed(std::string_view(c.reply).substr(i, step), d);
+        parser->finish(d);
+        std::vector<std::string> got;
+        std::string all;
+        for (const auto &x : d)
+          if (x.kind == text::Delta::tool_args) got.push_back(x.text), all += x.text;
+        check(got == c.args, std::string("qwen4 parser, a </parameter> line in a value: ") + c.what + " (pieces of " + std::to_string(step) + "): " + all);
+      }
   }
   check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
   {

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -36,6 +38,7 @@
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/cards.hpp"
@@ -162,6 +165,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
   bc.prefix_mark_min = o.prefix_mark_min;
   bc.prefix_live = o.prefix_live != 0;
+  bc.prefix_disk_dir = o.prefix_cache_disk;
+  if (o.prefix_cache_disk_gib >= 0) bc.prefix_disk_gib = o.prefix_cache_disk_gib;
+  bc.prefix_disk_max_age_s = o.prefix_cache_disk_max_age_s;
   bc.prefix_mark_last = o.pc_mark_last != 0;  // the snapshot store's policy (on by default; 0 / 0 = the plain LRU store)
   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
   bc.prefix_mark_head = o.pc_mark_head != 0;  // the shared head's snapshot (system message + tools)
@@ -236,6 +242,22 @@ int server_main(int argc, char **argv) {
   xenithium::server_cli::Provenance provenance;
   if (const int rc = xenithium::server_cli::parse(argc, argv, o, command_line, provenance); rc >= 0) return rc;
   if (const int rc = xenithium::server_cli::check_settings(o, command_line); rc >= 0) return rc;
+  // --otlp-traces-endpoint, judged before anything loads: the URL, the protocol (OTEL_EXPORTER_OTLP_TRACES_PROTOCOL) and
+  // the resource's service.name (OTEL_SERVICE_NAME).
+  std::string otel_url, otel_service = "xenithium";
+  xenithium::server::otel::Protocol otel_protocol = xenithium::server::otel::Protocol::protobuf;
+  if (!o.otlp_traces_endpoint.empty()) {
+    std::string oerr;
+    const char *proto = xenithium::util::env_value("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL");
+    if (!xenithium::server::otel::normalize_endpoint(o.otlp_traces_endpoint, otel_url, oerr) ||
+        !xenithium::server::otel::parse_protocol(proto ? proto : "", otel_protocol, oerr)) {
+      std::fprintf(stderr, "%s\n", oerr.c_str());
+      return 2;
+    }
+    if (const char *sn = xenithium::util::env_value("OTEL_SERVICE_NAME"); sn && *sn) otel_service = sn;
+    std::fprintf(stderr, "server: request spans to %s (OTLP/%s, service.name %s; --otlp-traces-endpoint)\n", otel_url.c_str(),
+                 otel_protocol == xenithium::server::otel::Protocol::json ? "JSON" : "protobuf", otel_service.c_str());
+  }
   // --emu-card reaches the device layer and the kernels (one in a shared library) through the environment, before any
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
@@ -302,7 +324,7 @@ int server_main(int argc, char **argv) {
                      ? " (generation_config.json)"
                      : " (launch settings over generation_config.json)");
   }
-  const auto eos = eos_ids(o.model_dir, tok);
+  auto eos = eos_ids(o.model_dir, tok);
 
   std::unique_ptr<serve::Backend> backend;  // owns the model the engine steps (declared first: destroyed last)
   std::unique_ptr<core::Engine> engine;
@@ -328,10 +350,24 @@ int server_main(int argc, char **argv) {
       return 2;
     }
     vocab = backend->vocab();
+    if (std::vector<int32_t> own = backend->eos_ids(); !own.empty()) eos = std::move(own);  // a speech model's end of speech
     core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
+    // A model of frames (speech) samples audio codes, which the text's lookup drafts cannot guess (the engine refuses
+    // them on it); the setting is not one such an arch reads, so its default is left out here rather than refused.
+    if (backend->step_model().frame_width() > 0) bc.lookup = 0;
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
+    }
+    if (o.cjk_mask) {  // before the first step
+      const std::vector<uint64_t> han = text::han_token_set(tok, vocab);
+      if (!backend->step_model().deny_tokens(han)) {
+        std::fprintf(stderr, "server: --cjk-mask 1: this model cannot deny tokens\n");
+        return 2;
+      }
+      std::fprintf(stderr, "server: Chinese character mask: %lld of %lld token ids, default %s (--cjk-mask)\n",
+                   static_cast<long long>(std::transform_reduce(han.begin(), han.end(), int64_t{0}, std::plus<>(), [](uint64_t w) { return std::popcount(w); })),
+                   static_cast<long long>(vocab), o.cjk_mask_default.c_str());
     }
     auto be = std::make_unique<core::BatchEngine>(backend->step_model(), bc);
     backend->start(*be, tok, o.warmup);
@@ -351,8 +387,14 @@ int server_main(int argc, char **argv) {
                  *scfg.thinking ? "on" : "off");
   scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
   scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
+  using Mask = xenithium::server::Config::CjkMask;
+  if (o.cjk_mask)
+    scfg.cjk_mask = o.cjk_mask_default == "on" ? Mask::on : o.cjk_mask_default == "off" ? Mask::off : Mask::automatic;
   scfg.grammar_match = std::chrono::milliseconds(o.grammar_match_ms);
   scfg.eos_ids = eos;
+  scfg.otlp_traces_endpoint = otel_url;
+  scfg.otlp_protocol = otel_protocol;
+  scfg.otel_service_name = otel_service;
   if (text::xgrammar_available()) {
     std::error_code ec;
     const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
@@ -360,6 +402,7 @@ int server_main(int argc, char **argv) {
   }
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
+  scfg.speech = backend ? backend->speech() : nullptr;  // Speech output (a speech model: POST /v1/audio/speech)
   if (backend) {  // What the model runs on (GET /v1/models): its cards, their count the TP width
     scfg.devices = backend->devices();
     scfg.tensor_parallel = static_cast<int>(scfg.devices.size());

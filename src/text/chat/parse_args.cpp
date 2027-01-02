@@ -134,34 +134,64 @@ bool json_finite(const Value &v) {
   return true;
 }
 
-// The types a schema node names: `type, the types of `enum` values, anyOf/oneOf/allOf; a schema
-// node that names nothing counts as "string".
-std::vector<std::string> schema_types(const Value *schema) {
-  std::vector<std::string> types;
+// A local reference ("#/$defs/X") followed from the function's parameters schema; nullptr when it leads nowhere.
+const Value *schema_ref(const Value *root, std::string_view ref) {
+  if (!root || ref.substr(0, 2) != "#/") return nullptr;
+  const Value *v = root;
+  for (ref.remove_prefix(2); v; ) {
+    const size_t cut = ref.find('/');
+    std::string key(ref.substr(0, cut));
+    for (const auto &[esc, ch] : {std::pair<std::string_view, char>{"~1", '/'}, {"~0", '~'}})
+      for (size_t p = 0; (p = key.find(esc, p)) != npos; ++p) key.replace(p, 2, 1, ch);
+    v = v->is_object() ? v->get(key) : nullptr;
+    if (cut == npos) break;
+    ref.remove_prefix(cut + 1);
+  }
+  return v;
+}
+
+// The types a schema node names: `type`, the types of `enum` values, anyOf/oneOf/allOf, a local $ref's (root = the
+// schema it is resolved in); with none of those, properties mean an object and items an array. A node that names
+// nothing counts as "string".
+// `left`: the nodes still looked at. References share nodes, so alternatives of alternatives can name a node very often.
+static void add_schema_types(const Value *schema, const Value *root, int &left, std::vector<std::string> &types) {
   auto add = [&](std::string_view t) {
     for (const auto &x : types)
       if (x == t) return;
     types.emplace_back(t);
   };
-  if (!schema || !schema->is_object()) return {"string"};
+  if (left-- <= 0) return;
+  if (!schema || !schema->is_object()) return add("string");
+  const size_t before = types.size();
+  bool named = false;
   if (const Value *t = schema->get("type")) {
-    if (t->is_string()) add(t->str);
+    if (t->is_string()) add(t->str), named = true;
     for (const auto &e : t->arr)
-      if (e.is_string()) add(e.str);
+      if (e.is_string()) add(e.str), named = true;
   }
   if (const Value *en = schema->get_array("enum"))
-    for (const auto &e : en->arr)
+    for (const auto &e : en->arr) {
+      named = true;
       add(e.is_null()     ? "null"
           : e.is_bool()   ? "boolean"
           : e.is_number() ? (e.is_int() ? "integer" : "number")
           : e.is_string() ? "string"
           : e.is_array()  ? "array"
                           : "object");
+    }
   for (const char *k : {"anyOf", "oneOf", "allOf"})
     if (const Value *ch = schema->get_array(k))
-      for (const auto &c : ch->arr)
-        for (const auto &t : schema_types(&c)) add(t);
-  if (types.empty()) types.emplace_back("string");
+      for (const auto &c : ch->arr) add_schema_types(&c, root, left, types), named = true;
+  if (const std::string *ref = schema->get_string("$ref")) add_schema_types(schema_ref(root, *ref), root, left, types), named = true;
+  if (named || types.size() != before) return;
+  add(schema->get_object("properties") ? "object" : schema->get("items") ? "array" : "string");
+}
+
+std::vector<std::string> schema_types(const Value *schema, const Value *root) {
+  std::vector<std::string> types;
+  int left = 256;
+  add_schema_types(schema, root, left, types);
+  if (types.empty()) types.emplace_back("string");  // (references that lead only to each other)
   return types;
 }
 
@@ -219,28 +249,32 @@ bool coerce(const std::string &value, const std::vector<std::string> &types, Val
   return false;
 }
 
-// The `properties` of the first request tool named `name`; nullptr when absent or empty.
-const Value *tool_properties(const Value *tools, std::string_view name) {
+// The parameters schema of the first request tool named `name`; nullptr when absent.
+static const Value *tool_parameters(const Value *tools, std::string_view name) {
   if (!tools || !tools->is_array()) return nullptr;
   for (const auto &t : tools->arr) {
     const Value *fn = t.get_object("function");
     const std::string *n = fn ? fn->get_string("name") : nullptr;
-    if (!n || *n != name) continue;
-    const Value *p = fn->get_object("parameters");
-    const Value *props = p ? p->get_object("properties") : nullptr;
-    return props && !props->obj.empty() ? props : nullptr;
+    if (n && *n == name) return fn->get_object("parameters");
   }
   return nullptr;
 }
 
+// Its `properties`; nullptr when absent or empty.
+const Value *tool_properties(const Value *tools, std::string_view name) {
+  const Value *p = tool_parameters(tools, name);
+  const Value *props = p ? p->get_object("properties") : nullptr;
+  return props && !props->obj.empty() ? props : nullptr;
+}
+
 void fix_arg_types(Value &args, const Value *tools, std::string_view name) {
-  const Value *props = tool_properties(tools, name);
+  const Value *props = tool_properties(tools, name), *root = tool_parameters(tools, name);
   if (!props) return;
   for (auto &kv : args.obj) {
     const Value *prop = props->get(kv.first);
     if (!prop || !prop->is_object() || !kv.second.is_string()) continue;
     Value typed;
-    if (coerce(kv.second.str, schema_types(prop), typed)) kv.second = std::move(typed);
+    if (coerce(kv.second.str, schema_types(prop, root), typed)) kv.second = std::move(typed);
   }
 }
 
@@ -331,41 +365,65 @@ const Value *qwen4_properties(const Value *tools, std::string_view name) {
   return nullptr;
 }
 
+constexpr std::string_view kQwen4Open = "<parameter=", kQwen4Close = "\n</parameter>";
+
+// Where the value that starts at `from` ends: the "\n</parameter>" that the rest of the call follows (markup or the end of the
+// body). One with text after it is the value's own, and so is one that closes a "<parameter=" line inside the value
+// (`paired`). Without such an end, or with another parameter before it: the first one. npos: the value is never closed.
+// Not told apart: a value with an unclosed "<parameter=" line and one close too many later in the call read as an example
+// that quotes the parameters between them.
+size_t qwen4_value_end(std::string_view b, size_t from) {
+  const size_t first = b.find(kQwen4Close, from);
+  for (const bool paired : {true, false}) {
+    size_t open = from, quoted = 0;
+    for (size_t c = first; c != npos; c = b.find(kQwen4Close, c + kQwen4Close.size())) {
+      for (; paired && (open = b.find(kQwen4Open, open)) < c; open += kQwen4Open.size()) quoted += open == from || b[open - 1] == '\n';
+      if (quoted > 0) {
+        --quoted;
+        continue;
+      }
+      const std::string_view rest = b.substr(skip_space(b, c + kQwen4Close.size()));
+      if (rest.empty() || rest.front() == '<')
+        return !paired && b.substr(first, c - first).find("\n<parameter=") != npos ? first : c;
+    }
+  }
+  return first;
+}
+
 }  // namespace
 
-// _decode_call's arguments: CRLF -> LF, then every `(?:^|\n)<parameter=(KEY.*?)>\n(VALUE.*?)\n</parameter>` (DOTALL)
-// in order, a repeated key keeping its first position and its last value.
+// _decode_call's arguments: CRLF -> LF, then every `(?:^|\n)<parameter=(KEY.*?)>\n(VALUE)\n</parameter>` (DOTALL)
+// in order, a repeated key keeping its first position and its last value. The reference ends a VALUE at the first
+// "\n</parameter>", which cuts a text that has such a line: see qwen4_value_end.
 Value qwen4_args(std::string_view body0, const Value *tools, std::string_view name) {
   std::string b;
   b.reserve(body0.size());
   for (size_t i = 0; i < body0.size(); ++i)
     if (!(body0[i] == '\r' && i + 1 < body0.size() && body0[i + 1] == '\n')) b += body0[i];
   const Value *props = qwen4_properties(tools, name);
-  constexpr std::string_view kOpen = "<parameter=", kClose = "\n</parameter>";
   Value args = Value::object();
   size_t pos = 0;
   bool at_start = true;  // the ^ alternative: only at offset 0
   while (true) {
     size_t key = std::string::npos, cand = std::string::npos;
-    if (at_start && starts_with(b, kOpen)) {
-      key = kOpen.size();
+    if (at_start && starts_with(b, kQwen4Open)) {
+      key = kQwen4Open.size();
     } else {
-      cand = b.find(std::string("\n").append(kOpen), pos);
+      cand = b.find(std::string("\n").append(kQwen4Open), pos);
       if (cand == std::string::npos) break;
-      key = cand + 1 + kOpen.size();
+      key = cand + 1 + kQwen4Open.size();
     }
     at_start = false;
-    // the lazy key ends at the first ">\n"; the lazy value at the first "\n</parameter>" after it (a later ">\n"
-    // cannot find a "\n</parameter>" the first one did not)
+    // the lazy key ends at the first ">\n"; a later one cannot find a "\n</parameter>" the first one did not
     const size_t gt = b.find(">\n", key);
-    const size_t vend = gt == std::string::npos ? std::string::npos : b.find(kClose, gt + 2);
+    const size_t vend = gt == std::string::npos ? std::string::npos : qwen4_value_end(b, gt + 2);
     if (vend == std::string::npos) {
       if (cand != std::string::npos) pos = cand + 1;
       continue;
     }
     const std::string k = b.substr(key, gt - key);
     args.set(k, qwen4_value(b.substr(gt + 2, vend - gt - 2), props ? props->get(k) : nullptr));
-    pos = vend + kClose.size();
+    pos = vend + kQwen4Close.size();
   }
   return args;
 }

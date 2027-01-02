@@ -36,6 +36,46 @@ with `bits=4`, `group_size=128`, `sym=true`, `format="gptq"`, `pack_dtype="int32
 The verified bake is published as
 [`muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128).
 
+## Thinkingless variant
+
+[`Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless`](https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless)
+is the BF16 base checkpoint with a closed-form, effort-gated rank-1 weight-space edit merged into 11 sites
+(10 `self_attn.o_proj` layers + layer-51 `self_attn.gate_proj`, alpha/r = 1), fitted from counterfactual
+rollouts with zero gradient steps. The MLP, embeddings, `lm_head`, vision tower and tokenizer are unchanged
+from base, so it uses the same `muse_glimmer` arch and DFlash 2 assistant. The author recommends `high`/`xhigh`
+reasoning effort; `low`/`medium` preserve GPQA but regress on hard LCB.
+
+The bake is the same plain GPTQ int4 g128 symmetric recipe (calibrated on the same 129 samples). The merged
+BF16 source was produced by applying the published PEFT adapter to `meta-models/Muse-Glimmer-1.5-30B` and
+verified bit-exact against the published merged tensor. It is published as
+[`muni501/Muse-Glimmer-1.5-30B-Thinkingless-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-Thinkingless-GPTQ-Int4-G128),
+which also carries `lm_head-w4.safetensors` (int4 g128 `lm_head.qweight` / `.scales` / `.qzeros`, picked up
+by `XEN_LM_HEAD=auto` as `int4-rescore`).
+
+The preset `models/presets/muse-glimmer-30b-thinkingless.env` points at it (same settings as
+`muse-glimmer-30b.env`):
+
+```bash
+XEN_MODEL_ENV=muse-glimmer-30b-thinkingless XEN_MODEL=/path/to/Muse-Glimmer-1.5-30B-Thinkingless-GPTQ-Int4-G128 \
+XEN_DRAFTER_MODEL=/path/to/Muse-Glimmer-1.5-30B-assistant scripts/start-server.sh
+```
+
+`xenithium-bench --suite quick` on 2 × Intel Arc Pro B70 (TP2, 8 slots, 2M-token KV pool, int8 KV,
+DFlash 2 + vision, int4-rescore head; 125 requests, 0 failures):
+
+| Metric | Result |
+|---|---:|
+| Single-stream decode (benchmark mix) | 310 tok/s |
+| Agentic mix | 284 tok/s |
+| Throughput at 1 / 4 / 8 streams | 197 / 472 / 625 tok/s |
+| Prefill at 2K / 8K / 32K | 5,280 / 5,384 / 4,975 tok/s |
+| Decode at 32K context | 144 tok/s |
+| Accepted tokens per speculative step | 4.25 |
+
+Per-step latency and prefill match the base int4 bake; the DFlash 2 assistant was trained on base, so
+acceptance is close to base (4.25 vs 4.29 tokens/step in the table above), and a decode-only sweep of
+`XEN_DRAFTER_CUT`, `XEN_DRAFT_DEPTHS` and `XEN_ADAPTIVE_DEPTH` showed no reproducible gain.
+
 ## Meta's own int4 checkpoint
 
 `meta-models/Muse-Glimmer-1.5-30B-INT4` is trained for int4 (QAT): `w = (q + o) s` with a scale `s` and a fractional offset `o`
@@ -97,7 +137,9 @@ Slightly fewer drafts are accepted, because the drafter picks from the int4 rows
 0.65 GiB more VRAM (the auto KV pool went from 987,000 to 885,000 tokens), and the load takes longer. It is off by default.
 
 The server accepts top-level `enable_thinking` and `thinking.type` as well as
-`chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools (or with `tool_choice: "none"`) then starts
+`chat_template_kwargs`. Disabling thinking also drops the request's
+`reasoning_effort`: the prompt then states the template's lowest (`low`), or its default (`xhigh`) when the request has
+tools. A request without tools (or with `tool_choice: "none"`) then starts
 the answer to the user at once. With tools the prompt already holds an empty message to itself, so the
 model goes straight to a tool call, a commentary or the answer.
 

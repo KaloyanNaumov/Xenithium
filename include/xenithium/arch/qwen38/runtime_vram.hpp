@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -114,10 +116,9 @@ struct ModelDims {
 // The decode step's buffers (buf_rows rows) and the slots' states (Model's constructor).
 struct DecodeBytes {
   static constexpr int kActBuffers = 4;   // xa, ya, xm, ym
-  static constexpr int kWireErrors = 2;   // the pair and MoE wires' error words
   static constexpr int kParities = 2;     // a GDN layer's windows and pending logs per parity
   static constexpr int kVMeanBuffers = 2;  // qsa_v_mean: the means and the calibration's sums
-  size_t act{}, seg{}, lp{}, wire_error{};
+  size_t act{}, seg{}, lp{};
   size_t pair_inbox{}, moe_inbox{};
   size_t moe_logits{}, moe_route{}, moe_h{}, moe_partial{}, moe_xr{};
   size_t moe_xq{}, moe_xs{}, moe_hq{}, moe_hs{};  // the W4A8 decode's activations (0: W4A16)
@@ -131,6 +132,10 @@ struct DecodeBytes {
   size_t kv_pair_region_words{};
   int kv_pair_regions{};
   size_t qsa_pend{}, qsa_pair_inbox{};
+  // the index keys split by blocks (ModelOptions::index_split; 0: off): this card's places per row, its selection, the
+  // cards' lists and their mailbox, for index_rows rows (a step's, or a prompt batch's: qsa_rows shares them)
+  int index_rows{};
+  size_t index_nblk{}, index_sel{}, index_sel_n{}, index_lists{}, index_inbox{};
   // int8-v4 V centring (ModelOptions::kv_v_mean; 0: off): the QSA layers' V means and the calibration's sums, each
   // [qsa layers][hkv][256] fp32 (kernels::QsaWeights::v_mean, QsaRowsScratch::v_sum)
   size_t qsa_v_mean{};
@@ -241,16 +246,22 @@ struct ColdBytes {
   size_t stage_table{}, stage_list{};
   size_t fetch_table{}, fetch_flags{};  // per fetch buffer
   size_t cold_flags{};                  // when cold_flags_on
-  size_t cpu_state{};                   // ModelOptions::moe_cpu not off (its other checks may still refuse it)
+  size_t cpu_state{};                   // when moe_cpu_runs
   [[nodiscard]] int64_t blobs() const;
 };
 [[nodiscard]] ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards);
+// Why the decode MoE's CPU path (ModelOptions::moe_cpu, not off) cannot run these experts with these options on this
+// host; nullopt when it can. Known before the load, so the set-aside and the load answer alike.
+[[nodiscard]] std::optional<std::string> moe_cpu_refusal(const Config &cfg, const ModelOptions &opt, int cards);
+// The CPU path is asked for and runs once some experts stay cold. What gives way to it (the exchange, the expert cache,
+// the layer-ahead fetch) goes by this, not by the mode asked for: a refused path must not turn them off too.
+[[nodiscard]] bool moe_cpu_runs(const Config &cfg, const ModelOptions &opt, int cards);
 // ModelOptions::prefill_fetch as the load takes it: a count as given; auto (-1) on one card with expert TP and no MoE CPU
 // path: what covers a layer's cold experts beside the cold-expert stage (cold_total over every layer of the card), see
 // kPfFetchAutoMargin; else 0.
 [[nodiscard]] int prefill_fetch_blobs(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total);
 // The cards hold cold flags (Card::cold): for the prompt stage, the fetch or the CPU path.
-[[nodiscard]] bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched);
+[[nodiscard]] bool cold_flags_on(const Config &cfg, const ModelOptions &opt, int cards, bool staged, bool fetched);
 
 // The MTP drafter's per-pass buffers and its KV ring (Model::load_mtp; Model::mtp_pass_bytes sizes them), floored to
 // kBufFloorBytes but the blob table.

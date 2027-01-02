@@ -39,6 +39,7 @@ double g_dflash_cut = -1;  // --dflash-cut X: DFlashOptions:conf_cut (0 = every 
 bool g_kv_v4 = false;  // --kv-v4 0|1: qwen38 / qsa / model35: --kv-bytes 1 runs int8 K + int4 V
 bool g_kv_v4_centre = false;  // --kv-v4-centre 0|1: qwen38 model: ModelOptions::kv_v_mean, the server's calibration text
 bool g_kv_tokens = false;  // --kv-split heads|tokens: qwen38 TP4 ModelOptions::kv_split
+bool g_index_blocks = false;  // --index-split replicated|blocks: qwen38 ModelOptions::index_split
 int g_mtp_defer = -1;  // --mtp-defer N: ModelOptions:mtp_kv_defer (0 = every KV-only pass runs; -1 = the default)
 bool g_pf_checks = true;  // --pf-checks 0|1: model35 --rows pf timing + continuation check
 int g_pf_merge_at = -1;  // --pf-merge-at P: the slots' history for --pf-merge (default --at; 0 = new prompts at position 0)

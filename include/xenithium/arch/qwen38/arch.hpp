@@ -15,8 +15,8 @@
 namespace xenithium::arch::qwen38 {
 
 struct Config {
-  // The checkpoint family: Flash-Next (qwen4_exp) or Qwen4 (qwen4_moe). Only names differ (describe(), the chat
-  // format's key); every dimension comes from config.json, so the runtime never reads it.
+  // The checkpoint family: Flash-Next (qwen4_exp) or Qwen4 (qwen4_moe). Names differ (describe(), the chat format's
+  // key) and one serving default (StepModelAdapter's long prompts in parts); every dimension comes from config.json.
   enum class Family : uint8_t { flash_next, qwen4 };
   Family family = Family::flash_next;
 

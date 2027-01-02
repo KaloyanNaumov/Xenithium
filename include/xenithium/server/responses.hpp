@@ -9,6 +9,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "xenithium/server/responses_tools.hpp"
@@ -73,6 +74,7 @@ class Stream {
   std::string item_id_, call_id_, text_;
   ToolRef tool_;  // the open call's
   bool tool_delta_ = false;
+  std::vector<std::pair<std::string, std::string>> calls_;  // (call_id, item id) of the calls sent
   void emit(const char *type, json::Value ev, std::string &sse);
   void open(State s, std::string &sse);
 };

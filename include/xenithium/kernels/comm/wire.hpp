@@ -293,6 +293,11 @@ struct PairSplitSend {
   uint32_t seq = 0;
 };
 sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq);
+// Rows of 32-bit words sent to their owner (pair_split_send on the fp32 wire, PairSplit::bf16 false) that the owner reads
+// as they are instead of summing them: pair_split_wait_sent waits on q until every other card's have arrived, then
+// pair_split_sent_rows(sp, from) holds card `from`'s [own rows][n], from this card's first own row on.
+sycl::event pair_split_wait_sent(sycl::queue &q, const PairSplit &sp, uint32_t seq);
+[[nodiscard]] const float *pair_split_sent_rows(const PairSplit &sp, int from, int n);
 // Two cards: the same send in pieces, one call per piece as soon as its rows of part are on q: rows [r0, r1) of the
 // peer's (pair_split_owner_rows), ascending and without a gap. The piece that ends them raises the flag.
 sycl::event pair_split_send_piece(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq, RowRange r);

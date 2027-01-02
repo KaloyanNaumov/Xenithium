@@ -7,7 +7,8 @@
 // step is written once (one HTTP chunk per step), with TCP_NODELAY so a streamed
 // step leaves the host as soon as it is decoded.
 // Endpoints: POST /v1/completions, POST /v1/chat/completions (both with SSE streaming,
-// `n` choices, logprobs/echo), GET /v1/models and /v1/models/{id}, /health, /version,
+// `n` choices, logprobs/echo), POST /v1/audio/speech (a speech model: server/speech.hpp), GET /v1/models and
+// /v1/models/{id}, /health, /version,
 // /metrics (Prometheus, including the speculative-decoding counters), CORS preflight.
 // Request surface: sampling parameters (temperature, top_p,
 // top_k, min_p, seed, penalties, logit_bias, stop/stop_token_ids), max_tokens /
@@ -37,6 +38,8 @@
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
+#include "xenithium/server/otel.hpp"
+#include "xenithium/server/speech.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
@@ -176,6 +179,10 @@ struct Config {
   // tools (ChatFormat::tool_call_grammar).
   bool constraint_in_prompt = true;
   int tool_grammar = 1;  // 0 off, 1 syntax (a call is well-formed; any name and values), 2 strict (offered tools, their types)
+  // The Chinese character mask for requests that send no cjk_mask (--cjk-mask-default); nullopt: the engine was given no
+  // set of ids to deny, and the field is not read.
+  enum class CjkMask : uint8_t { automatic, on, off };
+  std::optional<CjkMask> cjk_mask;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;
@@ -192,6 +199,9 @@ struct Config {
   int prepare_threads = 2;
   // Image input (nullptr = text only: image parts answer 400).
   MediaHook* media = nullptr;
+  // Speech output (nullptr = a text model: POST /v1/audio/speech answers 404). With it, the model speaks: the text
+  // routes answer 400, since its prompts are the hook's own encoding, not a chat.
+  SpeechHook* speech = nullptr;
   // How long one request's media work may take together: every image's decode and the video tools' runs (downloads
   // draw on their own budget, fetch.timeout_s). Each part bounds its own work, but a body may carry many parts; past
   // this the request gets 400 before its next part and the video tools stop, so one request cannot hold a media lane
@@ -237,6 +247,14 @@ struct Config {
   json::Value plan;
   // The decode floor (/xenithium/v1/stats, the events' ticks, /metrics); nullopt = not known.
   std::optional<DecodeFloor> decode_floor;
+  // Request spans over OTLP/HTTP (--otlp-traces-endpoint, server/otel.hpp); empty = off. The endpoint is the normalized URL
+  // (otel::normalize_endpoint); the protocol and the resource's service.name come from OTEL_EXPORTER_OTLP_TRACES_PROTOCOL
+  // and OTEL_SERVICE_NAME. otel_sender replaces the POST (tests).
+  std::string otlp_traces_endpoint;
+  otel::Protocol otlp_protocol = otel::Protocol::protobuf;
+  std::string otel_service_name = "xenithium";
+  otel::Sender otel_sender;
+  int otel_flush_ms = 5000;  // the longest a span waits for a batch to fill
 };
 
 // What --report-launch hides: util/secrets.hpp (shared with xenithium-bench, which hides the same in a run's notes).

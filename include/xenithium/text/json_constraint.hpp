@@ -9,11 +9,15 @@
 // Where the semantics differ from plain JSON
 // Schema: object properties appear in schema order (each optional one may be skipped, every
 // required one must appear), and additionalProperties defaults to false; an object schema without
-// a "properties" keyword accepts any object. Whitespace is allowed between tokens inside the value, at
+// a "properties" keyword accepts any object. An additional property never has a declared name. anyOf / oneOf
+// beside properties / required / additionalProperties apply to the same object: each branch is joined with them. Whitespace is allowed between tokens inside the value, at
 // most 32 bytes per run (a greedy model would otherwise emit whitespace until max_tokens), and not
 // before or after the root value. Not supported (400 at compile):
 // pattern, patternProperties, prefixItems, not, if/then/else, enum/const sets over 64 values,
-// more than 64 properties in one object, property names that need JSON escapes, nesting over 24.
+// more than 64 properties in one object, property names that need JSON escapes, nesting over 24, an anyOf / oneOf of over
+// 256 schemas, a $ref that leads back to itself without a value in between.
+// The alternatives open at one point of the output are bounded too (nested lists multiply): past 1024 the
+// constraint fails (TokenConstraint::failed) with the reason, as how many stay open depends on the text written.
 #pragma once
 
 #include <cstdint>

@@ -217,7 +217,8 @@ The last 1,000 finished requests, oldest first.
 
 ## POST /xenithium/v1/drain (admin)
 
-Before a restart: from now on new generation requests (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`) get
+Before a restart: from now on new generation requests (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`,
+`/v1/audio/speech`) get
 503 with `Retry-After` (the seconds left until the deadline); running and waiting ones finish. Body (optional):
 `{"timeout_s": 120}`, 1 to 3600, default 120; anything else gets 400. Answer 202:
 
@@ -314,6 +315,10 @@ A `POST` names what to change and leaves the rest: `{"speculation": {"enabled": 
 - `/metrics` adds `xenithium:loop_seconds_total{phase="prefill|restore|decode|idle"}`, the `xenithium:step_seconds`
   histogram, `xenithium:prompt_tokens_computed_total` and, when the decode floor is known, the gauge
   `xenithium:decode_floor_seconds` (the stats' `decode_floor_ms` in seconds; absent otherwise).
+- On two and four cards `/metrics` has `xenithium:wire_timeouts_total{wire="..."}`, the waits between the cards that ran
+  into their limit, by wire, and `xenithium:wire_recomputed_requests_total`, the requests computed again because of one.
+  The rows of such a call are thrown away; its requests start again from their prompt and the tokens already sent, and end
+  with an error the eighth time. The server log names the wire, the card and the slots.
 - With image input on (`XEN_VISION=1`), `/metrics` also has the image counters (absent with it off, and not in the
   stats' `counters`): `xenithium:vision_images_total` (images and video frames sent, repeats included),
   `xenithium:vision_cache_hits_total` (found held already: not encoded again), `xenithium:vision_encoded_total`,
