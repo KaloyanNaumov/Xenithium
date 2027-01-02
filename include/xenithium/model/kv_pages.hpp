@@ -22,6 +22,8 @@
 // lowers it to no less than high_water (the pages from there up are free).
 // Index-only pages (kernels::QsaTier): a slot's old logical pages may name ids past the pool, whose K / V are elsewhere
 // (leave_pool / return_to_pool). They stay among the slot's held pages and hold no pool page.
+// Held pages: hold(pages) gives each one more holder, so a copy can still read them after their slot let go of them; unhold
+// lets go.
 #pragma once
 
 #include <algorithm>
@@ -203,6 +205,13 @@ class KvPages {
     if (!shared_ || n > free_below_limit()) return pages;
     for (int i = 0; i < n; ++i) pages.push_back(take_page());
     return pages;
+  }
+  void hold(std::span<const int32_t> pages) {
+    for (const int32_t p : pages) ++ref_.at(static_cast<size_t>(p));
+  }
+  void unhold(std::span<const int32_t> pages) {
+    for (const int32_t p : pages) drop(p);
+    if (!scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
   }
   bool in_pool(int32_t page) const { return page < pool_pages_; }
   // dst's logical pages [0, n) become src's physical pages [0, n) (n <= src's held pages); dst's own pages

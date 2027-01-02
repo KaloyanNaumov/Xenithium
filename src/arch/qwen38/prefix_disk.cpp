@@ -64,7 +64,7 @@ std::string Model::snap_disk_key() const {
 }
 
 size_t Model::snap_disk_bytes(int slot, int64_t pos) const {
-  if (slot < 0 || slot >= slots() || pos <= 0 || pos > cap_) return 0;
+  if (slot < 0 || (slot >= slots() && kv_host_held_tokens(slot) < pos) || pos <= 0 || pos > cap_) return 0;
   size_t total = sizeof(DiskMeta);
   const size_t pages = static_cast<size_t>(model::KvPages::pages_for(pos));
   for (int c = 0; c < nc_; ++c) total += snap_bytes(c) + pages * kv_page_bytes(c);
@@ -77,15 +77,16 @@ size_t Model::disk_stage_pages(int c) const {
 }
 
 bool Model::snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes) {
-  const size_t want = snap_disk_bytes(slot, pos);
-  if (slot < 0 || slot >= slots() || pos <= 0 || pos > cap_ || snap_id < 0 || snap_id >= static_cast<int>(snaps_.size()) ||
+  if (slot >= 0) kv_copy_finish(slot);
+  const size_t want = snap_disk_bytes(slot, pos);  // (0: no such sequence)
+  if (want == 0 || snap_id < 0 || snap_id >= static_cast<int>(snaps_.size()) ||
       !snaps_[static_cast<size_t>(snap_id)].used || snaps_[static_cast<size_t>(snap_id)].pos != pos || bytes != want || !dst)
     return false;
   const size_t pages = static_cast<size_t>(model::KvPages::pages_for(pos));
   // The slot's first pages may be in host memory (a parked sequence: all of them), the rest in the pool.
   const size_t in_host = std::min(pages, static_cast<size_t>(kv_host_.held_pages(slot)));
   if (in_host < pages && kvp_.held_pages(slot) < static_cast<int>(pages)) return false;
-  const std::vector<int32_t> pool_ids = pool_pages_of(slot, static_cast<int>(pages));  // read from in_host on
+  const std::vector<int32_t> pool_ids = pool_pages_of(slot, in_host < pages ? static_cast<int>(pages) : 0);  // read from in_host on
   const SnapRec &r = snaps_[static_cast<size_t>(snap_id)];
   for (int c = 0; c < nc_; ++c)
     if (!r.host[c] || !fork_pages_[c] || !snap_stage_[c] || disk_stage_pages(c) == 0) return false;

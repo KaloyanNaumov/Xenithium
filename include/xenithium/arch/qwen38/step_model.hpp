@@ -253,6 +253,11 @@ class StepModelAdapter final : public core::StepModel {
   int64_t kv_host_held_tokens(int slot) const override { return m_.kv_host_held_tokens(slot); }
   bool kv_move_out(int slot, int64_t tokens) override { return m_.kv_move_out(slot, tokens); }
   void kv_move_in(int slot, int64_t tokens) override { m_.kv_move_in(slot, tokens); }
+  bool kv_host_hand_over(int from, int to, int64_t tokens) override { return m_.kv_host_hand_over(from, to, tokens); }
+  int64_t kv_leaving_tokens() const override { return m_.kv_leaving_tokens(); }
+  bool kv_host_copying(int owner) const override { return m_.kv_host_copying(owner); }
+  bool kv_host_progress(bool wait) override { return m_.kv_host_progress(wait); }
+  int kv_host_take_lost() override { return m_.kv_host_take_lost(); }
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated
   // by probe prefix part 0); a call under 64 rows does not.
   int snap_align() const override { return 64; }

@@ -303,6 +303,7 @@ struct Stats {
   // sequences moved out and back (a fork from one counts as back), and those dropped there for newer ones.
   int64_t kv_host_tokens = 0, kv_host_used_tokens = 0;
   uint64_t kv_host_moves_out = 0, kv_host_moves_in = 0, kv_host_drops = 0;
+  uint32_t kv_host_detached = 0;  // of the sequences there now, those without a slot
   uint64_t preemptions_paused = 0;  // of the preemptions, requests whose KV waited there (nothing recomputed)
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;

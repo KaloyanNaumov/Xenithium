@@ -27,7 +27,9 @@
 // slot and waits (ahead of new requests) to be prefilled again over its prompt + every token it emitted, then continues
 // (no output is repeated; its first token after the recompute comes from that prefill). With room in the model's host
 // memory (StepModel::kv_host_tokens) its pages move there instead: it keeps its slot and live state while it waits, and
-// continues where it stopped once the pool has pages for it again (nothing is read twice).
+// continues where it stopped once the pool has pages for it again (nothing is read twice). A finished request's sequence
+// goes there when its pages are needed, and stays there when its slot is: it then waits without a slot, with its tokens and
+// snapshots, and its next turn takes it onto any free one. The copies out run beside the steps.
 // The prefix cache (StepModel::snap_capacity() > 0, BatchConfig::prefix_cache). A finished request
 // leaves its sequence on its slot (parked: its KV pages, its live state, and the model's snapshots of its state taken after
 // its prefill calls at multiples of snap_align(), thinned per slot and held in a store of snap_capacity()). Admission looks
@@ -397,16 +399,29 @@ class StepModel {
   // parked slot or of a running one between its calls may leave its KV pages for it and keeps everything else it holds
   // (live state, snapshots).
   //   kv_move_out(slot, tokens): positions [0, tokens) go to host memory and the slot's KV pages go back to the pool;
-  //     false = the host pool has too few free pages (nothing changed);
+  //     false = the host pool has too few free pages (nothing changed). The copy may go on after the call returns, beside
+  //     steps and prefill calls; the pages it reads go back as it gets on (kv_leaving_tokens: the ones still out);
   //   kv_move_in(slot, tokens): positions [0, tokens) back into the KV pages the slot reserved, the host pages freed.
   //     Before the slot's resume / snap_restore, or a running sequence's next prefill call or step, which then continues
   //     as if it had never moved; a snap_fork reads a source in host memory from there;
   //   kv_host_held_tokens(slot): the positions it holds there (0: not in host memory). kv_release drops them too.
+  //   kv_host_hand_over(from, to, tokens): from's positions [0, tokens) there are to's, which holds none; the rest is freed.
+  //     One of the two is a slot, the other a number past the slots: a sequence without a slot. kv_host_held_tokens,
+  //     kv_host_copying and kv_release take such a number too, snap_fork and snap_disk_export as their source. false =
+  //     this model keeps the sequences of slots only;
+  //   kv_host_copying(slot): its copy out is under way: no move in or fork of it before it ends;
+  //   kv_host_progress(wait): takes in what the copies did; wait: until some pages came back. true = some did;
+  //   kv_host_take_lost(): a slot (or number past them) whose copy failed since: its KV is gone. -1 = none (left).
   virtual int64_t kv_host_tokens() const { return 0; }
   virtual int64_t kv_host_free_tokens() const { return 0; }
   virtual int64_t kv_host_held_tokens(int slot) const { (void)slot; return 0; }
   virtual bool kv_move_out(int slot, int64_t tokens) { (void)slot, (void)tokens; return false; }
   virtual void kv_move_in(int slot, int64_t tokens) { (void)slot, (void)tokens; }
+  virtual bool kv_host_hand_over(int from, int to, int64_t tokens) { (void)from, (void)to, (void)tokens; return false; }
+  virtual int64_t kv_leaving_tokens() const { return 0; }
+  virtual bool kv_host_copying(int slot) const { (void)slot; return false; }
+  virtual bool kv_host_progress(bool wait) { (void)wait; return false; }
+  virtual int kv_host_take_lost() { return -1; }
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
@@ -816,6 +831,11 @@ class BatchEngine final : public Engine {
   // preempt_now, but the pages go to host memory; false (nothing changed): no room there, a prefill call of its is
   // under way, or one was lost (lost_late).
   [[nodiscard]] bool pause_to_host(size_t i);
+  [[nodiscard]] bool to_host(Req &r);  // its pages there, r still on its slot; false as above
+  static void read_again(Req &r);      // off its slot, r starts over from its prompt and the tokens it sent
+  bool host_progress(bool wait);       // StepModel::kv_host_progress, and what a failed copy leaves behind
+  void host_lost(int slot);
+  bool kv_take(int slot, int64_t tokens, int keep_a, int keep_b);  // kv_reserve, parked sequences giving up theirs; waits for copies
   [[nodiscard]] bool in_prefill_call(const Req &r) const;  // a call of its runs in parts now: its pages cannot move
   // Host memory has room for r's whole prompt, the parked sequences there given up for it.
   [[nodiscard]] bool host_could_hold(const Req &r) const;
@@ -923,6 +943,17 @@ class BatchEngine final : public Engine {
   bool pc_other_chat(int slot, int64_t R) const;  // a prompt continuing slot's parked sequence from R is another chat's
   void pc_park(Req &r, Finish f);   // a retired request's slot keeps its sequence
   void pc_evict(int slot);          // a free slot's cache and pages dropped
+  // A parked sequence whose slot another one takes: in host memory without a slot from now on (an entry of pc_ past the
+  // slots; older ones are dropped for it, never `keep`), or dropped. pc_shelve: false = nothing to keep, or no room.
+  void pc_leave(int slot, int keep);
+  bool pc_shelve(int slot, int keep);
+  bool pc_hand_over(int from, int to, int64_t tokens);  // the sequence, its cache entry and its waiting disk writes
+  bool pc_drop_detached();          // the least recently used one without a slot; false: none
+  [[nodiscard]] bool detached(int slot) const { return slot >= m_.slots(); }
+  [[nodiscard]] std::vector<int> pc_in_host() const;  // the parked sequences there, with a slot or without
+  // `want` tokens of pages for a request that is placed next, parked sequences giving up theirs; false: they are on their
+  // way, and it waits while the others go on
+  bool pages_ready(int64_t want, int keep_a, int keep_b);
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
   void pc_free_snaps(int slot);     // every snapshot of the slot
   void pc_snapshot(const Req &r, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
@@ -954,7 +985,8 @@ class BatchEngine final : public Engine {
   bool pc_host_room(int slot, int64_t tokens, int keep_a, int keep_b);  // makes it; false (nothing dropped): cannot
   // KV lending: parked sequences above the lend keep dropped (BatchConfig::lend_park_s / lend_pressure)
   void lend_park_timeout();
-  void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);
+  // (wait false: it returns false instead of waiting for pages on their way to host memory)
+  bool lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b, bool wait = true);
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
   void pc_clear();                  // every cache (the warm-up's end)
   void pc_stats();
@@ -1020,7 +1052,7 @@ class BatchEngine final : public Engine {
   // from it.
   [[nodiscard]] bool names_media(const std::vector<int32_t> &tokens, int64_t n) const;
   int tiers_ = 1;  // the model's YaRN tiers
-  std::vector<SlotCache> pc_;                // per slot
+  std::deque<SlotCache> pc_;                 // per slot; past them the sequences without one (no tokens: a free entry)
   uint64_t pc_tick_ = 0;
   int pc_count_ = 0;                         // snapshots held
   std::optional<uint64_t> snap_host_bytes_;  // one snapshot's pinned host bytes (StepModel::snap_host_bytes), read once

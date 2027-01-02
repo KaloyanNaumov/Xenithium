@@ -1148,6 +1148,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 }
 
 Model::~Model() {
+  while (kv_host_progress(true)) {}  // the copies under way read and write what goes now
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   if (xpl_) {
     for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
@@ -1526,8 +1527,8 @@ Model::LendStats Model::lend_stats() const {
 }
 
 void Model::kv_release(int slot) {
-  if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
-  kvp_.release(slot);
+  if (slot < 0) throw std::invalid_argument("qwen38 model: no such slot");
+  if (slot < slots()) kvp_.release(slot);  // (past the slots: a sequence in host memory without one)
   kv_host_drop(slot);
 }
 

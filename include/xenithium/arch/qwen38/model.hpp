@@ -26,6 +26,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -67,6 +68,7 @@
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/l0.hpp"
 
 namespace xenithium::kernels {
 struct QuadOwnerSum;
@@ -707,8 +709,14 @@ class Model {
   int64_t kv_host_free_tokens() const { return static_cast<int64_t>(kv_host_.free_pages()) * model::KvPages::kPageTokens; }
   // (a running sequence with only its old pages there: 0)
   int64_t kv_host_held_tokens(int slot) const {
-    return kv_old_pages_[static_cast<size_t>(slot)] > 0 ? 0 : static_cast<int64_t>(kv_host_.held_pages(slot)) * model::KvPages::kPageTokens;
+    const bool old_pages_only = slot < slots() && kv_old_pages_[static_cast<size_t>(slot)] > 0;
+    return old_pages_only ? 0 : static_cast<int64_t>(kv_host_.held_pages(slot)) * model::KvPages::kPageTokens;
   }
+  bool kv_host_hand_over(int from, int to, int64_t tokens);
+  int64_t kv_leaving_tokens() const;
+  bool kv_host_copying(int owner) const;
+  bool kv_host_progress(bool wait);
+  int kv_host_take_lost();
   bool kv_move_out(int slot, int64_t tokens);
   void kv_move_in(int slot, int64_t tokens);
   // ---- the prefix cache (ModelOptions:snap_gib) ----
@@ -1456,7 +1464,20 @@ class Model {
   model::KvHostPages kv_host_;
   std::vector<kernels::KvPageBuf> kv_host_bufs_[kMaxCards];
   void kv_host_alloc();
-  void kv_host_drop(int slot);  // the slot's host pages back, old pages of a running sequence too
+  void kv_host_drop(int slot);  // the slot's (or a slotless owner's) host pages back, old pages of a running sequence too
+  // The copies out, first come first served, on a copy-engine queue per card that nothing else uses; the steps go on
+  // meanwhile. The pool pages a copy reads are held (KvPages::hold) until their batch is done.
+  struct KvCopyOut {
+    int owner = -1;                  // of the host pages
+    std::vector<int32_t> from, to;   // pool page -> host page
+    size_t read = 0, sent = 0;       // pages copied; pages of the batches handed to the queues so far
+  };
+  std::deque<KvCopyOut> kv_copies_;
+  std::vector<l0::Queue> kv_out_;    // [card]
+  std::vector<int> kv_lost_;         // owners whose copy failed (kv_host_take_lost)
+  void kv_copy_send();               // the next batch of the first copy
+  void kv_copy_failed(const char *why);
+  void kv_copy_finish(int owner);    // waits for the owner's copy
   // The tier (ModelOptions::kv_tier). Slot s's logical pages [0, kv_old_pages_[s]) are index-only: their K / V are on the
   // slot's first host pages. (A sequence parked in host memory holds host pages and no old ones.)
   std::unique_ptr<KvTier> kv_tier_;

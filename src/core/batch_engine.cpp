@@ -178,7 +178,10 @@ BatchEngine::~BatchEngine() {
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
-    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) pc_free_snaps(s);
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      pc_free_snaps(s);
+      if (detached(s)) m_.kv_release(s);
+    }
 }
 
 void BatchEngine::start(EventSink *sink) {
@@ -1927,6 +1930,8 @@ void BatchEngine::kv_stats() {
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
   stats_.kv_host_tokens = m_.kv_host_tokens();
   stats_.kv_host_used_tokens = stats_.kv_host_tokens - m_.kv_host_free_tokens();
+  stats_.kv_host_detached = 0;
+  for (int s = m_.slots(); s < std::ssize(pc_); ++s) stats_.kv_host_detached += !pc_[static_cast<size_t>(s)].hist.empty();
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
@@ -2031,20 +2036,75 @@ bool BatchEngine::in_prefill_call(const Req &r) const {
 bool BatchEngine::host_could_hold(const Req &r) const {
   if (!pc_on_ || m_.kv_host_tokens() <= 0) return false;
   int64_t room = m_.kv_host_free_tokens();
-  for (int s : free_slots_) room += m_.kv_host_held_tokens(s);
+  for (int s : pc_in_host()) room += m_.kv_host_held_tokens(s);
   return room >= static_cast<int64_t>(r.prompt.size()) + m_.kv_page_tokens();
+}
+
+bool BatchEngine::to_host(Req &r) {
+  if (!pc_on_ || in_prefill_call(r) || lost_late(r) || r.pos <= 0) return false;
+  pc_[static_cast<size_t>(r.slot)].tick = ++pc_tick_;  // in use now: every parked sequence yields its host pages to it
+  if (!pc_host_room(r.slot, r.pos, -1, -1) || !m_.kv_move_out(r.slot, r.pos)) return false;
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.kv_host_moves_out++;
+  return true;
 }
 
 bool BatchEngine::pause_to_host(size_t i) {
   Req &r = *active_[i];
-  if (!pc_on_ || in_prefill_call(r) || lost_late(r) || r.pos <= 0) return false;
-  pc_[static_cast<size_t>(r.slot)].tick = ++pc_tick_;  // in use now: every parked sequence yields its host pages to it
-  if (!pc_host_room(r.slot, r.pos, -1, -1) || !m_.kv_move_out(r.slot, r.pos)) return false;
+  if (!to_host(r)) return false;
   inputs_drop(r.id);
   r.preempt = r.paused = true;
   std::lock_guard<std::mutex> lk(stats_mu_);
-  stats_.kv_host_moves_out++;
   stats_.preemptions_paused++;
+  return true;
+}
+
+bool BatchEngine::host_progress(bool wait) {
+  const bool back = m_.kv_host_progress(wait);
+  for (int s = m_.kv_host_take_lost(); s >= 0; s = m_.kv_host_take_lost()) host_lost(s);
+  return back;
+}
+
+void BatchEngine::read_again(Req &r) {
+  r.slot = -1;
+  if (r.generated > 0) {  // recompute the prompt + every emitted token; the next token then comes from that prefill
+    r.prompt.resize(r.prompt_len);
+    r.prompt.insert(r.prompt.end(), r.out.begin(), r.out.end());
+    r.resumed = true;
+  }
+  r.prompt_lps.clear();
+  if (!r.resumed && r.params.prompt_logprobs >= 0) {  // preempted inside its prompt: they are computed again
+    r.prompt_lps.resize(r.prompt.size());
+    r.prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
+  }
+  r.prefilled = 0;
+  r.pos = 0;
+  r.drafts.clear();
+  r.tree.clear();
+}
+
+void BatchEngine::host_lost(int slot) {
+  std::fprintf(stderr, "engine: a sequence was lost on its way to host memory: what continues it reads its tokens again\n");
+  pc_evict(slot);
+  for (auto &r : active_)
+    if (r->slot == slot) {  // it leaves its slot in this loop
+      r->pc_dropped = !r->preempt;
+      r->paused = false;
+    }
+  for (auto &r : resume_)
+    if (r->paused && r->slot == slot) {
+      r->paused = false;
+      free_slots_.push_back(slot);
+      m_.steer_end(slot, true);
+      read_again(*r);
+    }
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.kv_host_drops++;
+}
+
+bool BatchEngine::kv_take(int slot, int64_t tokens, int keep_a, int keep_b) {
+  while (!m_.kv_reserve(slot, tokens))
+    if (!host_progress(true) && !pc_evict_lru(keep_a, keep_b)) return false;  // pages on their way come before another sequence's
   return true;
 }
 
@@ -2053,15 +2113,15 @@ bool BatchEngine::unpause(Req &r) {
   auto whole_pages = [&](int64_t tokens) { return (tokens + page - 1) / page * page; };
   const int64_t held = std::max(r.pos, static_cast<int64_t>(r.prompt.size()));  // (paused inside its prompt: all of it)
   const int64_t need = std::min(m_.capacity(), held + std::max<int64_t>(kv_step_ahead(), m_.max_rows()));
-  int64_t room = m_.kv_free_tokens();
+  if (m_.kv_host_copying(r.slot)) return false;  // (a copy out is not ended for the way back)
+  int64_t room = m_.kv_free_tokens() + m_.kv_leaving_tokens();
   for (int s : free_slots_) room += m_.kv_held_tokens(s);  // parked sequences yield theirs
   auto runway = [&](const Req &q) { return whole_pages(std::clamp<int64_t>(q.params.max_tokens - q.generated, 0, kUnpauseRunwayTokens)); };
   int64_t spare = active_.empty() ? 0 : runway(r);  // alone it needs none: nothing else would ever free more
   for (const auto &q : active_) spare += runway(*q);
   if (room < whole_pages(need) + spare) return false;
-  lend_pressure(r.slot, need, -1, -1);
-  while (!m_.kv_reserve(r.slot, need))
-    if (!pc_evict_lru(-1, -1)) return false;
+  if (!pages_ready(whole_pages(need), -1, -1) || !lend_pressure(r.slot, need, -1, -1, false)) return false;
+  if (!kv_take(r.slot, need, -1, -1)) return false;
   {
     const PhaseScope restoring(*this, LoopClock::Phase::restore);
     m_.kv_move_in(r.slot, r.pos);
@@ -2105,10 +2165,11 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
   // pages for a step come from parked sequences first, then from the requests that just ended
   auto free_cached = [&]() -> bool {
     if (!pc_on_) return false;
-    if (pc_evict_lru(-1, -1)) return true;
+    if (host_progress(true) || pc_evict_lru(-1, -1)) return true;  // (pages on their way to host memory first)
     for (const auto &d : done) {
       Req &q = *active_[d.first];
       if (q.slot >= 0 && !q.pc_dropped && m_.kv_held_tokens(q.slot) > 0) {
+        if (q.pos >= cfg_.prefix_min_tokens && to_host(q)) return true;  // it is parked there when it retires
         m_.kv_release(q.slot);
         pc_free_snaps(q.slot);
         q.pc_dropped = true;
@@ -2166,7 +2227,8 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
 //     the tokens behind them are the request's own (prompt, then output);
 //   - once it finished (parked): hist = the tokens behind the slot's state plus the one after them (the drafter's KV row
 //     before a position was written from the token at that position), live = the position its live state stands at,
-//     and the snapshots. The slot keeps its KV pages until it is evicted (a request needs them) or taken.
+//     and the snapshots. The slot keeps its KV pages until it is evicted (a request needs them) or taken;
+//   - in an entry past the slots' (pc_shelve): a parked sequence that lost its slot, its KV in host memory, without a live state.
 // A state at position R serves a prompt T when T[0, R) == hist[0, R), R < |T| (one token is left to prefill: its row
 // gives the first output) and, for a model with a drafter (prefix_strict), T[R] == hist[R] too.
 
@@ -2303,6 +2365,64 @@ void BatchEngine::pc_evict(int slot) {
   if (kv_shared_) m_.kv_release(slot);
 }
 
+// ---- sequences in host memory without a slot ----
+
+std::vector<int> BatchEngine::pc_in_host() const {
+  std::vector<int> in_host;
+  for (int s = 0; s < static_cast<int>(pc_.size()); ++s)
+    if ((detached(s) || is_free(s)) && m_.kv_host_held_tokens(s) > 0) in_host.push_back(s);
+  return in_host;
+}
+
+bool BatchEngine::pc_hand_over(int from, int to, int64_t tokens) {
+  if (!m_.kv_host_hand_over(from, to, tokens)) return false;
+  if (to == std::ssize(pc_)) pc_.emplace_back();
+  pc_[static_cast<size_t>(to)] = std::exchange(pc_[static_cast<size_t>(from)], {});
+  for (DiskJob &job : disk_jobs_)
+    if (job.slot == from) job.slot = to;
+  return true;
+}
+
+bool BatchEngine::pc_shelve(int slot, int keep) {
+  const SlotCache &c = pc_[static_cast<size_t>(slot)];
+  if (m_.kv_host_tokens() <= 0 || c.snaps.empty()) return false;
+  const int64_t tip = c.snaps.back().pos;  // the live state is the slot's: a snapshot continues the sequence
+  if (tip < cfg_.prefix_min_tokens) return false;
+  if (m_.kv_host_held_tokens(slot) <= 0) {
+    if (m_.kv_held_tokens(slot) < tip || !pc_host_room(slot, tip, keep, -1) || !m_.kv_move_out(slot, tip)) return false;
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.kv_host_moves_out++;
+  }
+  const auto entry = std::find_if(pc_.begin() + m_.slots(), pc_.end(), [](const SlotCache &e) { return e.hist.empty(); });
+  const int to = static_cast<int>(entry - pc_.begin());  // (none free: a new one)
+  if (!pc_hand_over(slot, to, tip)) return false;
+  pc_[static_cast<size_t>(to)].live = -1;
+  return true;
+}
+
+void BatchEngine::pc_leave(int slot, int keep) {
+  if (!pc_shelve(slot, keep)) pc_evict(slot);
+}
+
+bool BatchEngine::pc_drop_detached() {
+  int victim = -1;
+  for (int s = m_.slots(); s < static_cast<int>(pc_.size()); ++s) {
+    const SlotCache &c = pc_[static_cast<size_t>(s)];
+    if (!c.hist.empty() && (victim < 0 || c.tick < pc_[static_cast<size_t>(victim)].tick)) victim = s;
+  }
+  if (victim < 0) return false;
+  pc_evict(victim);
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.kv_host_drops++;
+  return true;
+}
+
+bool BatchEngine::pages_ready(int64_t want, int keep_a, int keep_b) {
+  while (m_.kv_free_tokens() + m_.kv_leaving_tokens() < want && pc_evict_lru(keep_a, keep_b)) {
+  }
+  return m_.kv_free_tokens() >= want || m_.kv_leaving_tokens() == 0;
+}
+
 void BatchEngine::pc_clear() {
   for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
     if (busy(s)) continue;
@@ -2414,7 +2534,7 @@ bool BatchEngine::pc_free_balanced(int current) {
     const size_t n = c.snaps.size() + (s == current ? 1 : 0);
     if (n > most || (n == most && c.tick < pc_[static_cast<size_t>(victim)].tick)) most = n, victim = s;
   }
-  if (victim < 0) return false;
+  if (victim < 0) return pc_drop_detached();
   SlotCache &c = pc_[static_cast<size_t>(victim)];
   const size_t k = pc_victim(c);
   m_.snap_free(c.snaps[k].id);
@@ -2462,7 +2582,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
       if (k >= c.snaps.size() || pc_reserved(s, k, current)) continue;
       if (vs < 0 || (s != current && (vs == current || c.tick < pc_[static_cast<size_t>(vs)].tick))) vs = s;
     }
-    if (vs < 0) return false;
+    if (vs < 0) return pc_drop_detached();
     SlotCache &c = pc_[static_cast<size_t>(vs)];
     const size_t k = pc_spare(c);
     m_.snap_free(c.snaps[k].id);
@@ -2488,7 +2608,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     const bool better = victim < 0 || (s != current && (victim == current || c.tick < pc_[static_cast<size_t>(victim)].tick));
     if (better) victim = s;
   }
-  if (victim < 0) return false;
+  if (victim < 0) return pc_drop_detached();  // only the newest states are left: one sequence goes as a whole
   SlotCache &c = pc_[static_cast<size_t>(victim)];
   const size_t k = pick(victim);
   m_.snap_free(c.snaps[k].id);
@@ -2623,8 +2743,8 @@ bool BatchEngine::pc_host_room(int slot, int64_t tokens, int keep_a, int keep_b)
   // least recently used first, and none used later than the sequence that asks
   std::vector<int> older;
   int64_t room = m_.kv_host_free_tokens();
-  for (int s : free_slots_) {
-    if (s == slot || s == keep_a || s == keep_b || m_.kv_host_held_tokens(s) <= 0) continue;
+  for (int s : pc_in_host()) {
+    if (s == slot || s == keep_a || s == keep_b) continue;
     if (pc_[static_cast<size_t>(s)].tick >= pc_[static_cast<size_t>(slot)].tick) continue;
     older.push_back(s);
     room += m_.kv_host_held_tokens(s);
@@ -2670,11 +2790,16 @@ double BatchEngine::lend_park_wait_s() const {
   return w;
 }
 
-void BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b) {
-  if (!pc_on_ || !kv_shared_ || cfg_.lend_pressure == "kv") return;
+bool BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b, bool wait) {
+  if (!pc_on_ || !kv_shared_ || cfg_.lend_pressure == "kv") return true;
   const bool idle_only = cfg_.lend_pressure == "idle";
   const auto now = clock::now();
   while (m_.kv_reserve_lends(slot, tokens)) {
+    if (m_.kv_leaving_tokens() > 0) {  // these may be enough
+      if (!wait) return false;
+      host_progress(true);
+      continue;
+    }
     int victim = -1;
     for (int s : free_slots_) {
       if (s == slot || s == keep_a || s == keep_b || m_.kv_held_tokens(s) <= 0 || !m_.kv_blocks_lend(s)) continue;
@@ -2682,11 +2807,12 @@ void BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b
       if (idle_only && dsec(now - c.parked).count() < cfg_.lend_grace_s) continue;
       if (victim < 0 || c.tick < pc_[static_cast<size_t>(victim)].tick) victim = s;
     }
-    if (victim < 0) return;
+    if (victim < 0) return true;
     pc_yield_pages(victim, keep_a, keep_b);
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.lend_pressure_drops++;
   }
+  return true;
 }
 
 int BatchEngine::tier_for(int64_t n, int64_t rem) const {
@@ -2796,19 +2922,19 @@ int BatchEngine::place_from_disk(const std::vector<int32_t> &T, int64_t need, in
   if ((TN - pos < pc_tail_rows() && !last_chunk) || names_media(T, pos)) return -1;
   if (kv_shared_) {  // nothing is evicted for a request that has to wait anyway
     const int64_t page = std::max(1, m_.kv_page_tokens());
-    int64_t room = m_.kv_free_tokens();
+    int64_t room = m_.kv_free_tokens() + m_.kv_leaving_tokens();
     for (int s : free_slots_) room += m_.kv_held_tokens(s);
     if (room < (need + page - 1) / page * page) return -1;
   }
   const int slot = pc_pick_free(-1);
+  pc_leave(slot, -1);
   free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), slot));
-  pc_evict(slot);
   m_.begin(slot);
   if (tiers_ > 1) m_.set_rope_tier(slot, tier);
   bool reserved = true;
   if (kv_shared_) {
     lend_pressure(slot, need, slot, -1);
-    while (!(reserved = m_.kv_reserve(slot, need)) && pc_evict_lru(slot, -1)) {}
+    reserved = kv_take(slot, need, slot, -1);
   }
   bool restored = false;
   if (reserved) {
@@ -2884,16 +3010,21 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     if (const int slot = place_from_disk(T, need, best.R, tier, start); slot >= 0) return slot;
     best = pc_find(T, tier);  // a restore that failed may have cleared the slot `best` named
   }
+  //    In host memory without a slot: the same choice, its own sequence taking a free slot first.
   bool in_place = false, fork = false;
+  bool takes_slot = false;  // the source has no slot and gets dst
+  bool overwrites = false;  // in place on another sequence's source
   int dst = -1;
   if (best.src >= 0) {
     const bool parked = is_free(best.src);
-    const bool own = parked && 2 * best.R >= pc_tip(best.src) && !pc_other_chat(best.src, best.R);
-    if (parked && (own || pick_free(best.src) < 0)) in_place = true;
+    const bool own = (parked || detached(best.src)) && 2 * best.R >= pc_tip(best.src) && !pc_other_chat(best.src, best.R);
+    if (detached(best.src)) (own ? takes_slot : fork) = true;
+    else if (parked && (own || pick_free(best.src) < 0)) in_place = true;
     else if (best.snap >= 0 && pick_free(best.src) >= 0) fork = true;
     else if (parked) in_place = true;
+    overwrites = in_place && !own;
     if (in_place) dst = best.src;
-    else if (fork) dst = pick_free(best.src);
+    else if (fork || takes_slot) dst = pick_free(best.src);
   }
   if (dst < 0) {  // no usable prefix: a fresh sequence on an empty slot, else on the least recently used parked one
     best = PcCand{};
@@ -2913,7 +3044,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     if (!kv_shared_) return true;
     const int64_t P = std::max(1, m_.kv_page_tokens());
     auto up = [&](int64_t t) { return (t + P - 1) / P * P; };
-    int64_t avail = m_.kv_free_tokens();
+    int64_t avail = m_.kv_free_tokens() + m_.kv_leaving_tokens();
     for (int s : free_slots_) {
       if (s == keep) continue;
       const int64_t h = m_.kv_held_tokens(s);
@@ -2924,10 +3055,10 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   };
   if (!fits(in_place, dst, fork ? best.src : -1)) {
     if (fork && is_free(best.src) && fits(true, best.src, -1)) {
-      fork = false, in_place = true, dst = best.src;
+      fork = false, in_place = overwrites = true, dst = best.src;
     } else if (best.src >= 0) {
       best = PcCand{};
-      fork = in_place = false;
+      fork = in_place = takes_slot = overwrites = false;
       dst = pick_free(-1);
       if (!fits(false, dst, -1)) return -1;
     } else {
@@ -2935,6 +3066,26 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     }
   }
   const int keep_src = fork ? best.src : -1;
+  if (m_.kv_host_tokens() > 0) {
+    // The sequence this request takes the slot of goes on without it. Copies out run beside the steps, so the request waits
+    // here (for its own sequence's copy, and for the room it needs) while the others go on; nothing it found is given up.
+    if (best.src >= 0) {
+      pc_[static_cast<size_t>(best.src)].tick = ++pc_tick_;  // in use now: no other sequence takes its place there meanwhile
+      if (m_.kv_host_copying(best.src)) return -1;
+    }
+    if (overwrites && pc_tip(dst) > best.R && pc_shelve(dst, -1)) return place(T, need, use_cache, start, tier);  // (now a fork from there)
+    if (!in_place) pc_leave(dst, best.src);
+    if (takes_slot) {
+      m_.begin(dst);
+      if (tiers_ > 1) m_.set_rope_tier(dst, tier);
+      if (!pc_hand_over(best.src, dst, pc_tip(best.src))) throw std::logic_error("batch engine: a sequence without a slot that cannot take one");
+      best.src = dst;
+      in_place = true;
+    }
+    const int64_t page = std::max(1, m_.kv_page_tokens()), shared = fork && fork_share && best.R % page == 0 ? best.R : 0;
+    if (!pages_ready((need + page - 1) / page * page - m_.kv_held_tokens(dst) - shared, dst, keep_src)) return -1;
+    if (!lend_pressure(dst, need, dst, keep_src, false)) return -1;
+  }
   free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), dst));
   SlotCache &dc = pc_[static_cast<size_t>(dst)];
   if (in_place) {
@@ -2959,13 +3110,12 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     const PhaseScope restoring(*this, LoopClock::Phase::restore);
     m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
   }
-  while (kv_shared_ && !m_.kv_reserve(dst, need))
-    if (!pc_evict_lru(dst, keep_src)) {  // counted free above, so not expected: the slot goes back empty, the request waits
-      pc_evict(dst);
-      if (late) m_.begin(dst);  // the forked state is dropped with its pages
-      free_slots_.push_back(dst);
-      return -1;
-    }
+  if (kv_shared_ && !kv_take(dst, need, dst, keep_src)) {  // counted free above, so not expected: the slot goes back empty, it waits
+    pc_evict(dst);
+    if (late) m_.begin(dst);  // the forked state is dropped with its pages
+    free_slots_.push_back(dst);
+    return -1;
+  }
   if (best.src >= 0) {
     {
       const PhaseScope restoring(*this, LoopClock::Phase::restore);
@@ -3012,10 +3162,11 @@ void BatchEngine::loop() {
           int n = 0;
           do {
             n = m_.idle_work(kIdleBudget);
-            const bool dw = disk_idle_work();
+            const bool copying = host_progress(true);  // a batch of the copies under way
+            const bool dw = !copying && disk_idle_work();
             std::lock_guard<std::mutex> l2(mu_);
             if (stop_ || !submits_.empty() || !cancels_.empty() || control_waits()) break;
-            if (n <= 0 && !dw) break;
+            if (n <= 0 && !dw && !copying) break;
           } while (true);
           double w = lend_park_wait_s();
           if (disk_) {
@@ -3044,6 +3195,7 @@ void BatchEngine::loop() {
       change.reset();
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
+    host_progress(active_.empty() && !idle);  // (nothing runs: the requests that are left wait for it)
     events_.clear();
     for (auto &s : submits) waiting_.push_back(std::move(s));
     submits.clear();
@@ -3854,21 +4006,7 @@ void BatchEngine::loop() {
         }
         free_slots_.push_back(r->slot);  // its pages went back in kv_ensure
         m_.steer_end(r->slot, true);
-        r->slot = -1;
-        if (r->generated > 0) {  // recompute the prompt + every emitted token; the next token then comes from that prefill
-          r->prompt.resize(r->prompt_len);
-          r->prompt.insert(r->prompt.end(), r->out.begin(), r->out.end());
-          r->resumed = true;
-        }
-        r->prompt_lps.clear();
-        if (!r->resumed && r->params.prompt_logprobs >= 0) {  // preempted inside its prompt: they are computed again
-          r->prompt_lps.resize(r->prompt.size());
-          r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
-        }
-        r->prefilled = 0;
-        r->pos = 0;
-        r->drafts.clear();
-        r->tree.clear();
+        read_again(*r);
         pre.push_back(std::move(r));
       }
       // oldest admitted resumes first

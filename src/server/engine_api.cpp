@@ -82,6 +82,7 @@ Value kv_use(const core::Stats &st) {
   if (st.kv_host_tokens > 0) {  // parked conversations in host memory (XEN_KV_HOST_GIB)
     kv.set("host_tokens", Value::integer(st.kv_host_tokens));
     kv.set("host_used_tokens", Value::integer(st.kv_host_used_tokens));
+    kv.set("host_detached", Value::integer(st.kv_host_detached));
   }
   kv.set("lent_tokens", Value());  // KV lending's pages are not counted by the engine yet
   return kv;

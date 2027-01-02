@@ -102,6 +102,7 @@ target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${
 xenithium_test(prefix-disk LIBS xenithium_serve)  # the prefix cache disk tier: matching, locking, caps, max age
 xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
 xenithium_test(prefix-marks LIBS xenithium_serve)  # a snapshot store full of turn marks still keeps how far a long prompt was read
+xenithium_test(kv-host TIMEOUT 120 LIBS xenithium_serve)  # conversations in host memory without a slot, copies beside the steps, over a fake paged model
 xenithium_test(http-client TIMEOUT 120 LIBS xenithium_util Threads::Threads)  # util/http's request(): its timeout ends a connect and a send that would hang
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

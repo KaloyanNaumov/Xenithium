@@ -2318,6 +2318,7 @@ struct Server::Impl final : core::EventSink {
     if (st.kv_host_tokens > 0) {  // conversations in host memory
       metric("xenithium:kv_host_tokens", "gauge", "Tokens of KV the host memory for conversations holds.", static_cast<double>(st.kv_host_tokens));
       metric("xenithium:kv_host_used_tokens", "gauge", "Tokens of conversations in host memory.", static_cast<double>(st.kv_host_used_tokens));
+      metric("xenithium:kv_host_detached", "gauge", "Conversations in host memory that have no slot.", static_cast<double>(st.kv_host_detached));
       metric("xenithium:kv_host_moves_out_total", "counter", "Conversations moved to host memory.", static_cast<double>(st.kv_host_moves_out));
       metric("xenithium:kv_host_moves_in_total", "counter", "Requests continued from a conversation in host memory.", static_cast<double>(st.kv_host_moves_in));
       metric("xenithium:kv_host_drops_total", "counter", "Conversations dropped from host memory for newer ones.", static_cast<double>(st.kv_host_drops));

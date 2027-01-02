@@ -52,6 +52,10 @@ b-line (nxtlvltech) — the prefix cache's rule that an unmarked snapshot may re
 (BatchEngine::pc_spare and its use in pc_free_one, src/core/batch_engine.cpp). From https://github.com/nxtlvlyt/b-line, an
 unofficial port of Xenithium, commit 43e7b70c by gregnetau. Copyright 2026 nxtlvltech, Apache License 2.0.
 
+b-line (nxtlvltech) — the idea that an evicted conversation's KV pages and snapshots are kept outside the cards as one record that
+fits any slot (BatchEngine::pc_shelve, src/core/batch_engine.cpp), after the KV spill tier of https://github.com/nxtlvlyt/b-line
+(src/model/kv_spill.cpp at a7e48854). The code is Xenithium's own.
+
 Tool calls — from b-line (https://github.com/nxtlvlyt/b-line, Copyright 2026 nxtlvltech, Apache License 2.0), a modified copy
 of Xenithium: a tool call the output ends inside of is text (commit cf810e12; cut_off in src/text/chat/parser_qwen3.cpp, its
 cases in tests/test_chat.cpp and tests/data/chat_golden.json) and argument types behind a local $ref (77e009e4;

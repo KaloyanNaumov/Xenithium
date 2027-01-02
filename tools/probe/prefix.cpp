@@ -368,6 +368,8 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
     m.kv_trim(1, R);
     t0 = clk::now();
     const bool out = m.kv_move_out(1, R);
+    while (m.kv_host_progress(true)) {  // the copy goes on after the call: its whole time
+    }
     const double out_ms = ms_since(t0);
     check(out && m.kv_held_tokens(1) == 0 && m.kv_host_held_tokens(1) >= R, "slot 1's " + std::to_string(R) + " positions moved to host memory, its pool pages free");
     ad.begin(2);

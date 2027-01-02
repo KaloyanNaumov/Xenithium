@@ -150,7 +150,9 @@ void Model::snap_restore(int slot, int id) {
 }
 
 void Model::snap_fork(int dst, int src, int id) {
-  if (dst == src || dst < 0 || src < 0 || dst >= slots() || src >= slots()) throw std::invalid_argument("qwen38 model: a fork takes two slots");
+  if (dst == src || dst < 0 || src < 0 || dst >= slots() || (src >= slots() && kv_host_held_tokens(src) == 0))
+    throw std::invalid_argument("qwen38 model: a fork takes two slots, or a sequence in host memory and a slot");
+  kv_copy_finish(src);
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
   const int n = model::KvPages::pages_for(snaps_[static_cast<size_t>(id)].pos);
   const bool from_host = kv_host_held_tokens(src) > 0;
@@ -196,14 +198,17 @@ void Model::kv_host_alloc() {
   double bytes = opt_.kv_host_gib * kGiB;
   if (const util::HostMem hm = util::host_mem(); hm.ok)  // the plan's cut (memory/fit.cpp): the process's own RAM still grows after the load
     bytes = std::min(bytes, static_cast<double>(hm.available) - (util::kHostKeepGib + util::kLoadHostOverheadGib) * kGiB - snapshots_bytes);
-  double all_slots = static_cast<double>(opt_.slots) * kvp_.slot_pages();
-  if (opt_.kv_tier.on()) all_slots = std::min(all_slots, static_cast<double>(kv_index_pages_));  // an index-only id for every host page
-  const int pages = static_cast<int>(std::clamp(bytes / page_bytes, 0.0, all_slots));
+  const double most = opt_.kv_tier.on() ? kv_index_pages_ : std::numeric_limits<int>::max();  // an index-only id for every host page
+  const int pages = static_cast<int>(std::clamp(bytes / page_bytes, 0.0, most));
   if (pages > 0) {
     for (int c = 0; c < nc_; ++c)
       for (const k::KvPageBuf &b : kv_page_bufs(c))
         kv_host_bufs_[c].push_back({fab_.alloc_host(std::max<size_t>(b.page_bytes * static_cast<size_t>(pages), 4096)), b.page_bytes});
     kv_host_ = model::KvHostPages(opt_.slots, pages);
+    for (int c = 0; c < nc_; ++c) {
+      const auto card = static_cast<size_t>(c);
+      kv_out_.emplace_back(fab_.ze_context(), fab_.ze_device(card), fab_.copy(card).ordinal(), "kv to host");
+    }
   }
   std::fprintf(stderr, "qwen38 model: parked conversations in host memory: %lld tokens, %.2f of the %.2f GiB asked for\n",
                static_cast<long long>(kv_host_tokens()), pages * page_bytes / kGiB, opt_.kv_host_gib);
@@ -242,13 +247,112 @@ bool Model::kv_move_out(int slot, int64_t tokens) {
   if (old > 0) kv_tier_->forget(kv_host_.pages_of(slot));  // a parked sequence takes no part in the block cache
   kv_old_pages_[static_cast<size_t>(slot)] = 0;
   const std::vector<int32_t> pages = pool_pages_of(slot, n);
-  if (n > old) kv_copy(KvPlace::pool, std::span(pages).subspan(static_cast<size_t>(old)), KvPlace::host, kv_host_.grow(slot, n - old));
+  if (n > old) {
+    const std::span<const int32_t> to = kv_host_.grow(slot, n - old);
+    KvCopyOut copy{.owner = slot, .from = {pages.begin() + old, pages.end()}, .to = {to.begin(), to.end()}};
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // what the steps wrote to these pages is there
+    kvp_.hold(copy.from);
+    kv_copies_.push_back(std::move(copy));
+    if (kv_copies_.size() == 1) kv_copy_send();
+  }
   kvp_.release(slot);
+  return true;
+}
+
+void Model::kv_copy_send() {
+  constexpr size_t kBatchBytes = size_t{256} << 20;  // per card: what a step that needs pages at once waits for
+  if (kv_copies_.empty()) return;
+  KvCopyOut &o = kv_copies_.front();
+  size_t page_bytes = 1;
+  for (int c = 0; c < nc_; ++c) page_bytes = std::max(page_bytes, kv_page_bytes(c));
+  o.sent = std::min(o.from.size(), o.read + std::max<size_t>(1, kBatchBytes / page_bytes));
+  try {
+    for (int c = 0; c < nc_; ++c) {
+      const std::vector<k::KvPageBuf> pool = kv_page_bufs(c);
+      std::vector<l0::Queue::CopyOp> ops;
+      for (size_t b = 0; b < pool.size(); ++b) {
+        const size_t bytes = pool[b].page_bytes;
+        for (size_t i = o.read, end = i; i < o.sent; i = end) {  // neighbours on both sides in one copy
+          for (end = i + 1; end < o.sent && o.from[end] == o.from[end - 1] + 1 && o.to[end] == o.to[end - 1] + 1;) ++end;
+          ops.push_back({.dst = static_cast<uint8_t *>(kv_host_bufs_[c][b].base) + static_cast<size_t>(o.to[i]) * bytes,
+                         .src = static_cast<const uint8_t *>(pool[b].base) + static_cast<size_t>(o.from[i]) * bytes,
+                         .bytes = (end - i) * bytes});
+        }
+      }
+      kv_out_[static_cast<size_t>(c)].copy_batch(ops, false);
+    }
+  } catch (const std::exception &e) {
+    kv_copy_failed(e.what());
+  }
+}
+
+// The first copy ends half done: its sequence is not in host memory. The other cards' parts end before the pages go back.
+void Model::kv_copy_failed(const char *why) {
+  for (l0::Queue &q : kv_out_) {
+    try {
+      q.wait();
+    } catch (const std::exception &) {  // (the queue that failed)
+    }
+  }
+  const KvCopyOut o = std::move(kv_copies_.front());
+  kv_copies_.pop_front();
+  std::fprintf(stderr, "qwen38 model: a copy of %zu KV pages to host memory failed: %s\n", o.from.size(), why);
+  kvp_.unhold(std::span(o.from).subspan(o.read));
+  kv_host_.drop(o.owner);
+  kv_lost_.push_back(o.owner);
+}
+
+bool Model::kv_host_progress(bool wait) {
+  if (kv_copies_.empty()) return false;
+  try {
+    for (l0::Queue &q : kv_out_) {
+      if (wait) q.wait();
+      else if (!q.done()) return false;
+    }
+    KvCopyOut &o = kv_copies_.front();
+    kvp_.unhold(std::span(o.from).subspan(o.read, o.sent - o.read));
+    o.read = o.sent;
+    if (o.read == o.from.size()) kv_copies_.pop_front();
+  } catch (const std::exception &e) {
+    kv_copy_failed(e.what());
+  }
+  kv_copy_send();
+  return true;
+}
+
+int64_t Model::kv_leaving_tokens() const {
+  size_t pages = 0;
+  for (const KvCopyOut &o : kv_copies_) pages += o.from.size() - o.read;
+  return static_cast<int64_t>(pages) * model::KvPages::kPageTokens;
+}
+
+bool Model::kv_host_copying(int owner) const {
+  return std::ranges::any_of(kv_copies_, [&](const KvCopyOut &o) { return o.owner == owner; });
+}
+
+void Model::kv_copy_finish(int owner) {
+  while (kv_host_copying(owner)) kv_host_progress(true);
+}
+
+int Model::kv_host_take_lost() {
+  if (kv_lost_.empty()) return -1;
+  const int owner = kv_lost_.back();
+  kv_lost_.pop_back();
+  return owner;
+}
+
+bool Model::kv_host_hand_over(int from, int to, int64_t tokens) {
+  if (!kv_host_copying(from)) kv_host_.keep(from, model::KvPages::pages_for(tokens));  // (a copy still writes the rest)
+  kv_host_.hand_over(from, to);
+  for (KvCopyOut &o : kv_copies_)
+    if (o.owner == from) o.owner = to;
+  std::ranges::replace(kv_lost_, from, to);
   return true;
 }
 
 void Model::kv_move_in(int slot, int64_t tokens) {
   const int n = model::KvPages::pages_for(tokens);
+  kv_copy_finish(slot);
   if (kv_host_.held_pages(slot) < n || kvp_.held_pages(slot) < n)
     throw std::logic_error("qwen38 model: slot " + std::to_string(slot) + " cannot take " + std::to_string(tokens) + " tokens back from host memory");
   kv_copy(KvPlace::host, kv_host_.pages_of(slot).first(static_cast<size_t>(n)), KvPlace::pool, pool_pages_of(slot, n));
@@ -308,9 +412,13 @@ void Model::kv_tier_setup() {
 }
 
 void Model::kv_host_drop(int slot) {
-  int &old = kv_old_pages_[static_cast<size_t>(slot)];
-  if (old > 0) kv_tier_->forget(kv_host_.pages_of(slot));
-  old = 0;
+  kv_copy_finish(slot);
+  std::erase(kv_lost_, slot);
+  if (slot < slots()) {
+    int &old = kv_old_pages_[static_cast<size_t>(slot)];
+    if (old > 0) kv_tier_->forget(kv_host_.pages_of(slot));
+    old = 0;
+  }
   kv_host_.drop(slot);
 }
 

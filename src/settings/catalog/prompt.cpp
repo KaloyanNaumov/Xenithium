@@ -204,13 +204,13 @@ constexpr Setting kEntries[] = {
          "\n"
          "`0`  off: conversations are dropped\n"
          "\n"
-         "Gives (more): + time to first token of a conversation that returns after others filled the pool. + running requests that outgrow the pool "
+         "Gives (more): + time to first token of a conversation that returns after others filled the pool or took its slot. + running requests that outgrow the pool "
          "go on where they stopped.\n"
-         "Takes (more): - host RAM, pinned at start and cut to what the experts and the prefix cache leave. - a short pause of the running "
-         "replies while a conversation is copied out or back.\n"
+         "Takes (more): - host RAM, pinned at start and cut to what the experts and the prefix cache leave. The size asked for is pinned whole, also where the slots could not fill it. - a "
+         "short pause of the running replies while a conversation is copied back (the copy out runs beside them).\n"
          "Output: identical.\n"
-         "Needs: the prefix cache (XEN_PREFIX_CACHE 1), with snapshots for as many conversations (XEN_PREFIX_CACHE_GIB) and a slot for each "
-         "(XEN_SLOTS)."},
+         "Needs: the prefix cache (XEN_PREFIX_CACHE 1). XEN_PREFIX_CACHE_GIB bounds how many conversations can wait: each keeps at least one "
+         "snapshot there. They need no slot (XEN_SLOTS)."},
     {.key = "XEN_PREFIX_MARK_MIN", .flag = "--prefix-mark-min", .label = "Prefix cache mark from", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefixMarkMinChoices}, .bind = bind<&serve::Options::prefix_mark_min>(), .unit = "tokens", .value_hint = "N",
      .brief = "Chat prompts at least this long are split where the reply starts, so the next turn can resume exactly there.\n"
