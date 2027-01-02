@@ -93,6 +93,9 @@ void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int co
 // parts, each its own top T (the same argument per part, as per card under TP2): tiles holds P x T per row,
 // tiles[r * P T + p T + i], part p's tiles ascending (absolute tile ids). P = 1 up to 8,192 tiles (TP2's 7,760).
 inline constexpr int kHeadTilesMax = 32;
+// head_cand_tiles' T goes further: a checkpoint's default top_k reaches 64. Past kHeadTilesMax the second selection stage
+// holds 64 keys per lane instead of 32; up to it the launch is the same as before.
+inline constexpr int kHeadCandTilesMax = 64;
 int head_select_parts(int n);
 size_t head_select_scratch_bytes(int n);
 // Returns the second launch; max_event (optional) receives the first's.
@@ -105,7 +108,8 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 // vals [rows][T][16] (tile tiles[r * T + i], column j at vals[(r * T + i) * 16 + j]; P x T per row past 8,192 tiles).
 // Exactness: under the host's order
 // every token outside a card's T tiles is below each selected tile's best
-// token, so for k <= T the k best of the union of both cards' candidates are the row's k best. Returns the gather;
+// token, so for k <= T (T 1..kHeadCandTilesMax) the k best of the union of both cards' candidates are the row's k best.
+// Returns the gather;
 // select_event (optional) receives the selection's last launch.
 // mask (optional): per row and tile the 16 bits of its allowed columns (bit j = column t x 16 + j; row stride mask_ld
 // tiles, part p's tiles at p x n / P / 16); a masked tile's key is its best ALLOWED value (bf16-rounded), a tile with

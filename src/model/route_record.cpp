@@ -21,8 +21,13 @@ RouteRecord::RouteRecord(int layers, int experts, std::string path, double every
     score_ = read_route_counts(path_, layers, experts);
     loaded_ = true;
     status_ = "ranking " + path_;
+  } catch (const RouteCountsDamaged &e) {
+    std::error_code ec;
+    std::filesystem::rename(path_, path_ + ".damaged", ec);
+    damage_ = std::string(e.what()) + (ec ? "; it could not be moved aside: " + ec.message() : "; kept as " + path_ + ".damaged");
+    status_ = "damaged ranking file, treated as no state (" + damage_ + ")";
   } catch (const std::exception &e) {
-    ok_ = false;  // another model's file (or a broken one): never overwrite it
+    ok_ = false;  // another model's file (or one that does not read): never overwrite it
     status_ = e.what();
   }
 }
@@ -61,9 +66,7 @@ bool RouteRecord::save() {
   try {
     const std::filesystem::path p(path_);
     if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
-    const std::string tmp = path_ + ".tmp";
-    write_route_counts(tmp, L_, E_, score_);
-    std::filesystem::rename(tmp, p);
+    write_route_counts(path_, L_, E_, score_);
     status_ = "ranking " + path_;
     return true;
   } catch (const std::exception &e) {

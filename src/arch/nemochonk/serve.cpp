@@ -27,7 +27,7 @@ class NemoChonkBackend final : public serve::Backend {
  public:
   NemoChonkBackend(const serve::Options &o, const model::ModelConfig &cfg)
       : loader_(l0::Loader::open()),
-        ranks_(serve::cards_for(loader_, o.tp, o.card, "nemochonk", false, true)),
+        ranks_(serve::cards_for(loader_, o.tp, o.cards, "nemochonk", false, true)),
         fab_(loader_, ranks_, util::env_flag("XEN_DEC_PROFILE")),  // event times cost host time: only for a profile
         vis_plan_(pixtral_plan(o, cfg, static_cast<int>(ranks_.size()))),
         model_(loader_, fab_, cfg.dir(), make_opts(o, vis_plan_)),

@@ -701,6 +701,8 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   const bool routed = wire && wire->routed;
   if (routed && (parts.empty() || !wire->shared_own_rows || !blocks8))
     throw std::invalid_argument("moe_rows: routed rows need the split's parts, the shared expert on own rows and the W4A8 blocks");
+  const bool staged = sc.stage_cap > 0 && w.cold && sc.stage && sc.tab2 && sc.stage_list && m >= sc.stage_min_rows && m > kSeg * (sc.stage_min_segs - 1);
+  if (staged && sc.stage_stride % 16) throw std::invalid_argument("moe_rows: stage stride");
   const int max_segs = moe_rows_max_segs(s, m);
   MoeEvents ev;
   // Split mode with a send: the peer's rows of the expert sum first, their copy to the peer
@@ -728,8 +730,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   ev.route = group(q, s, m, sc);
   // The multi-segment cold experts read from a VRAM copy (the same bytes)
   MoeWeights ws = w;
-  if (sc.stage_cap > 0 && w.cold && sc.stage && sc.tab2 && sc.stage_list && m >= sc.stage_min_rows && m > kSeg * (sc.stage_min_segs - 1)) {
-    if (sc.stage_stride % 16) throw std::invalid_argument("moe_rows: stage stride");
+  if (staged) {
     stage_plan(q, s, m, w, sc);
     stage_copy(q, w, sc);
     ws.blobs = sc.tab2;

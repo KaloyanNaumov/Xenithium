@@ -97,6 +97,7 @@ int rank_qwen38(const std::string &dir, const std::string &prompts, const std::s
 
   q38::ModelOptions mo;
   mo.kv_split = g_kv_tokens ? xenithium::kernels::QsaKvSplit::tokens : xenithium::kernels::QsaKvSplit::heads;
+  mo.index_split = g_index_blocks ? xenithium::kernels::QsaIndexSplit::blocks : xenithium::kernels::QsaIndexSplit::replicated;
   mo.context = context;
   mo.slots = 1;
   mo.kv_pool_tokens = 0;

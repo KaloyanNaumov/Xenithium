@@ -224,6 +224,7 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
 }
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after) {
+  kv_return_old_pages(slot_);  // the prompt kernels read K / V in the pool only
   kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter)
   pf_run_ = std::make_unique<PfRun>();
   PfRun &R = *pf_run_;
@@ -770,6 +771,10 @@ void Model::pf_lane_attention(int lane, int layer) {
   // path: four cards, or two with ModelOptions::prefill_owner_rows_tp2.)
   const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
   const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
+  // The index keys split by blocks: each card scores every row of the lane over its own blocks, the lists go to the rows'
+  // owners, which merge them and share the selection as above.
+  const bool lists_to_owner = sel_owner && qs_.shape.idx_ways() > 1;
+  k::PairSplitSend index_send[kMaxCards];
   uint64_t *sel_span[kMaxCards] = {};  // the selection wait's stamp words
   if (sel_owner && pf_sprof() && R.stamp_n[0] + 4 <= kPfClockWord && R.stamp_n[nc_ - 1] + 4 <= kPfClockWord) {
     PfRun::SplitSpan span;
@@ -845,6 +850,10 @@ void Model::pf_lane_attention(int lane, int layer) {
           k::pair_split_wait(fab_.compute(c), selected, sel_seq);
         };
         sc.between = &between;
+        if (lists_to_owner) {
+          index_send[c] = {&*K.pf.side, &K.pf.sel[lane], sel_seq};  // (the recv lines; the share raises the out lines)
+          sc.index_send = &index_send[c];
+        }
       }
       k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
                   R.pos0 + ln.r0, K.qsc, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
