@@ -31,7 +31,6 @@ xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(server LIBS xenithium_serve)
 target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/vision
-xenithium_test(kv-offload TIMEOUT 120 LIBS xenithium_serve)  # KV offload: page holds, image layout, the directory, the store's rules, the batch engine over a fake paged model
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)
 target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(console TIMEOUT 180 LIBS xenithium_console)  # the web console: router, access, embedded app, engine proxy, event relay, server lifecycle (a stub engine)

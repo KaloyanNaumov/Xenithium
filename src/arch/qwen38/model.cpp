@@ -848,7 +848,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       fork_pages_[c] = static_cast<int32_t *>(fab.alloc(c, floored(fork_pages_bytes(dims), kPageFloorBytes)));
       cards_[static_cast<size_t>(c)]->mem.push_back(fork_pages_[c]);
     }
-    if (opt.kv_offload_gib > 0) offload_setup(opt.kv_offload_gib);  // before the placement: the cards' page tables for it count
   }
 
   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
@@ -1137,7 +1136,6 @@ Model::~Model() {
   if (seg_pin_) fab_.release(seg_pin_);
   if (lg_host_) fab_.release(lg_host_);
   if (pf_ple_) fab_.release(pf_ple_);
-  off_.reset();
   for (auto &r : snaps_)
     for (void *h : r.host)
       if (h) fab_.release(h);
@@ -1546,7 +1544,6 @@ void Model::kv_pool_alloc(int pool_pages) {
     q.wait();
   }
   kvp_.clear_dirty();
-  if (off_) offload_layout();
 }
 
 k::QsaScratch Model::qsa_pair_region(const k::QsaScratch &sc, int region) const {

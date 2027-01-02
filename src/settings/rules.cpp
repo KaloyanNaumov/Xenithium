@@ -206,9 +206,6 @@ std::vector<Rule> make_generic_rules() {
        .unsupported = Unsupported::refused},
       {.id = "wire.two-cards", .keys = {"XEN_WIRE"}, .when = is_not("XEN_TP", "1"), .why = "TP1 has no two-card sums"},
 
-      {.id = "kv-offload.needs-prefix-cache", .keys = {"XEN_KV_OFFLOAD_GIB"},
-       .when = all_of({is("XEN_PREFIX_CACHE", "1"), is_not("XEN_PREFIX_CACHE_GIB", "0")}), .why = "needs the prefix cache (XEN_PREFIX_CACHE, XEN_PREFIX_CACHE_GIB)"},
-
       // ---- refuses / warns ----
       {.id = "kv-pool.holds-a-context", .kind = RuleKind::refuses, .keys = {"XEN_KV_POOL_TOKENS", "XEN_CONTEXT"}, .custom = pool_below_context,
        .message = pool_text, .fix = "raise XEN_KV_POOL_TOKENS to the max context or more, or lower XEN_CONTEXT"},
@@ -267,7 +264,7 @@ std::span<const Rule> engine_rules() {
        .stage = Stage::load, .backend_checked = true},
       {.id = "memory.does-not-fit", .kind = RuleKind::refuses, .keys = {"XEN_SLOTS", "XEN_CONTEXT", "XEN_KV_POOL_TOKENS"},
        .why = "the memory plan does not fit the card", .stage = Stage::plan, .backend_checked = true},
-      {.id = "memory.host-ram", .kind = RuleKind::refuses, .keys = {"XEN_HOT", "XEN_PREFIX_CACHE_GIB", "XEN_KV_OFFLOAD_GIB"},
+      {.id = "memory.host-ram", .kind = RuleKind::refuses, .keys = {"XEN_HOT", "XEN_PREFIX_CACHE_GIB"},
        .why = "the host RAM the load pins does not fit the free RAM", .stage = Stage::plan, .backend_checked = true},
       {.id = "memory.prefix-cut", .kind = RuleKind::warns, .keys = {"XEN_PREFIX_CACHE_GIB"}, .why = "the load cuts the prefix cache to the host RAM left",
        .stage = Stage::plan, .backend_checked = true},

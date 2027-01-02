@@ -80,7 +80,7 @@ int Model::snap_save(int slot) {
   if (!sq.pf_committed || sq.pending) throw std::logic_error("qwen38 model: a snapshot is taken right after a prefill call");
   int id = -1;
   for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
-    if (!snaps_[i].used && snaps_[i].readers == 0) id = static_cast<int>(i);
+    if (!snaps_[i].used) id = static_cast<int>(i);
   if (id < 0) {
     if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
     snaps_.emplace_back();
@@ -125,10 +125,7 @@ void Model::snap_restore(int slot, int id) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
   if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a restore with the slot's prefill call pending");
-  snap_apply(slot, snaps_[static_cast<size_t>(id)]);
-}
-
-void Model::snap_apply(int slot, SnapRec &r) {
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
   if (kv_held_tokens(slot) < r.pos) throw std::logic_error("qwen38 model: the slot holds no pages for the snapshot's positions");
   if (dflash_) dflash_->settle(slot, 0);  // the slot's deferred rows are replaced with the snapshot's rings
   snap_copy(slot, r, false);
@@ -142,23 +139,6 @@ void Model::snap_apply(int slot, SnapRec &r) {
   sq.ple_ctx = r.ple;
   sq.pf_committed = true;
   batch_slots_.erase(std::remove(batch_slots_.begin(), batch_slots_.end(), slot), batch_slots_.end());
-}
-
-std::vector<model::PagedBuffer> Model::kv_page_bufs(int c) const {
-  std::vector<model::PagedBuffer> bufs;
-  const auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
-    const auto buf = [&](void *base, size_t page_bytes) { bufs.push_back({static_cast<uint8_t *>(base), page_bytes}); };
-    buf(cc.k, k::qsa_page_kv_bytes(sh));
-    buf(cc.v, k::qsa_page_v_bytes(sh));
-    if (cc.ks && cc.vs) {
-      buf(cc.ks, k::qsa_page_scale_floats(sh) * 4);
-      buf(cc.vs, k::qsa_page_vscale_floats(sh) * 4);
-    }
-    buf(cc.kc, k::qsa_page_kc_elems() * 2);
-  };
-  for (int l : qs_.layers) add(cards_[static_cast<size_t>(c)]->qc[static_cast<size_t>(l)], qs_.shape_of(c));
-  if (mtp_) add(mtp_->cards[static_cast<size_t>(c)].qc, mtp_shape(qs_, opt_.mtp_kv, c));  // the drafter's layer, its own KV dtype
-  return bufs;
 }
 
 void Model::snap_fork(int dst, int src, int id) {
@@ -177,7 +157,22 @@ void Model::snap_fork(int dst, int src, int id) {
     // next kernel on the B60 (L0 v2)
     q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4).wait();
     std::vector<k::KvPageBuf> bufs;
-    for (const model::PagedBuffer &b : kv_page_bufs(c)) bufs.push_back({b.base, b.page_bytes});
+    auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
+      bufs.push_back({cc.k, k::qsa_page_kv_bytes(sh)});
+      bufs.push_back({cc.v, k::qsa_page_v_bytes(sh)});
+      if (cc.ks && cc.vs) {
+        bufs.push_back({cc.ks, k::qsa_page_scale_floats(sh) * 4});
+        bufs.push_back({cc.vs, k::qsa_page_vscale_floats(sh) * 4});
+      }
+      bufs.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
+    };
+    const Card &K = *cards_[static_cast<size_t>(c)];
+    for (int l : qs_.layers) add(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
+    if (mtp_) {  // the drafter's layer: the target's shape with its own KV dtype (drafter.cpp)
+      auto sh = qs_.shape_of(c);
+      sh.kv = opt_.mtp_kv;
+      add(mtp_->cards[static_cast<size_t>(c)].qc, sh);
+    }
     k::kv_copy_pages(q, bufs, fork_pages_[c], fork_pages_[c] + n, n);
   }
   snap_restore(dst, id);

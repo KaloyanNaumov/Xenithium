@@ -63,7 +63,6 @@
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/constraint_budget.hpp"
 #include "xenithium/core/engine.hpp"
-#include "xenithium/core/kv_offload.hpp"
 #include "xenithium/core/sampler.hpp"
 
 namespace xenithium::core {
@@ -353,20 +352,6 @@ class StepModel {
   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
   virtual int64_t kv_held_tokens(int slot) const { (void)slot; return 0; }
   virtual int kv_page_tokens() const { return 64; }
-  // KV offload (core/kv_offload.hpp): a model that can copy a sequence to host memory and back pinned the memory at its
-  // load and answers it here (empty: it cannot, or the feature is off).
-  //   kv_image_bytes(tokens, states): an image's size;
-  //   kv_export(slot, snaps, to): the copy of slot's pages for [0, to.tokens) and of these snapshots (to.states[i] =
-  //     snaps[i]'s position) into to's blocks. It holds both: the slot and the snapshots may be let go at once;
-  //   kv_import(slot, from, state): the slot continues at from.states[state], as after snap_restore. It is fresh (begin),
-  //     in the image's tier, and has pages for that position.
-  virtual std::span<const std::span<uint8_t>> kv_offload_memory() const { return {}; }
-  virtual uint64_t kv_image_bytes(int64_t tokens, int states) const { (void)tokens, (void)states; return 0; }
-  virtual std::unique_ptr<model::KvExport> kv_export(int slot, std::span<const int> snaps, const model::KvImage &to) {
-    (void)slot, (void)snaps, (void)to;
-    return nullptr;
-  }
-  virtual void kv_import(int slot, const model::KvImage &from, int state) { (void)slot, (void)from, (void)state; }
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
@@ -842,7 +827,6 @@ class BatchEngine final : public Engine {
   void pc_evict(int slot);          // a free slot's cache and pages dropped
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
   void pc_free_snaps(int slot);     // every snapshot of the slot
-  void pc_give_up(int slot, size_t k);  // the slot's snapshot k, for another one's room; the pages too when it was the last state
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int64_t pc_tail_rows() const;        // the prompt rows a continuation needs after it (prefill_min_rows, else snap_align)
@@ -856,7 +840,6 @@ class BatchEngine final : public Engine {
     int snap = -1;  // index in the source's snapshots; -1 = its live state
     int rank = -1;  // 2 a parked slot's live state, 1 its snapshot, 0 a running slot's snapshot
   };
-  bool pc_continues(int64_t R, int64_t TN) const;  // a prompt of TN tokens may continue a state at R
   PcCand pc_find(const std::vector<int32_t> &T, int tier) const;
   Req *pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
@@ -865,14 +848,8 @@ class BatchEngine final : public Engine {
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
   // KV lending: parked sequences above the lend keep dropped (BatchConfig::lend_park_s / lend_pressure)
   void lend_park_timeout();
-  // (wait false: it stops, and returns false, where KV offload still copies pages that may do)
-  bool lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b, bool wait = true);
+  void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
-  // KV offload. offload_slot: the slot's sequence (tokens: its own, and the next one) to host RAM before its pages go;
-  // offload_room: free pages for `need` tokens, parked sequences leaving for it; false: copies under way still hold them
-  void offload_slot(int slot, std::vector<int32_t> tokens);
-  void offload_req(const Req &r);  // a request that loses its pages
-  bool offload_room(int64_t need, int keep_a, int keep_b);
   void pc_clear();                  // every cache (the warm-up's end)
   void pc_stats();
 
@@ -917,8 +894,6 @@ class BatchEngine final : public Engine {
   int tiers_ = 1;  // the model's YaRN tiers
   std::vector<SlotCache> pc_;                // per slot
   uint64_t pc_tick_ = 0;
-  std::unique_ptr<KvOffload> offload_;       // KV offload (null: off), from the first start that serves
-  bool warming_ = false;                     // warm_up runs: nothing is kept
   int pc_count_ = 0;                         // snapshots held
   std::optional<uint64_t> snap_host_bytes_;  // one snapshot's pinned host bytes (StepModel::snap_host_bytes), read once
   bool pc_reserved(int slot, size_t k, int current) const;  // prefix_slot_reserve: slot's snapshot k kept for it

@@ -41,7 +41,6 @@
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
-#include "xenithium/model/kv_image.hpp"
 #include "xenithium/model/ocast.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/model/vision.hpp"
@@ -428,8 +427,6 @@ struct ModelOptions {
   // Pinned host memory for the prefix cache's snapshots (GiB over both cards; 0 = none). One snapshot = a slot's state
   // outside its KV pages: snap_bytes.
   double snap_gib = 0;
-  // Pinned host memory for KV offload (GiB over all cards; 0 = none), taken whole at the load. Needs snap_gib.
-  double kv_offload_gib = 0;
 };
 
 // Why `opt` (its cards' expert spans among it) cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
@@ -701,11 +698,6 @@ class Model {
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
   std::vector<size_t> snap_piece_bytes(int c) const;  // probes: the snapshot's pieces in order (GDN S / win0 / win1 per layer, rings)
   bool live_ok(int slot) const;
-  // ---- KV offload (ModelOptions::kv_offload_gib; kv_offload.cpp; the contract: core::StepModel) ----
-  std::span<const std::span<uint8_t>> kv_offload_memory() const;
-  uint64_t kv_image_bytes(int64_t tokens, int states) const;
-  std::unique_ptr<model::KvExport> kv_export(int slot, std::span<const int> snaps, const model::KvImage &to);
-  void kv_import(int slot, const model::KvImage &from, int state);
   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
   // capacity is exceeded.
   void step(const int32_t *tokens, int rows);
@@ -1405,7 +1397,6 @@ class Model {
     int gdn_par = 0;
     kernels::PleContext ple;
     bool used = false;
-    int readers = 0;  // copies to host RAM that still read it: freed, it is not handed out again before they end
     void *host[kMaxCards] = {};
   };
   std::vector<SnapRec> snaps_;
@@ -1414,13 +1405,6 @@ class Model {
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
-  void snap_apply(int slot, SnapRec &r);  // the slot's sequence becomes r's (its pages below r.pos are in place)
-  std::vector<model::PagedBuffer> kv_page_bufs(int c) const;  // every paged KV buffer on card c: the target's layers, then the drafter's
-  struct Offload;
-  class SequenceExport;
-  std::unique_ptr<Offload> off_;
-  void offload_setup(double gib);
-  void offload_layout();
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   // One sequence slot's host state.
   struct Seq {

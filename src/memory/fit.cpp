@@ -206,23 +206,20 @@ void fit_experts(const Demand &d, std::span<const double> free_gib, Plan &p) {
 void fit_host(const Demand &d, Plan &p) {
   const HostDemand &h = d.host;
   const HostMemory &host = p.available.host;
-  const double room = p.host_room_gib(), held = p.cold_gib + h.embed_gib + h.kv_offload_gib;
+  const double room = p.host_room_gib(), held = p.cold_gib + h.embed_gib;
   p.prefix_gib = host.ok ? std::clamp(room + h.load_peak_gib - held, 0.0, h.prefix_gib) : h.prefix_gib;  // (the peak is over before it)
   if (!host.ok) return;
   if (held > room) {
-    const std::string fix = h.kv_offload_gib > 0 ? "lower XEN_KV_OFFLOAD_GIB, or free host RAM"
-                          : d.experts ? "hold more experts in VRAM: fewer slots, a shorter context or a smaller KV pool leave room for them" + std::string(d.experts->pinned_hot ? ", or raise XEN_HOT" : "")
+    const std::string fix = d.experts ? "hold more experts in VRAM: fewer slots, a shorter context or a smaller KV pool leave room for them" + std::string(d.experts->pinned_hot ? ", or raise XEN_HOT" : "")
                                       : "free host RAM, or run on more cards";
     st::Finding f = finding(st::EngineRule::host_memory, st::Severity::error,
-                            std::format("the load pins {} GiB of host RAM ({}embedding {}{}), {} GiB are free and {} of them stay for the server process, "
+                            std::format("the load pins {} GiB of host RAM ({}embedding {}), {} GiB are free and {} of them stay for the server process, "
                                         "the system{}",
                                         gib_text(held), d.experts ? "cold experts " + gib_text(p.cold_gib) + ", " : "", gib_text(h.embed_gib),
-                                        h.kv_offload_gib > 0 ? ", KV offload " + gib_text(h.kv_offload_gib) : "",
                                         gib_text(host.available_gib), gib_text(h.process_gib + h.keep_gib + h.load_peak_gib),
                                         h.load_peak_gib > 0 ? " and the load's read-ahead" : ""),
                             fix);
     if (!d.experts) f.keys = {"XEN_PREFIX_CACHE_GIB"};  // (no hot-expert count to change)
-    if (h.kv_offload_gib > 0) f.keys = {"XEN_KV_OFFLOAD_GIB"};
     p.findings.push_back(std::move(f));
   } else if (p.prefix_gib < h.prefix_gib) {
     p.findings.push_back(finding(st::EngineRule::prefix_cut, st::Severity::warning,
@@ -308,7 +305,7 @@ double Plan::vram_used_gib_on(int card) const {
   return card_demand(card).weights_gib + kv_gib + card_demand(card).state_gib + runtime_gib_on(card) + hot_gib_on(card);
 }
 
-double Plan::pinned_gib() const { return cold_gib + demand.host.embed_gib + demand.host.kv_offload_gib + prefix_gib; }
+double Plan::pinned_gib() const { return cold_gib + demand.host.embed_gib + prefix_gib; }
 
 CardParts card_parts(const Plan &p) { return card_parts(p, p.tight_card); }
 

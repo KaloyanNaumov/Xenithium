@@ -15,7 +15,6 @@ constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"6
 constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
 constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
-constexpr Choice kKvOffloadGibChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"64"}, {"128"}};
 constexpr Choice kResumeAlignChoices[] = {{"0", "the prefill chunk"}, {"64"}, {"256"}, {"1024"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
@@ -137,20 +136,6 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (more): + conversations remembered, so fewer prompts are read again from the start (it matters with many agents at once).\n"
          "Takes (more): - host RAM. One snapshot takes roughly 60-160 MiB, depending on the model and its drafter."},
-    {.key = "XEN_KV_OFFLOAD_GIB", .flag = "--kv-offload-gib", .label = "KV offload host memory", .group = Group::prompt, .kind = Kind::real,
-     .bounds = {.lo = 0, .choices = kKvOffloadGibChoices, .zero_is_off = true}, .bind = bind<&serve::Options::kv_offload_gib>(), .unit = "GiB",
-     .value_hint = "F", .needs = {Capability::arch_listed}, .moves_memory = true,
-     .brief = "qwen38: host RAM for conversations that have to leave the KV pool. Without it, a remembered conversation whose KV memory another request "
-         "needs is forgotten, and its next turn reads the whole prompt again. With it, the conversation is copied to host RAM in the background and "
-         "copied back for its next turn.\n"
-         "\n"
-         "`0`  off\n"
-         "`32`  32 GiB, pinned at the start and shared by all cards\n"
-         "\n"
-         "Gives: + time to first token of the next turns when more conversations are open than the KV pool holds.\n"
-         "Takes: - this much host RAM for the server's life. - a request that needs another conversation's KV memory waits until that is copied.\n"
-         "Output: as with the prefix cache: a continued conversation computes from the same bits as if it had stayed on the cards.\n"
-         "Needs: the prefix cache. Full, it forgets the conversation that was not used for the longest time."},
     {.key = "XEN_PREFIX_MARK_MIN", .flag = "--prefix-mark-min", .label = "Prefix cache mark from", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefixMarkMinChoices}, .bind = bind<&serve::Options::prefix_mark_min>(), .unit = "tokens", .value_hint = "N",
      .brief = "Chat prompts at least this long are split where the reply starts, so the next turn can resume exactly there.\n"

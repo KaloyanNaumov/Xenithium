@@ -4,16 +4,13 @@
 
 #include <stdexcept>
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <span>
 #include <tuple>
-#include <type_traits>
 #include <vector>
 
 #include "xenithium/arch/qwen38/model.hpp"
@@ -143,51 +140,6 @@ inline kernels::QsaShape mtp_shape(const QsaSet &qs, kernels::QsaKv kv, int c) {
   s.kv = kv;
   return s;
 }
-
-// KV offload (kv_offload.cpp): the pinned region, the layout of an image and the queues its copies go through.
-struct Model::Offload {
-  // A card's bytes per batch of copies: small enough that pages come back every few ms while a long sequence is copied.
-  static constexpr size_t kBatchBytes = size_t{64} << 20;
-  // A state's host fields, in front of the cards' parts of it.
-  struct StateHead {
-    int64_t pos = 0, rope_delta = 0;
-    MropeState mrope;
-    int64_t gdn_par = 0;
-    kernels::PleContext ple;
-  };
-  static_assert(std::is_trivially_copyable_v<StateHead>);
-
-  explicit Offload(Fabric &f) : fab(f) {}
-  ~Offload() {
-    for (const std::span<uint8_t> r : regions) fab.release(r.data());
-    for (void *p : state)
-      if (p) fab.release(p);
-  }
-  Offload(const Offload &) = delete;
-  Offload &operator=(const Offload &) = delete;
-
-  // f(card, image offset, bytes) for the cards' parts of an image's state i
-  template <class F>
-  void each_part(int i, F &&f) const {
-    uint64_t at = static_cast<uint64_t>(i) * layout.state_bytes() + sizeof(StateHead);
-    for (size_t c = 0; c < part_bytes.size(); ++c) {
-      f(static_cast<int>(c), at, part_bytes[c]);
-      at += part_bytes[c];
-    }
-  }
-  [[nodiscard]] int batch_pages() const {
-    size_t most = 1;
-    for (int c = 0; c < layout.cards(); ++c) most = std::max(most, layout.page_bytes(c));
-    return static_cast<int>(std::max<size_t>(1, kBatchBytes / most));
-  }
-
-  Fabric &fab;
-  std::vector<std::span<uint8_t>> regions;
-  model::KvImageLayout layout;
-  std::vector<size_t> part_bytes;    // [card]: its part of a state (Model::snap_bytes)
-  void *state[kMaxCards] = {};       // a state on its way back onto a slot
-  std::vector<l0::Queue> out, in;    // [card]: the copying thread's queue, the scheduler's
-};
 
 // The MTP drafter on both cards (drafter.cpp). One decoder layer (full attention on the target's
 // QSA kernels + MoE), its front and its own final mixer; the target's embedding and lm_head. Its

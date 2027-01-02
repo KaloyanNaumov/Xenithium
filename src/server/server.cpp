@@ -2161,16 +2161,6 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:prefix_cache_restores_total", "counter", "Requests continued from a snapshot on its own slot.", static_cast<double>(st.prefix_restores));
     metric("xenithium:prefix_cache_forks_total", "counter", "Requests continued from a snapshot with the KV copied to another slot.", static_cast<double>(st.prefix_forks));
     metric("xenithium:prefix_cache_holds_total", "counter", "Requests that waited for a running request to prefill their common prefix.", static_cast<double>(st.prefix_holds));
-    if (st.kv_offload) {
-      const core::KvOffloadStats &k = *st.kv_offload;
-      const auto number = [](uint64_t v) { return static_cast<double>(v); };
-      metric("xenithium:kv_offload_ram_bytes", "gauge", "Host RAM pinned for KV offload.", number(k.ram_bytes));
-      metric("xenithium:kv_offload_ram_used_bytes", "gauge", "Of it, the bytes that hold sequences.", number(k.ram_used_bytes));
-      metric("xenithium:kv_offload_saves_total", "counter", "Sequences copied from the cards to host RAM.", number(k.saves));
-      metric("xenithium:kv_offload_saves_dropped_total", "counter", "Sequences not kept: no room in host RAM, or the copy failed.", number(k.saves_dropped));
-      metric("xenithium:kv_offload_restores_total", "counter", "Requests continued from a sequence in host RAM.", number(k.restores));
-      metric("xenithium:kv_offload_restored_tokens_total", "counter", "Prompt tokens those requests did not prefill.", number(k.restored_tokens));
-    }
     metric("xenithium:kv_lend_park_drops_total", "counter", "Parked sequences dropped by the KV-lending park timeout (their pages lent to experts again).",
            static_cast<double>(st.lend_park_drops));
     metric("xenithium:kv_lend_pressure_drops_total", "counter", "Parked sequences dropped so a reservation keeps the lent experts.",

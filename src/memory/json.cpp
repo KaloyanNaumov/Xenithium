@@ -55,7 +55,6 @@ std::string more_fields(const Plan &p) {
   o.set("reserve_gib", json::Value::real(p.demand.card.reserve_gib));
   o.set("prefix_pinned_gib", json::Value::real(p.prefix_gib));
   o.set("host_peak_gib", json::Value::real(p.demand.host.load_peak_gib));
-  if (p.demand.host.kv_offload_gib > 0) o.set("kv_offload_gib", json::Value::real(p.demand.host.kv_offload_gib));
   o.set("host_ok", json::Value::boolean(p.available.host.ok));
   o.set("decode_step_bytes", p.demand.decode_step_bytes ? json::Value::real(*p.demand.decode_step_bytes) : json::Value());
   if (const std::optional<ExpertDemand> &e = p.demand.experts) {  // what a front end needs to price moving experts
@@ -194,7 +193,7 @@ bool from_json(std::string_view text, Plan &p) {
       for (const json::Value &card : per_card->arr) p.set_aside_gib.push_back(num(card, "set_aside_gib"));
   }
   if (const std::string asked = text_of(v, "tp_split"); !asked.empty()) d.split = {.requested = asked, .effective = text_of(v, "tp_split_effective")};
-  d.host = {.embed_gib = num(v, "embed_gib"), .prefix_gib = num(v, "prefix_gib"), .kv_offload_gib = num(v, "kv_offload_gib"), .process_gib = num(v, "host_other_gib"), .keep_gib = num(v, "host_keep_gib"),
+  d.host = {.embed_gib = num(v, "embed_gib"), .prefix_gib = num(v, "prefix_gib"), .process_gib = num(v, "host_other_gib"), .keep_gib = num(v, "host_keep_gib"),
             .load_peak_gib = num(v, "host_peak_gib")};
   p.card_gib = num(v, "card_gib");
   p.kv_tokens = static_cast<int64_t>(num(v, "kv_tokens")), p.kv_gib = num(v, "kv_gib");
@@ -247,7 +246,6 @@ json::Value by_card_json(const Plan &p) {
   host.set("pinned_gib", gib_value(p.pinned_gib()));
   host.set("cold_experts_gib", gib_value(p.cold_gib));
   host.set("prefix_cache_gib", gib_value(p.prefix_gib));
-  if (p.demand.host.kv_offload_gib > 0) host.set("kv_offload_gib", gib_value(p.demand.host.kv_offload_gib));
   json::Value o = json::Value::object();
   o.set("cards", std::move(cards));
   o.set("kv_tokens", json::Value::integer(p.kv_tokens));

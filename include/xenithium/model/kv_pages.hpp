@@ -17,8 +17,6 @@
 // reference count per physical page; release / trim return a page to the free list when its last holder lets go.
 // unshare(slot, from) gives the slot private copies of its shared pages from logical page `from` on (copy-on-write: the
 // caller copies the returned (old, new) physical pairs before it writes there).
-// Held pages: hold(slot, n) gives the slot's first n pages one more holder and returns them; they stay allocated after the
-// slot lets go of them, until unhold (a copy to host memory that still reads them, model/kv_image.hpp).
 // KV lending: a shared, unscrambled pool has a limit: pages >= limit are lent (their memory holds other
 // data, model/kv_lend.hpp) and never handed out. reserve / unshare take pages below it only; set_limit raises it, or
 // lowers it to no less than high_water (the pages from there up are free).
@@ -29,7 +27,6 @@
 #include <functional>
 #include <numeric>
 #include <random>
-#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -181,21 +178,6 @@ class KvPages {
     mark(rd, rd + n);
     if (!scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
     return true;
-  }
-  // (the fixed layout has no free list: its pages are the slot's whoever holds them)
-  std::vector<int32_t> hold(int slot, int n) {
-    check(slot);
-    if (n < 0 || n > held_[static_cast<size_t>(slot)]) throw std::invalid_argument("kv pages: a hold of pages the slot does not map");
-    const auto row = table_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(slot) * slot_pages_);
-    std::vector<int32_t> pages(row, row + n);
-    if (shared_)
-      for (const int32_t p : pages) ++ref_[static_cast<size_t>(p)];
-    return pages;
-  }
-  void unhold(std::span<const int32_t> pages) {
-    if (!shared_ || pages.empty()) return;
-    for (const int32_t p : pages) drop(p);
-    if (!scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
   }
   bool page_shared(int slot, int i) const {
     return shared_ && i >= 0 && i < held_.at(static_cast<size_t>(slot)) && ref_[static_cast<size_t>(table_[static_cast<size_t>(slot) * slot_pages_ + i])] > 1;
