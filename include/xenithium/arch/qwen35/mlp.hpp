@@ -13,6 +13,7 @@
 #include <optional>
 #include <vector>
 
+#include "xenithium/arch/common/wire_bufs.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/mlp_columns.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
@@ -146,6 +147,9 @@ class Mlp {
   // The gate | up width (n) whose k split every card's decode launch takes: twice the equal split's columns per card.
   int gate_up_ksplit_n() const { return gate_up_ksplit_n_; }
   uint32_t wire_error(int c);
+  // The error word of card c's waits for the others (host memory the card can write), and the buffers to put back after one
+  // that expired.
+  void set_wires(int c, uint32_t *word, uint32_t *rows_word, WireBufs &bufs);
   void set_wire_bf16(bool on) {  // the decode sum's bf16 wire (kernels:PairWire:bf16)
     for (Card &k : cards_) k.wire.bf16 = on;
   }
@@ -171,6 +175,7 @@ class Mlp {
   void check_slices(const std::vector<MlpWeights> &w) const;
 
   Fabric &fab_;
+  bool ext_words_ = false;  // set_wires: the error words are the caller's
   Config cfg_;
   util::CardSpans columns_;
   int hidden_ = 0, gate_up_ksplit_n_ = 0, parity_ = 0, rows_max_ = 0, rows_parity_ = 0, step_rows_ = kRows;

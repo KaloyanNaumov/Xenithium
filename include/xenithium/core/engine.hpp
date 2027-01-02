@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/core/wire_timeouts.hpp"
+
 
 namespace xenithium::core {
 
@@ -107,6 +109,7 @@ struct SamplingParams {
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
   SteerParams steer;
+  bool deny_tokens = false;  // the picks never take one of the ids the model was given to deny (StepModel::deny_tokens)
   // Prefix cache: where the conversation's fixed head ends (the server: the system message with the tools, when the
   // prompt starts with one). Every conversation with the same head renders the same tokens up to here, so a snapshot
   // here is continued by the next one (a new chat of the same agent, the next step of a stateless agent). -1 = none.
@@ -281,6 +284,8 @@ struct Stats {
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  std::vector<WireTimeouts> wire_timeouts;  // StepModel::wire_timeouts
+  uint64_t wire_recomputed = 0;     // requests computed again because a wait between the cards expired in a call of theirs
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they

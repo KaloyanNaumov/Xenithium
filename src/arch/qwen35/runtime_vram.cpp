@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/token_deny.hpp"
 #include "xenithium/arch/flint/moe.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -20,6 +21,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
   ModelVram v{.state_bytes = step.state() + prefill.state() + late.state(), .scratch_bytes = step.scratch() + prefill.scratch() + late.scratch()};
   v.scratch_bytes += Head::bytes_of(cfg, dims.cards, opt.head_rescore > 0, dims.rows_cap).total();
   v.scratch_bytes += HeadCands::card_bytes(Head::card_vocab(cfg, dims.cards), dims.rows_cap);
+  if (opt.deny_tokens) v.scratch_bytes += TokenDeny::card_bytes(cfg.vocab);
   v.scratch_bytes += Mlp::bytes_of(cfg, opt.mlp_columns, card, dims.rows_cap).total();
   if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(opt, dims.cards))
     v.scratch_bytes += Mlp::rows_bytes_of(cfg, opt.mlp_columns, card, opt.prefill_chunk, *rows).total();

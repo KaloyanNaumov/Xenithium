@@ -160,6 +160,9 @@ class Mtp {
   std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;
   int64_t capacity() const { return cap_; }
   uint32_t wire_error();
+  // The error word of card c's waits for the others (host memory the card can write), and the buffers to put back after one
+  // that expired.
+  void set_wires(int c, uint32_t *word, WireBufs &bufs);
   const kernels::GqaShape &shape(int c) const { return shape_[static_cast<size_t>(c)]; }
 
  private:
