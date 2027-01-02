@@ -547,11 +547,10 @@ class Backend final : public serve::Backend {
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
-    if (o_.prefill_long_parts != "auto") {  // --prefill-long-parts, auto = the adapter's default for these cards
-      adapter_->set_long_parts(o_.prefill_long_parts == "on");
-      std::fprintf(stderr, "server: long prompts beside decoding streams: %s\n",
-                   adapter_->prefill_long_parts() ? "whole chunks in parts of whole layers" : "calls sized by the stall budget");
-    }
+    // --prefill-long-parts, auto = the adapter's default (StepModelAdapter::default_long_parts)
+    if (o_.prefill_long_parts != "auto") adapter_->set_long_parts(o_.prefill_long_parts == "on");
+    std::fprintf(stderr, "server: long prompts beside decoding streams: %s\n",
+                 adapter_->prefill_long_parts() ? "whole chunks in parts of whole layers" : "calls sized by the stall budget");
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     // the drafter's top-16 per position: the engine's grammar draft pick (--grammar-draft-pick) and its log
     if (m.has_dflash() && (o_.grammar_draft_pick != 0 || util::env_set("XEN_GRAMMAR_DRAFT_LOG"))) model_->dflash()->keep_draft_cands(true);
@@ -575,8 +574,8 @@ class Backend final : public serve::Backend {
     return serve::drafter_name(block ? o_.drafter_model : std::string(), !o_.mtp.empty() && (!block || o_.drafter_mtp_from > 0));
   }
   int64_t vocab() const override { return model_->config().vocab; }
-  // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards 12 ms (a
-  // decode step where that is longer), with the stall budget's calls unless --prefill-long-parts is on
+  // four cards: parts of 90 ms; one / two cards 12 ms (a decode step where that is longer). Whether long prompts run in
+  // whole chunks too: step_model.hpp default_long_parts.
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {

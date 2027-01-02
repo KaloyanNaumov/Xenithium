@@ -15,7 +15,12 @@ namespace xenithium::arch::qwen38 {
 
 class StepModelAdapter final : public core::StepModel {
  public:
-  explicit StepModelAdapter(Model &m) : m_(m), long_parts_(m.cards() == kMaxCards) {}
+  explicit StepModelAdapter(Model &m) : m_(m), long_parts_(default_long_parts(m.cards(), m.config().family)) {}
+  // --prefill-long-parts auto: four cards, and Flash-Next on two (host-memory experts make short calls cost nearly as
+  // much as whole chunks there).
+  [[nodiscard]] static constexpr bool default_long_parts(int cards, Config::Family family) {
+    return cards == kMaxCards || (cards == 2 && family == Config::Family::flash_next);
+  }
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
@@ -62,7 +67,8 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }
   // While others decode, every prompt call is a whole prefill_chunk call run in parts of whole layers (serve.cpp
-  // prefill_part_ms), long prompts too, instead of the stall budget's calls: four cards, or where --prefill-long-parts says.
+  // prefill_part_ms), long prompts too, instead of the stall budget's calls: where --prefill-long-parts says, and by
+  // default_long_parts on auto.
   bool prefill_long_parts() const override { return long_parts_; }
   void set_long_parts(bool on) { long_parts_ = on; }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
